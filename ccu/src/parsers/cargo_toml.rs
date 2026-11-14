@@ -29,6 +29,46 @@ pub struct Declaration {
     pub consumer: Option<String>,
     /// The Cargo requirement exactly as written.
     pub requirement: String,
+    /// Which registry the dependency resolves from.
+    pub source: DeclaredSource,
+}
+
+/// The registry a declaration names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclaredSource {
+    CratesIo,
+    /// `registry = "name"`.
+    Registry(String),
+    /// A registry selection ccu cannot honor (`registry-index`, a
+    /// non-string `registry`), with the reason.
+    Unsupported(String),
+}
+
+impl DeclaredSource {
+    fn of(value: &Value) -> Self {
+        let Value::Table(table) = value else {
+            return Self::CratesIo;
+        };
+        if table.contains_key("registry-index") {
+            return Self::Unsupported(
+                "registry-index is unstable and not supported by ccu".to_string(),
+            );
+        }
+        match table.get("registry") {
+            None => Self::CratesIo,
+            Some(Value::String(name)) => Self::Registry(name.clone()),
+            Some(_) => Self::Unsupported("the registry key is not a string".to_string()),
+        }
+    }
+
+    /// The registry part of the dependency's identity.
+    pub fn identity(&self) -> Option<String> {
+        match self {
+            Self::CratesIo => None,
+            Self::Registry(name) => Some(name.clone()),
+            Self::Unsupported(_) => Some("<unsupported registry>".to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +76,7 @@ struct WorkspaceDependency {
     package_name: String,
     version: String,
     manifest_key: Option<String>,
+    source: DeclaredSource,
 }
 
 impl CargoTomlParser {
@@ -73,6 +114,7 @@ impl CargoTomlParser {
                             package_name,
                             version,
                             manifest_key,
+                            source: DeclaredSource::of(value),
                         },
                     );
                 }
@@ -161,6 +203,12 @@ impl CargoTomlParser {
                 // and the lock lookup evaluates the raw requirement itself.
                 let version_spec = Self::parse_cargo_version(&version_str)
                     .unwrap_or_else(|_| VersionSpec::Complex(version_str.clone()));
+                // An inherited dependency resolves from the registry its
+                // workspace declaration names.
+                let declared_source = match self.workspace_deps.get(key) {
+                    Some(workspace_dep) if is_workspace_ref => workspace_dep.source.clone(),
+                    _ => DeclaredSource::of(value),
+                };
                 {
                     deps.push(Declaration {
                         dep: Dependency {
@@ -180,9 +228,11 @@ impl CargoTomlParser {
                             } else {
                                 section.to_string()
                             }),
+                            registry: declared_source.identity(),
                         },
                         consumer: consumer.map(str::to_string),
                         requirement: version_str,
+                        source: declared_source,
                     });
                 }
             }
@@ -425,6 +475,44 @@ mod tests {
         assert_eq!(inherited.consumer.as_deref(), Some("root"));
         assert_eq!(declared.consumer, None);
         assert_eq!(inherited.requirement, "1");
+        Ok(())
+    }
+
+    // The registry a declaration names is part of its identity, survives
+    // workspace inheritance, and an unsupported selection is never read as
+    // "no registry".
+    #[test]
+    fn registry_selection_is_kept_through_inheritance() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().join("Cargo.toml");
+        fs::write(
+            &root,
+            "[workspace]\nmembers = [\"m\"]\n\n[workspace.dependencies]\nfoo = { version = \"1\", registry = \"priv\" }\n",
+        )?;
+        fs::create_dir_all(tmp.path().join("m"))?;
+        let member = tmp.path().join("m/Cargo.toml");
+        fs::write(
+            &member,
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\n\n[dependencies]\nfoo.workspace = true\nbar = \"2\"\nbaz = { version = \"1\", registry-index = \"sparse+https://x.test/\" }\nqux = { version = \"1\", registry = 7 }\n",
+        )?;
+
+        let mut parser = CargoTomlParser::new();
+        parser.load_workspace_deps(&root)?;
+        let decls = parser.parse_declarations(&member)?;
+        let source = |name: &str| {
+            decls
+                .iter()
+                .find(|d| d.dep.name == name)
+                .map(|d| (d.source.clone(), d.dep.registry.clone()))
+                .expect("declared")
+        };
+        assert_eq!(
+            source("foo"),
+            (DeclaredSource::Registry("priv".to_string()), Some("priv".to_string()))
+        );
+        assert_eq!(source("bar"), (DeclaredSource::CratesIo, None));
+        assert!(matches!(source("baz").0, DeclaredSource::Unsupported(_)));
+        assert!(matches!(source("qux").0, DeclaredSource::Unsupported(_)));
         Ok(())
     }
 

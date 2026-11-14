@@ -1,0 +1,725 @@
+//! Alternative Cargo registries: finding a registry's index, and reading a
+//! crate's releases from it.
+//!
+//! A `registry = "name"` dependency resolves from that registry, not
+//! crates.io, so comparing it against the crates.io crate of the same name
+//! compares against an unrelated package. Cargo only requires a registry to
+//! serve an index, so the index is what is queried; only the sparse protocol
+//! is supported (a git index would need a clone).
+//!
+//! Anything that keeps the registry's identity or answer from being
+//! established - an unresolvable name, unreadable configuration, a git index,
+//! authentication, an unreadable index record - leaves the dependency not
+//! checked or the lookup failed, with the reason. Nothing falls back to
+//! crates.io. See `reference/resolution-principles.md`.
+//!
+//! Source replacement (`[source]`) is deliberately not consulted: Cargo
+//! requires a replacement to be equivalent, ccu queries the original index,
+//! and Cargo.lock records the original source identity.
+
+use check_updates_core::{PackageInfo, Version};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use crate::cratesio::{FetchError, FetchErrorKind};
+
+/// A resolved sparse registry: the index URL as configured (used for
+/// fetching) and the canonical identity it is compared by.
+///
+/// URLs never appear in diagnostics: an index URL can carry credentials.
+/// Messages name the registry and the endpoint's role instead.
+#[derive(Debug, Clone)]
+pub struct RegistryId {
+    /// The URL exactly as configured, without the `sparse+` prefix.
+    fetch: String,
+    /// Scheme, host and port normalized by URL parsing, path without a
+    /// trailing slash. Two spellings of one index compare equal.
+    canonical: String,
+}
+
+impl PartialEq for RegistryId {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical == other.canonical
+    }
+}
+impl Eq for RegistryId {}
+impl std::hash::Hash for RegistryId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical.hash(state);
+    }
+}
+
+/// Canonical form of an index URL, or `None` when it does not parse or is
+/// not one ccu accepts. The same rule serves configured indexes and
+/// Cargo.lock sources, so the two cannot disagree: credentials would let one
+/// identity stand for several users, and a query or fragment would swallow
+/// every endpoint path appended to the base.
+fn canonical_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let mut canonical = format!("{}://{}", parsed.scheme(), parsed.host_str()?.to_ascii_lowercase());
+    if let Some(port) = parsed.port() {
+        canonical.push_str(&format!(":{port}"));
+    }
+    canonical.push_str(parsed.path().trim_end_matches('/'));
+    Some(canonical)
+}
+
+/// Whether any Cargo config file applying at `context_dir` declares
+/// `[patch]`. An unreadable file, or one using `include` (which ccu does not
+/// follow), counts as patched: it might be.
+pub fn config_declares_patch(context_dir: &Path) -> bool {
+    let Ok(files) = config_files(context_dir) else {
+        return true;
+    };
+    files.iter().any(|file| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|c| c.parse::<toml::Table>().ok())
+            .is_none_or(|t| t.contains_key("patch") || t.contains_key("include"))
+    })
+}
+
+impl RegistryId {
+    /// Build from a `sparse+...` index URL. `None` if the URL does not parse.
+    pub fn sparse(index: &str) -> Option<Self> {
+        let fetch = index.strip_prefix("sparse+")?.to_string();
+        let canonical = canonical_url(&fetch)?;
+        Some(Self { fetch, canonical })
+    }
+
+    /// The fetch base, without a trailing slash.
+    fn base(&self) -> &str {
+        self.fetch.trim_end_matches('/')
+    }
+
+    /// The comparison identity.
+    pub fn canonical(&self) -> &str {
+        &self.canonical
+    }
+
+    /// Whether a Cargo.lock `source` names this registry: the sparse
+    /// spelling of the same canonical index.
+    pub fn matches_lock_source(&self, source: &str) -> bool {
+        source
+            .strip_prefix("sparse+")
+            .and_then(canonical_url)
+            .is_some_and(|c| c == self.canonical)
+    }
+}
+
+/// A reqwest error with any URL stripped, safe to print.
+fn safe_error(error: reqwest::Error) -> String {
+    error.without_url().to_string()
+}
+
+/// Find registry `name`'s index as Cargo would when invoked from
+/// `context_dir` (ccu uses the workspace root). `Err` is the reason the
+/// dependency cannot be checked.
+pub fn resolve_registry(context_dir: &Path, name: &str) -> Result<RegistryId, String> {
+    let env_key = format!(
+        "CARGO_REGISTRIES_{}_INDEX",
+        name.to_ascii_uppercase().replace('-', "_")
+    );
+    // Every applicable config file is read and validated first, even when the
+    // environment supplies the index: Cargo itself refuses to run on broken
+    // configuration, and an unvalidated file is not evidence of anything.
+    // A wrongly typed registry setting is only an error if it is the one that
+    // takes effect: the environment overrides every file.
+    let configured = configured_index(context_dir, name)?;
+    let index = match std::env::var(&env_key) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{env_key} is not valid UTF-8"));
+        }
+        Err(std::env::VarError::NotPresent) => configured
+            .ok_or_else(|| format!("registry {name} is not configured"))??,
+    };
+
+    if !index.starts_with("sparse+") {
+        return Err(format!(
+            "registry {name} uses a git index, which ccu cannot read"
+        ));
+    }
+    RegistryId::sparse(&index).ok_or_else(|| {
+        format!(
+            "registry {name} has an index URL ccu cannot use (unparsable, or carrying credentials, a query or a fragment)"
+        )
+    })
+}
+
+/// Cargo config files in precedence order, nearest first: `.cargo/config`
+/// (which wins over `config.toml` in the same directory) for `context_dir`
+/// and each ancestor, then Cargo home.
+fn config_files(context_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut dirs: Vec<PathBuf> = context_dir
+        .ancestors()
+        .map(|d| d.join(".cargo"))
+        .collect();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some(home) = cargo_home {
+        dirs.push(home);
+    }
+
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for dir in dirs {
+        // `config` beats `config.toml`. A file that exists but whose metadata
+        // cannot be read is an error, not a reason to fall to the next one.
+        let mut chosen = None;
+        for candidate in ["config", "config.toml"].map(|name| dir.join(name)) {
+            match std::fs::metadata(&candidate) {
+                Ok(meta) if meta.is_file() => {
+                    chosen = Some(candidate);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(format!("{} could not be read", candidate.display())),
+            }
+        }
+        if let Some(file) = chosen {
+            let identity = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+            if seen.insert(identity) {
+                files.push(file);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// The configured index for `name`, nearest file first. Every file is read
+/// and validated before any answer is taken from them (outer `Err`). The
+/// effective setting itself may be wrongly typed (inner `Err`), which only
+/// matters if nothing of higher precedence overrides it.
+#[allow(clippy::type_complexity)]
+fn configured_index(
+    context_dir: &Path,
+    name: &str,
+) -> Result<Option<Result<String, String>>, String> {
+    let mut tables = Vec::new();
+    for file in config_files(context_dir)? {
+        let content = std::fs::read_to_string(&file)
+            .map_err(|_| format!("{} could not be read", file.display()))?;
+        // The parse error is deliberately not quoted: TOML errors echo the
+        // offending line, and Cargo config can hold registry tokens.
+        let table: toml::Table = content
+            .parse()
+            .map_err(|_| format!("{} could not be parsed", file.display()))?;
+        // An include could override [registries] from a file this reader
+        // does not follow.
+        if table.contains_key("include") {
+            return Err(format!(
+                "{} uses config include, which ccu does not follow",
+                file.display()
+            ));
+        }
+        tables.push((file, table));
+    }
+
+    for (file, table) in &tables {
+        let Some(registries) = table.get("registries") else {
+            continue;
+        };
+        let Some(registries) = registries.as_table() else {
+            return Ok(Some(Err(format!("[registries] in {} is not a table", file.display()))));
+        };
+        let Some(registry) = registries.get(name) else {
+            continue;
+        };
+        let Some(registry) = registry.as_table() else {
+            return Ok(Some(Err(format!(
+                "registries.{name} in {} is not a table",
+                file.display()
+            ))));
+        };
+        match registry.get("index") {
+            None => continue,
+            Some(toml::Value::String(index)) => return Ok(Some(Ok(index.clone()))),
+            Some(_) => {
+                return Ok(Some(Err(format!(
+                    "registries.{name}.index in {} is not a string",
+                    file.display()
+                ))));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The outcome of asking one registry about one crate.
+#[derive(Debug, Clone)]
+pub enum RegistryCheck {
+    Checked(Box<PackageInfo>),
+    /// Deliberately not checked, with the reason.
+    NotChecked(String),
+    Failed(FetchError),
+}
+
+/// The Cargo index path for a crate name: `1/a`, `2/ab`, `3/a/abc`,
+/// `ab/cd/abcd`. `None` for a name this reader will not place.
+fn index_path(name: &str) -> Option<String> {
+    if name.is_empty() || !name.is_ascii() {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    Some(match lower.len() {
+        1 => format!("1/{lower}"),
+        2 => format!("2/{lower}"),
+        3 => format!("3/{}/{lower}", &lower[..1]),
+        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct IndexRecord {
+    name: String,
+    vers: String,
+    yanked: bool,
+    #[serde(default)]
+    v: Option<u32>,
+}
+
+/// Build a `PackageInfo` from a sparse index file. Every line must be a
+/// readable record of this crate: an unreadable newest release must not
+/// leave an older one reported as latest.
+fn parse_index_file(
+    name: &str,
+    body: &str,
+    include_prerelease: bool,
+) -> Result<PackageInfo, FetchError> {
+    let fail = |detail: String| FetchError::new(name, FetchErrorKind::Parse, detail);
+    let mut releases: HashMap<String, bool> = HashMap::new();
+    let mut versions: Vec<Version> = Vec::new();
+
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        let record: IndexRecord = serde_json::from_str(line)
+            .map_err(|e| fail(format!("index record for '{name}' could not be read: {e}")))?;
+        if !record.name.eq_ignore_ascii_case(name) {
+            return Err(fail(format!(
+                "index file for '{name}' contains a record for '{}'",
+                record.name
+            )));
+        }
+        if record.v.is_some_and(|v| v > 2) {
+            return Err(fail(format!(
+                "index record for '{name}' uses schema version {}, which ccu does not read",
+                record.v.unwrap_or_default()
+            )));
+        }
+        // A Cargo release is SemVer. core's parser also accepts PEP 440
+        // shapes (`1!2.0.0`, `1.2.3.4`), which are not Cargo releases.
+        let semver = semver::Version::parse(&record.vers).map_err(|_| {
+            fail(format!(
+                "index version {:?} for '{name}' is not a Cargo version",
+                record.vers
+            ))
+        })?;
+        // Build metadata is not release identity: 1.0.0 and 1.0.0+x are the
+        // same release to Cargo.
+        let release = format!("{}.{}.{}-{}", semver.major, semver.minor, semver.patch, semver.pre);
+        match releases.get(&release) {
+            Some(yanked) if *yanked != record.yanked => {
+                return Err(fail(format!(
+                    "index file for '{name}' lists {} twice with different yanked flags",
+                    record.vers
+                )));
+            }
+            Some(_) => continue,
+            None => {
+                releases.insert(release, record.yanked);
+            }
+        }
+        let version = Version::from_str(&record.vers).map_err(|_| {
+            fail(format!(
+                "index version {:?} for '{name}' could not be read",
+                record.vers
+            ))
+        })?;
+        if !record.yanked {
+            versions.push(version);
+        }
+    }
+
+    versions.sort();
+    let latest_stable = versions.iter().rfind(|v| !v.is_prerelease()).cloned();
+    let usable: Vec<Version> = if include_prerelease {
+        versions
+    } else {
+        versions.into_iter().filter(|v| !v.is_prerelease()).collect()
+    };
+    let Some(latest) = usable.last().cloned() else {
+        return Err(FetchError::new(
+            name,
+            FetchErrorKind::NoUsableVersions,
+            format!("no usable releases of '{name}' in the registry index"),
+        ));
+    };
+    Ok(PackageInfo {
+        name: name.to_string(),
+        versions: usable,
+        latest,
+        latest_stable,
+        published_at: HashMap::new(),
+    })
+}
+
+/// Reads crates from sparse registry indexes.
+pub struct SparseClient {
+    client: reqwest::Client,
+    include_prerelease: bool,
+}
+
+impl SparseClient {
+    pub fn new(include_prerelease: bool) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .user_agent("cargo-check-updates (https://github.com/folknor/check-updates)")
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            include_prerelease,
+        }
+    }
+
+    /// Check every crate in `names` against one registry. The registry's
+    /// `config.json` is read once; if it refuses or requires authentication
+    /// every crate is not checked, and if it cannot be read every crate fails.
+    pub async fn check_all(
+        &self,
+        registry_name: &str,
+        registry: &RegistryId,
+        names: &[String],
+    ) -> HashMap<String, RegistryCheck> {
+        let all = |check: RegistryCheck| -> HashMap<String, RegistryCheck> {
+            names.iter().map(|n| (n.clone(), check.clone())).collect()
+        };
+
+        let config_url = format!("{}/config.json", registry.base());
+        let response = match self.client.get(&config_url).send().await {
+            Ok(response) => response,
+            Err(e) => {
+                let e = safe_error(e);
+                return names
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.clone(),
+                            RegistryCheck::Failed(FetchError::new(
+                                n.as_str(),
+                                FetchErrorKind::Network,
+                                format!(
+                                    "registry {registry_name}: config.json request failed: {e}"
+                                ),
+                            )),
+                        )
+                    })
+                    .collect();
+            }
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return all(RegistryCheck::NotChecked(format!(
+                "registry {registry_name} requires authentication, which ccu does not use"
+            )));
+        }
+        // A registry config must be an object with a string `dl`; anything
+        // else is not evidence the registry is anonymous.
+        let config: Result<serde_json::Value, String> = if status.is_success() {
+            response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(safe_error)
+                .and_then(|c| {
+                    if c.is_object() && c.get("dl").is_some_and(serde_json::Value::is_string) {
+                        Ok(c)
+                    } else {
+                        Err("not a registry configuration object".to_string())
+                    }
+                })
+        } else {
+            Err(format!("status {status}"))
+        };
+        let auth_required = match config.as_ref().map(|c| c.get("auth-required")) {
+            Ok(None) => false,
+            Ok(Some(serde_json::Value::Bool(b))) => *b,
+            Ok(Some(_)) => {
+                return self.fail_all(names, registry_name, "config.json auth-required is not a boolean");
+            }
+            Err(e) => {
+                return self.fail_all(names, registry_name, &format!("config.json could not be read ({e})"));
+            }
+        };
+        if auth_required {
+            return all(RegistryCheck::NotChecked(format!(
+                "registry {registry_name} requires authentication, which ccu does not use"
+            )));
+        }
+
+        let mut results = HashMap::new();
+        for name in names {
+            let check = self.check_one(registry_name, registry, name).await;
+            results.insert(name.clone(), check);
+        }
+        results
+    }
+
+    fn fail_all(
+        &self,
+        names: &[String],
+        registry_name: &str,
+        detail: &str,
+    ) -> HashMap<String, RegistryCheck> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    n.clone(),
+                    RegistryCheck::Failed(FetchError::new(
+                        n.as_str(),
+                        FetchErrorKind::HttpStatus,
+                        format!("registry {registry_name}: {detail}"),
+                    )),
+                )
+            })
+            .collect()
+    }
+
+    async fn check_one(&self, registry_name: &str, registry: &RegistryId, name: &str) -> RegistryCheck {
+        let Some(path) = index_path(name) else {
+            return RegistryCheck::NotChecked(format!(
+                "crate name '{name}' cannot be placed in a registry index by ccu"
+            ));
+        };
+        let url = format!("{}/{path}", registry.base());
+        let response = match self.client.get(&url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return RegistryCheck::Failed(FetchError::new(
+                    name,
+                    if e.is_timeout() {
+                        FetchErrorKind::Timeout
+                    } else {
+                        FetchErrorKind::Network
+                    },
+                    format!(
+                        "registry {registry_name}: index request for '{name}' failed: {}",
+                        safe_error(e)
+                    ),
+                ));
+            }
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return RegistryCheck::NotChecked(format!(
+                "registry {registry_name} requires authentication, which ccu does not use"
+            ));
+        }
+        if !status.is_success() {
+            let kind = if status == reqwest::StatusCode::NOT_FOUND {
+                FetchErrorKind::NotFound
+            } else if status.is_server_error() {
+                FetchErrorKind::ServerError
+            } else {
+                FetchErrorKind::HttpStatus
+            };
+            return RegistryCheck::Failed(FetchError::new(
+                name,
+                kind,
+                format!("registry {registry_name}: '{name}' request failed with status {status}"),
+            ));
+        }
+        match response.text().await {
+            Ok(body) => match parse_index_file(name, &body, self.include_prerelease) {
+                Ok(info) => RegistryCheck::Checked(Box::new(info)),
+                Err(mut e) => {
+                    e.detail = format!("registry {registry_name}: {}", e.detail);
+                    RegistryCheck::Failed(e)
+                }
+            },
+            Err(e) => RegistryCheck::Failed(FetchError::new(
+                name,
+                FetchErrorKind::Network,
+                format!("registry {registry_name}: '{name}': {}", safe_error(e)),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn index_paths_follow_the_cargo_layout() {
+        assert_eq!(index_path("a").as_deref(), Some("1/a"));
+        assert_eq!(index_path("ab").as_deref(), Some("2/ab"));
+        assert_eq!(index_path("abc").as_deref(), Some("3/a/abc"));
+        assert_eq!(index_path("Serde").as_deref(), Some("se/rd/serde"));
+        assert_eq!(index_path("caf\u{e9}"), None);
+    }
+
+    #[test]
+    fn index_file_parses_and_skips_yanked() {
+        let body = r#"{"name":"foo","vers":"1.0.0","yanked":false}
+{"name":"foo","vers":"1.1.0","yanked":true}
+{"name":"foo","vers":"1.0.5","yanked":false,"v":2}
+"#;
+        let info = parse_index_file("foo", body, false).unwrap();
+        assert_eq!(info.latest.to_string(), "1.0.5");
+        assert_eq!(info.versions.len(), 2);
+    }
+
+    // An unreadable record fails the whole lookup: it might be the newest.
+    #[test]
+    fn any_unreadable_record_fails_the_lookup() {
+        for body in [
+            "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"yanked\":false}\nnot json\n",
+            "{\"name\":\"bar\",\"vers\":\"1.0.0\",\"yanked\":false}\n",
+            "{\"name\":\"foo\",\"vers\":\"x.y\",\"yanked\":false}\n",
+            "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"yanked\":false,\"v\":3}\n",
+            "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"yanked\":false}\n{\"name\":\"foo\",\"vers\":\"1.0.0\",\"yanked\":true}\n",
+        ] {
+            assert!(parse_index_file("foo", body, false).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn lock_sources_match_on_canonical_sparse_identity_only() {
+        let id = RegistryId::sparse("sparse+https://example.test/index/").unwrap();
+        assert!(id.matches_lock_source("sparse+https://example.test/index/"));
+        assert!(id.matches_lock_source("sparse+https://example.test/index"));
+        assert!(id.matches_lock_source("sparse+https://EXAMPLE.test:443/index/"));
+        assert!(!id.matches_lock_source("registry+https://example.test/index/"));
+        assert!(!id.matches_lock_source("sparse+https://other.test/index/"));
+        assert!(!id.matches_lock_source("sparse+https://alice@example.test/index/"));
+        for unusable in [
+            "sparse+https://alice@example.test/index/",
+            "sparse+https://example.test/index/?tenant=a",
+            "sparse+https://example.test/index/#frag",
+        ] {
+            assert!(RegistryId::sparse(unusable).is_none(), "{unusable}");
+        }
+        assert_eq!(
+            id,
+            RegistryId::sparse("sparse+https://Example.Test/index").unwrap(),
+            "two spellings of one index are one registry"
+        );
+    }
+
+    #[test]
+    fn index_versions_must_be_cargo_semver() {
+        for vers in ["1!2.0.0", "1.2.3.4", "1.0"] {
+            let body = format!("{{\"name\":\"foo\",\"vers\":\"{vers}\",\"yanked\":false}}\n");
+            assert!(parse_index_file("foo", &body, false).is_err(), "{vers}");
+        }
+        // Build metadata is not release identity.
+        let body = "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"yanked\":false}\n{\"name\":\"foo\",\"vers\":\"1.0.0+b\",\"yanked\":true}\n";
+        assert!(parse_index_file("foo", body, false).is_err());
+    }
+
+    #[test]
+    fn wrongly_typed_registry_tables_do_not_fall_through() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
+        std::fs::write(
+            tmp.path().join(".cargo/config.toml"),
+            "[registries.priv]\nindex = \"sparse+https://outer.test/\"\n",
+        )
+        .unwrap();
+        for nearer in [
+            "registries = \"invalid\"\n",
+            "[registries]\npriv = \"invalid\"\n",
+            "[registries.priv]\nindex = 123\n",
+        ] {
+            std::fs::write(root.join(".cargo/config.toml"), nearer).unwrap();
+            assert!(
+                matches!(configured_index(&root, "priv"), Ok(Some(Err(_)))),
+                "{nearer}"
+            );
+        }
+        // A broken file further out is caught even when a nearer one answers.
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[registries.priv]\nindex = \"sparse+https://inner.test/\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join(".cargo/config.toml"), "include = \"x.toml\"\n").unwrap();
+        assert!(configured_index(&root, "priv").is_err());
+    }
+
+    #[test]
+    fn nearest_config_wins_and_config_beats_config_toml() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
+        std::fs::write(
+            tmp.path().join(".cargo/config.toml"),
+            "[registries.priv]\nindex = \"sparse+https://outer.test/\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[registries.priv]\nindex = \"sparse+https://ignored.test/\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".cargo/config"),
+            "[registries.priv]\nindex = \"sparse+https://inner.test/\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_index(&root, "priv").unwrap().unwrap().unwrap(),
+            "sparse+https://inner.test/"
+        );
+
+        // A nearer table without `index` does not hide the outer one.
+        std::fs::write(root.join(".cargo/config"), "[registries.priv]\ntoken = \"x\"\n").unwrap();
+        assert_eq!(
+            configured_index(&root, "priv").unwrap().unwrap().unwrap(),
+            "sparse+https://outer.test/"
+        );
+    }
+
+    // Cargo reads [patch] from config too; an unreadable file might hold one.
+    #[test]
+    fn config_patch_is_detected() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[patch.crates-io]\nfoo = { path = \"../foo\" }\n",
+        )
+        .unwrap();
+        assert!(config_declares_patch(&root));
+        std::fs::write(root.join(".cargo/config.toml"), "[patch\n").unwrap();
+        assert!(config_declares_patch(&root));
+        std::fs::write(root.join(".cargo/config.toml"), "include = \"more.toml\"\n").unwrap();
+        assert!(config_declares_patch(&root));
+    }
+
+    #[test]
+    fn unreadable_or_including_config_is_not_a_fallback() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
+        std::fs::write(tmp.path().join(".cargo/config.toml"), "[registries\n").unwrap();
+        assert!(configured_index(tmp.path(), "priv").is_err());
+        std::fs::write(tmp.path().join(".cargo/config.toml"), "include = \"other.toml\"\n").unwrap();
+        assert!(configured_index(tmp.path(), "priv").is_err());
+    }
+}

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `ccu` checks `registry = "name"` dependencies against that registry's sparse index, found through Cargo configuration (`CARGO_REGISTRIES_<NAME>_INDEX`, `.cargo/config.toml` in the workspace root and its ancestors, then Cargo home). They used to be checked against the crates.io crate of the same name. Registries that require authentication, git-protocol indexes, unconfigured names, `registry-index` and unreadable configuration are listed as not checked, with the reason. Rows from a non-default registry show it after the crate name, and `--json` carries `registry` on the dependency and its errors.
 - `ncu` reads `npm-shrinkwrap.json`, preferring it over `package-lock.json` as npm does.
 - **JSON:** every check carries `installed_status` (`locked`, `declared` or `unknown`) and, when unknown, `installed_unknown_reason`. `ncu --json` adds a top-level `warnings` array.
 

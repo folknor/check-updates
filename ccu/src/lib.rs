@@ -4,6 +4,7 @@ pub mod detector;
 pub mod global;
 pub mod output;
 pub mod parsers;
+pub mod registry;
 pub mod updater;
 
 // Re-export core types for convenience

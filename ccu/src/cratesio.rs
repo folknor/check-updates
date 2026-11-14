@@ -77,6 +77,8 @@ impl FetchErrorKind {
 #[derive(Debug, Clone)]
 pub struct FetchError {
     pub package: String,
+    /// The non-default registry the lookup went to; `None` for crates.io.
+    pub registry: Option<String>,
     pub kind: FetchErrorKind,
     pub detail: String,
 }
@@ -89,9 +91,17 @@ impl FetchError {
     ) -> Self {
         Self {
             package: package.into(),
+            registry: None,
             kind,
             detail: detail.into(),
         }
+    }
+
+    /// Attribute the failure to a non-default registry.
+    #[must_use]
+    pub fn in_registry(mut self, registry: &str) -> Self {
+        self.registry = Some(registry.to_string());
+        self
     }
 }
 

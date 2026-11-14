@@ -280,7 +280,7 @@ impl DependencyParser for CondaParser {
                             source_file: path.to_path_buf(),
                             line_number,
                             original_line,
-                            manifest_key: None,
+                            manifest_key: None, registry: None,
                             // Conda packages come from conda channels, pip
                             // packages from PyPI; the section records which so a
                             // caller can tell them apart.
@@ -303,7 +303,7 @@ impl DependencyParser for CondaParser {
                                     source_file: path.to_path_buf(),
                                     line_number,
                                     original_line,
-                                    manifest_key: None,
+                                    manifest_key: None, registry: None,
                                     section: Some("dependencies.pip".to_string()),
                                 });
                             }

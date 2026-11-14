@@ -756,6 +756,7 @@ mod tests {
             original_line: String::new(),
             manifest_key: None,
             section: section.map(str::to_string),
+            registry: None,
         }
     }
 

@@ -359,7 +359,7 @@ mod tests {
                 source_file: path,
                 line_number: Some(2),
                 original_line: format!("\"{name}\": \"{spec_str}\""),
-                manifest_key: None,
+                manifest_key: None, registry: None,
                 section: Some(section.to_string()),
             },
             installed: check_updates_core::Installed::Locked(

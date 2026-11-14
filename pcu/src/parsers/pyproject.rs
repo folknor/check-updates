@@ -392,7 +392,7 @@ impl PyProjectParser {
             source_file: path.to_path_buf(),
             line_number,
             original_line,
-            manifest_key: None,
+            manifest_key: None, registry: None,
             section: Some(section.to_string()),
         })
     }
@@ -422,7 +422,7 @@ impl PyProjectParser {
             source_file: path.to_path_buf(),
             line_number,
             original_line,
-            manifest_key: None,
+            manifest_key: None, registry: None,
             section: Some(section.to_string()),
         })
     }

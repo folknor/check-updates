@@ -242,7 +242,7 @@ mod tests {
             source_file: PathBuf::from("test.txt"),
             line_number: Some(1),
             original_line: format!("{name}=={spec_str}"),
-            manifest_key: None,
+            manifest_key: None, registry: None,
             section: None,
         }
     }

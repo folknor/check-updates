@@ -116,6 +116,7 @@ impl PackageJsonParser {
                         line_number,
                         original_line,
                         manifest_key,
+                        registry: None,
                         section: Some(section.to_string()),
                     });
                 }

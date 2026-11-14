@@ -49,6 +49,13 @@ pub struct Dependency {
     /// back to the old all-sections behaviour.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
+    /// The registry the dependency resolves from, when it is not the
+    /// ecosystem default (a Cargo `registry = "name"`). Part of the
+    /// dependency's identity: a private crate and a crates.io crate of the
+    /// same name are different packages and must never share an answer, a
+    /// row or a count. `None` is the default registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
 }
 
 /// Package information from a registry (generic across ecosystems)
@@ -478,7 +485,7 @@ mod tests {
                 source_file: PathBuf::from("Cargo.toml"),
                 line_number: Some(1),
                 original_line: "dirs = \"6.0.0\"".to_string(),
-                manifest_key: None,
+                manifest_key: None, registry: None,
                 section: Some("dependencies".to_string()),
             },
             installed: Installed::Locked(Version::new(6, 0, 0)),

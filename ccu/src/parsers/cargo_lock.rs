@@ -14,6 +14,7 @@
 //! the edge another table locked.
 
 use anyhow::{Context, Result};
+use crate::registry::RegistryId;
 use check_updates_core::{Installed, Version};
 use std::fs;
 use std::path::Path;
@@ -46,6 +47,35 @@ pub struct LockRequest<'a> {
     pub crate_name: &'a str,
     /// The Cargo requirement as written.
     pub requirement: &'a str,
+    /// The registry the declaration resolves from.
+    pub expected: Expected<'a>,
+    /// The workspace declares `[patch]`, which can redirect a declaration to
+    /// any source - another registry included - so no edge can be dismissed
+    /// as belonging to some other declaration.
+    pub patched: bool,
+}
+
+/// A registry source (`registry+` or `sparse+`), as opposed to a path (no
+/// source) or git package.
+fn is_registry_source(source: Option<&str>) -> bool {
+    source.is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"))
+}
+
+/// The source a locked package must come from to prove a declaration.
+#[derive(Debug, Clone, Copy)]
+pub enum Expected<'a> {
+    CratesIo,
+    Registry(&'a RegistryId),
+}
+
+impl Expected<'_> {
+    fn matches(&self, source: Option<&str>) -> bool {
+        match (self, source) {
+            (_, None) => false,
+            (Expected::CratesIo, Some(s)) => CRATES_IO.contains(&s),
+            (Expected::Registry(id), Some(s)) => id.matches_lock_source(s),
+        }
+    }
 }
 
 /// A parsed Cargo.lock.
@@ -172,6 +202,22 @@ impl CargoLock {
                 request.crate_name, request.consumer
             ));
         }
+        // Edges to the same name from another *registry* belong to other
+        // declarations and do not make this one ambiguous. Path and git edges
+        // stay: a [patch] can redirect this very declaration to one, so they
+        // still count toward ambiguity.
+        let all_targets = targets.len();
+        targets.retain(|p| {
+            request.patched
+                || request.expected.matches(p.source.as_deref())
+                || !is_registry_source(p.source.as_deref())
+        });
+        if targets.is_empty() {
+            return unknown(format!(
+                "Cargo.lock locks {} from a different source than the declaration names ({all_targets} edge(s))",
+                request.crate_name
+            ));
+        }
         // Several edges to one crate means several declarations locked it - now
         // or before the manifest was last edited. The lock does not record which
         // edge belongs to which table, so none of them proves this one.
@@ -211,10 +257,11 @@ impl CargoLock {
         if locked.replaced {
             return unknown(format!("{} is redirected by [replace]", request.crate_name));
         }
-        match locked.source.as_deref() {
-            Some(source) if CRATES_IO.contains(&source) => {}
-            Some(source) => return unknown(format!("locked from {source}, not crates.io")),
-            None => return unknown("locked to a local path package".to_string()),
+        if !request.expected.matches(locked.source.as_deref()) {
+            return unknown(format!(
+                "{} is locked from a path, git or other source than the declared registry",
+                request.crate_name
+            ));
         }
         match Version::from_str(&locked.version) {
             Ok(version) => Installed::Locked(version),
@@ -317,7 +364,107 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             consumer,
             crate_name,
             requirement,
+            expected: Expected::CratesIo,
+            patched: false,
         }
+    }
+
+    // With [patch] in play, an other-registry edge may be this declaration,
+    // redirected, so it is not filtered away.
+    #[test]
+    fn a_patched_workspace_keeps_other_registry_edges_ambiguous() {
+        let lock = CargoLock::parse_str(
+            r#"
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "foo 2.0.0 (sparse+https://b.test/)",
+]
+
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "foo"
+version = "2.0.0"
+source = "sparse+https://b.test/"
+"#,
+        )
+        .unwrap();
+        let mut req = request("app", "foo", ">=1");
+        assert_eq!(lock.installed(&req), locked("1.0.0"));
+        req.patched = true;
+        assert!(matches!(lock.installed(&req), Installed::Unknown(_)));
+    }
+
+    // A private registry crate and a crates.io crate of one name: each
+    // declaration proves only the edge from its own source.
+    #[test]
+    fn edges_are_filtered_by_the_declared_registry() {
+        let lock = CargoLock::parse_str(
+            r#"
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "foo 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "foo 5.0.0 (sparse+https://private.test/index/)",
+]
+
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "foo"
+version = "5.0.0"
+source = "sparse+https://private.test/index/"
+"#,
+        )
+        .unwrap();
+        assert_eq!(lock.installed(&request("app", "foo", "1")), locked("1.0.0"));
+
+        let private = RegistryId::sparse("sparse+https://private.test/index").unwrap();
+        let mut req = request("app", "foo", "5");
+        req.expected = Expected::Registry(&private);
+        assert_eq!(lock.installed(&req), locked("5.0.0"));
+
+        let other = RegistryId::sparse("sparse+https://elsewhere.test/").unwrap();
+        req.expected = Expected::Registry(&other);
+        assert!(matches!(lock.installed(&req), Installed::Unknown(_)));
+    }
+
+    // A path edge (a [patch] may have redirected this declaration there)
+    // keeps the declaration ambiguous instead of being filtered away.
+    #[test]
+    fn path_edges_still_count_toward_ambiguity() {
+        let lock = CargoLock::parse_str(
+            r#"
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["foo 1.0.0", "foo 2.0.0"]
+
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "foo"
+version = "2.0.0"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            lock.installed(&request("app", "foo", ">=1")),
+            Installed::Unknown(_)
+        ));
     }
 
     fn lock() -> CargoLock {

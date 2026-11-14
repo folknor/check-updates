@@ -48,7 +48,9 @@ impl TableRenderer {
     /// not see, and it is not a display concern. Dedup is idempotent, so a
     /// caller that still filters and dedups is correct too, just redundant.
     pub fn render_deduped(&self, checks: &[&DependencyCheck], header: &str) {
-        let mut seen: HashSet<(&str, String, String, Option<UpdateBlocker>)> = HashSet::new();
+        #[allow(clippy::type_complexity)]
+        let mut seen: HashSet<(&str, Option<&str>, String, String, Option<UpdateBlocker>)> =
+            HashSet::new();
         let deduped: Vec<&DependencyCheck> = checks
             .iter()
             .copied()
@@ -60,6 +62,7 @@ impl TableRenderer {
                     .unwrap_or_default();
                 seen.insert((
                     c.dependency.name.as_str(),
+                    c.dependency.registry.as_deref(),
                     from_cell(c),
                     target,
                     c.update_blocker(),
@@ -93,7 +96,7 @@ impl TableRenderer {
         // renderer can differ between chars and columns.
         let max_name = checks
             .iter()
-            .map(|c| c.dependency.name.chars().count())
+            .map(|c| name_cell(c).chars().count())
             .max()
             .unwrap_or(0);
 
@@ -210,7 +213,7 @@ impl TableRenderer {
             };
             let row = format!(
                 "  {:<name_w$}  {:>from_w$} → {:<to_w$}  {status}",
-                check.dependency.name,
+                name_cell(check),
                 from,
                 to,
                 name_w = name_width,
@@ -243,7 +246,7 @@ impl TableRenderer {
         // escape, not whitespace, so nothing is trimmed there.
         let row = format!(
             "  {:<name_w$}  {:>from_w$} → {:<to_w$}  {}{}",
-            check.dependency.name,
+            name_cell(check),
             from,
             to,
             severity_str,
@@ -284,6 +287,15 @@ impl TableRenderer {
     }
 }
 
+/// The name column. A dependency from a non-default registry carries the
+/// registry, so it never reads as the default registry's crate of that name.
+fn name_cell(check: &DependencyCheck) -> String {
+    match &check.dependency.registry {
+        Some(registry) => format!("{} ({registry})", check.dependency.name),
+        None => check.dependency.name.clone(),
+    }
+}
+
 /// The "from" column. An unproven installed version prints `?` rather than an
 /// empty cell, which is what a spec with no version looks like.
 fn from_cell(check: &DependencyCheck) -> String {
@@ -312,7 +324,7 @@ mod tests {
                 source_file: PathBuf::from("package.json"),
                 line_number: Some(3),
                 original_line: String::new(),
-                manifest_key: None,
+                manifest_key: None, registry: None,
                 section: Some("dependencies".to_string()),
             },
             installed: Installed::Locked(Version::new(1, 2, 3)),
