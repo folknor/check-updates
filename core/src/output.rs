@@ -1,4 +1,4 @@
-use crate::types::{DependencyCheck, UpdateBlocker, UpdateSeverity};
+use crate::types::{DependencyCheck, Installed, UpdateBlocker, UpdateSeverity};
 use colored::Colorize;
 use std::collections::HashSet;
 
@@ -36,11 +36,11 @@ impl TableRenderer {
     /// declaration change made the duplicates visible. Doing it here is what
     /// the name has always claimed, and it cannot be forgotten by a new caller.
     ///
-    /// The key is the name plus the *rendered* target, not the target itself:
-    /// two declarations that resolve to the same version through different
-    /// specs produce the same row, and one row is what should be printed. A
-    /// declaration that resolves somewhere else keeps its own row, because the
-    /// difference is visible in the table.
+    /// The key is every fact the row displays: the name, the rendered "from"
+    /// and target cells, and the blocker marker. Two declarations that render
+    /// identically produce one row. Any difference keeps both - in particular
+    /// a declaration whose installed version is unknown must not collapse into
+    /// a known one with the same target, which would hide the unknown state.
     ///
     /// What deliberately stays in the callers is the *filtering* - `has_update`
     /// and the `--update`/severity policy. That is a question about which
@@ -48,7 +48,7 @@ impl TableRenderer {
     /// not see, and it is not a display concern. Dedup is idempotent, so a
     /// caller that still filters and dedups is correct too, just redundant.
     pub fn render_deduped(&self, checks: &[&DependencyCheck], header: &str) {
-        let mut seen: HashSet<(&str, String)> = HashSet::new();
+        let mut seen: HashSet<(&str, String, String, Option<UpdateBlocker>)> = HashSet::new();
         let deduped: Vec<&DependencyCheck> = checks
             .iter()
             .copied()
@@ -58,7 +58,12 @@ impl TableRenderer {
                     .as_ref()
                     .map(std::string::ToString::to_string)
                     .unwrap_or_default();
-                seen.insert((c.dependency.name.as_str(), target))
+                seen.insert((
+                    c.dependency.name.as_str(),
+                    from_cell(c),
+                    target,
+                    c.update_blocker(),
+                ))
             })
             .collect();
         let checks: &[&DependencyCheck] = &deduped;
@@ -94,13 +99,7 @@ impl TableRenderer {
 
         let max_from = checks
             .iter()
-            .map(|c| {
-                c.current_version()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default()
-                    .chars()
-                    .count()
-            })
+            .map(|c| from_cell(c).chars().count())
             .max()
             .unwrap_or(0);
 
@@ -187,10 +186,7 @@ impl TableRenderer {
         from_width: usize,
         to_width: usize,
     ) -> String {
-        let from = check
-            .current_version()
-            .map(std::string::ToString::to_string)
-            .unwrap_or_default();
+        let from = from_cell(check);
 
         let to = check
             .target
@@ -288,10 +284,22 @@ impl TableRenderer {
     }
 }
 
+/// The "from" column. An unproven installed version prints `?` rather than an
+/// empty cell, which is what a spec with no version looks like.
+fn from_cell(check: &DependencyCheck) -> String {
+    if matches!(check.installed, Installed::Unknown(_)) {
+        return "?".to_string();
+    }
+    check
+        .current_version()
+        .map(std::string::ToString::to_string)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::TableRenderer;
-    use crate::types::{Dependency, DependencyCheck, UpdateSeverity};
+    use crate::types::{Dependency, DependencyCheck, Installed, UpdateSeverity};
     use crate::version::{Version, VersionSpec};
     use std::path::PathBuf;
 
@@ -307,7 +315,7 @@ mod tests {
                 manifest_key: None,
                 section: Some("dependencies".to_string()),
             },
-            installed: Some(Version::new(1, 2, 3)),
+            installed: Installed::Locked(Version::new(1, 2, 3)),
             in_range: None,
             latest: target.clone(),
             target: Some(target.clone()),
@@ -375,7 +383,7 @@ mod tests {
         let renderer = TableRenderer::new(false);
         let dependency = check(VersionSpec::Caret(Version::new(1, 2, 3)), true).dependency;
         let installed = Version::new(1, 2, 3);
-        let failed = DependencyCheck::unchecked(&dependency, Some(&installed));
+        let failed = DependencyCheck::unchecked(&dependency, Installed::Locked(installed));
 
         let row = renderer.format_row(&failed, 8, 6, 6);
         assert!(

@@ -1,4 +1,4 @@
-use crate::types::{Dependency, DependencyCheck, PackageInfo, UpdateSeverity};
+use crate::types::{Dependency, DependencyCheck, Installed, PackageInfo, UpdateSeverity};
 use crate::version::{Version, VersionSpec};
 
 /// Resolves dependencies and determines what updates are available
@@ -14,16 +14,20 @@ impl DependencyResolver {
         &self,
         dependency: &Dependency,
         package_info: &PackageInfo,
-        installed: Option<&Version>,
+        installed: &Installed,
     ) -> DependencyCheck {
         let latest = package_info.latest.clone();
 
         // Calculate "in range" - latest version that satisfies the constraint
-        let in_range =
-            self.calculate_in_range(&dependency.version_spec, &package_info.versions, installed);
+        let in_range = self.calculate_in_range(
+            &dependency.version_spec,
+            &package_info.versions,
+            installed.version(),
+        );
 
-        // Determine the target version for display
-        let current = installed.or_else(|| dependency.version_spec.base_version());
+        // The comparison baseline: locked version, declared floor, or nothing
+        // when resolution is unknown (see `Installed`).
+        let current = installed.current(&dependency.version_spec);
 
         let (target, target_spec) =
             self.calculate_target(&dependency.version_spec, &in_range, &latest, current);
@@ -40,13 +44,13 @@ impl DependencyResolver {
         let lookup_date = |v: Option<&Version>| -> Option<String> {
             v.and_then(|ver| package_info.published_at.get(&ver.original).cloned())
         };
-        let installed_released_at = lookup_date(installed);
+        let installed_released_at = lookup_date(installed.version());
         let target_released_at = lookup_date(target.as_ref());
         let latest_released_at = lookup_date(Some(&latest));
 
         DependencyCheck {
             dependency: dependency.clone(),
-            installed: installed.cloned(),
+            installed: installed.clone(),
             in_range,
             latest,
             target,
@@ -266,7 +270,7 @@ mod tests {
         let pkg_info = create_package_info("requests", &["2.28.0", "2.32.3", "3.1.0"]);
 
         let installed = Version::from_str("2.28.0").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, Some(&installed));
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
 
         // Target should be 2.32.3 (in-range update)
         assert!(result.target.is_some());
@@ -285,7 +289,7 @@ mod tests {
 
         // Installed at latest in-range (2.3.3)
         let installed = Version::from_str("2.3.3").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, Some(&installed));
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
 
         // Target should be 3.0.0 (no in-range update, so force)
         assert!(result.target.is_some());
@@ -305,7 +309,7 @@ mod tests {
         let dep = create_test_dependency("numpy", "==1.24.*");
         let pkg_info = create_package_info("numpy", &["1.24.0", "1.24.4", "1.26.0"]);
 
-        let result = resolver.resolve(&dep, &pkg_info, None);
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::Declared);
 
         assert_eq!(result.in_range.as_ref().unwrap().to_string(), "1.24.4");
         assert_eq!(result.target.as_ref().unwrap().to_string(), "1.24.4");
@@ -326,7 +330,7 @@ mod tests {
         let pkg_info = create_package_info("requests", &["2.28.0", "2.32.3", "3.1.0"]);
 
         let installed = Version::from_str("2.28.0").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, Some(&installed));
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
 
         assert_eq!(result.in_range.as_ref().unwrap().to_string(), "2.32.3");
         assert_eq!(result.severity, Some(UpdateSeverity::Minor));
@@ -347,7 +351,7 @@ mod tests {
         let pkg_info = create_package_info("serde", &["1.0.9", "2.1.0", "2.4.2", "3.0.0"]);
 
         let installed = Version::from_str("2.1.0").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, Some(&installed));
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
 
         assert_eq!(result.in_range.as_ref().unwrap().to_string(), "2.4.2");
     }
@@ -402,11 +406,28 @@ mod tests {
         let pkg_info = create_package_info("flask", &["1.2.0-rc1", "1.2.0"]);
 
         let installed = Version::from_str("1.2.0-rc1").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, Some(&installed));
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
 
         assert_eq!(result.target.as_ref().unwrap().to_string(), "1.2.0");
         assert_eq!(result.severity, Some(UpdateSeverity::Patch));
         assert!(result.will_update(false, false));
+    }
+
+    // Unknown resolution must never hide a release: with `^3.0.0` declared and
+    // an override that may have installed 1.x, the floor 3.0.0 would make the
+    // registry latest look current. The row targets latest and is not writable.
+    #[test]
+    fn unknown_resolution_reports_latest_and_writes_nothing() {
+        let resolver = DependencyResolver::new();
+        let dep = create_test_dependency("foo", "^3.0.0");
+        let pkg_info = create_package_info("foo", &["1.0.0", "3.0.0"]);
+
+        let unknown = Installed::Unknown("override not modelled".to_string());
+        let result = resolver.resolve(&dep, &pkg_info, &unknown);
+
+        assert_eq!(result.target.as_ref().unwrap().to_string(), "3.0.0");
+        assert_eq!(result.severity, None);
+        assert!(!result.will_update(true, true));
     }
 
     #[test]
@@ -416,7 +437,7 @@ mod tests {
         let pkg_info = create_package_info("flask", &["2.0.0", "2.3.3"]);
 
         let installed = Version::from_str("2.3.3").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, Some(&installed));
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
 
         // No update needed
         assert!(result.target.is_none());

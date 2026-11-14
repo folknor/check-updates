@@ -87,7 +87,7 @@ pub enum UpdateSeverity {
 /// rendering it identically to a row `-uf` would happily write, is the failure
 /// mode: the user is told nothing is available when in fact something is, and
 /// the reason it cannot be written is invisible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateBlocker {
     /// The declared constraint parsed to [`VersionSpec::Complex`]: a real
@@ -103,6 +103,10 @@ pub enum UpdateBlocker {
     /// The spec is modellable, but no writable target spec was produced - the
     /// resolver could not express the target in the declaration's own form.
     NoWritableTarget,
+    /// The installed version could not be proven (see [`Installed::Unknown`]),
+    /// so there is no baseline to compute a safe rewrite from. The row still
+    /// names latest; reinstalling or fixing the lock file makes it writable.
+    UnknownInstalled,
 }
 
 impl UpdateBlocker {
@@ -113,6 +117,7 @@ impl UpdateBlocker {
             UpdateBlocker::UnmodellableSpec => "[not updatable: spec]",
             UpdateBlocker::UnconstrainedSpec => "[not updatable: no constraint]",
             UpdateBlocker::NoWritableTarget => "[not updatable: no target]",
+            UpdateBlocker::UnknownInstalled => "[not updatable: installed unknown]",
         }
     }
 
@@ -130,6 +135,84 @@ impl UpdateBlocker {
             UpdateBlocker::NoWritableTarget => {
                 "no target could be expressed in this declaration's own syntax, so -u leaves it alone even with --force"
             }
+            UpdateBlocker::UnknownInstalled => {
+                "the installed version could not be read from the lock file, so the row is compared against latest and -u leaves it alone; reinstall to refresh the lock file"
+            }
+        }
+    }
+}
+
+/// What a tool knows about the installed version of one dependency.
+///
+/// Three states, not an `Option`, because "no installed version" used to mean
+/// two different things that must be compared differently:
+///
+/// - [`Installed::Declared`]: nothing was ever locked (no lock file, and
+///   nothing that could have redirected resolution). The declaration's floor
+///   is the honest baseline, and an update computed from it may be written.
+/// - [`Installed::Unknown`]: a lock file or resolution mechanism exists, but
+///   this dependency's resolution could not be proven - the lock file has no
+///   entry for its importer, the entry is unreadable, or an override mechanism
+///   the tool does not model may have redirected it. Any version substituted
+///   here could be wrong in the direction that hides a newer release (an
+///   override can install *below* the declared floor), so there is no current
+///   version at all: the row is reported against `latest` and never written.
+///
+/// See `reference/resolution-principles.md`, rules 3 and 4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Installed {
+    /// The lock file proves this version is what the declaration resolved to.
+    Locked(Version),
+    /// Nothing was locked; compare against the declaration's floor.
+    Declared,
+    /// Resolution exists but could not be proven for this dependency.
+    Unknown(String),
+}
+
+impl Installed {
+    /// The proven installed version, if any.
+    pub fn version(&self) -> Option<&Version> {
+        match self {
+            Installed::Locked(v) => Some(v),
+            Installed::Declared | Installed::Unknown(_) => None,
+        }
+    }
+
+    /// The version comparisons start from: the locked version, the declared
+    /// floor when nothing was locked, and nothing when resolution is unknown.
+    pub fn current<'a>(&'a self, spec: &'a VersionSpec) -> Option<&'a Version> {
+        match self {
+            Installed::Locked(v) => Some(v),
+            Installed::Declared => spec.floor_version(),
+            Installed::Unknown(_) => None,
+        }
+    }
+
+    /// Stable tag for the JSON report.
+    pub fn status(&self) -> &'static str {
+        match self {
+            Installed::Locked(_) => "locked",
+            Installed::Declared => "declared",
+            Installed::Unknown(_) => "unknown",
+        }
+    }
+
+    /// Why resolution is unknown, when it is.
+    pub fn unknown_reason(&self) -> Option<&str> {
+        match self {
+            Installed::Unknown(reason) => Some(reason),
+            Installed::Locked(_) | Installed::Declared => None,
+        }
+    }
+}
+
+impl From<Option<Version>> for Installed {
+    /// For tools whose lock files carry no per-importer uncertainty: a lock
+    /// entry is `Locked`, its absence is `Declared`.
+    fn from(version: Option<Version>) -> Self {
+        match version {
+            Some(v) => Installed::Locked(v),
+            None => Installed::Declared,
         }
     }
 }
@@ -139,8 +222,8 @@ impl UpdateBlocker {
 pub struct DependencyCheck {
     /// The original dependency
     pub dependency: Dependency,
-    /// Currently installed version (from lock file)
-    pub installed: Option<Version>,
+    /// What is known about the installed version
+    pub installed: Installed,
     /// The latest version this dependency can move to while staying within the
     /// spirit of its constraint.
     ///
@@ -217,9 +300,16 @@ impl Serialize for DependencyCheck {
             + usize::from(self.latest_released_at.is_some())
             + usize::from(blocker.is_some());
 
-        let mut state = serializer.serialize_struct("DependencyCheck", 10 + optional)?;
+        let reason = self.installed.unknown_reason();
+        let optional = optional + usize::from(reason.is_some());
+
+        let mut state = serializer.serialize_struct("DependencyCheck", 11 + optional)?;
         state.serialize_field("dependency", &self.dependency)?;
-        state.serialize_field("installed", &self.installed)?;
+        state.serialize_field("installed", &self.installed.version())?;
+        state.serialize_field("installed_status", self.installed.status())?;
+        if let Some(reason) = reason {
+            state.serialize_field("installed_unknown_reason", reason)?;
+        }
         state.serialize_field("in_range", &self.in_range)?;
         state.serialize_field("latest", &self.reported_latest())?;
         state.serialize_field("target", &self.target)?;
@@ -254,15 +344,16 @@ impl DependencyCheck {
     /// the version the declaration names, else `0.0.0`) purely as a placeholder.
     /// It is never reported: [`DependencyCheck::reported_latest`] returns `None`
     /// for a failed check and the JSON carries `latest: null`.
-    pub fn unchecked(dependency: &Dependency, installed: Option<&Version>) -> Self {
+    pub fn unchecked(dependency: &Dependency, installed: Installed) -> Self {
         let placeholder = installed
+            .version()
             .or_else(|| dependency.version_spec.base_version())
             .cloned()
             .unwrap_or_else(|| Version::new(0, 0, 0));
 
         Self {
             dependency: dependency.clone(),
-            installed: installed.cloned(),
+            installed,
             in_range: None,
             latest: placeholder,
             target: None,
@@ -341,6 +432,10 @@ impl DependencyCheck {
             return None;
         }
 
+        if matches!(self.installed, Installed::Unknown(_)) {
+            return Some(UpdateBlocker::UnknownInstalled);
+        }
+
         Some(match &self.dependency.version_spec {
             VersionSpec::Complex(_) => UpdateBlocker::UnmodellableSpec,
             VersionSpec::Any => UpdateBlocker::UnconstrainedSpec,
@@ -364,11 +459,9 @@ impl DependencyCheck {
         }
     }
 
-    /// Get the current version (installed or from spec)
+    /// The version comparisons start from. See [`Installed::current`].
     pub fn current_version(&self) -> Option<&Version> {
-        self.installed
-            .as_ref()
-            .or_else(|| self.dependency.version_spec.base_version())
+        self.installed.current(&self.dependency.version_spec)
     }
 }
 
@@ -388,7 +481,7 @@ mod tests {
                 manifest_key: None,
                 section: Some("dependencies".to_string()),
             },
-            installed: Some(Version::new(6, 0, 0)),
+            installed: Installed::Locked(Version::new(6, 0, 0)),
             in_range: None,
             latest: target.clone(),
             target: Some(target.clone()),
@@ -499,6 +592,7 @@ mod tests {
             UpdateBlocker::UnmodellableSpec,
             UpdateBlocker::UnconstrainedSpec,
             UpdateBlocker::NoWritableTarget,
+            UpdateBlocker::UnknownInstalled,
         ];
 
         for (i, a) in all.iter().enumerate() {
@@ -519,7 +613,7 @@ mod tests {
     fn a_failed_check_offers_nothing_and_is_not_an_update() {
         let dependency = check(UpdateSeverity::Patch).dependency;
         let installed = Version::new(6, 0, 0);
-        let failed = DependencyCheck::unchecked(&dependency, Some(&installed));
+        let failed = DependencyCheck::unchecked(&dependency, Installed::Locked(installed.clone()));
 
         assert!(failed.check_failed);
         assert!(!failed.has_update());
@@ -541,9 +635,37 @@ mod tests {
         let mut dependency = check(UpdateSeverity::Patch).dependency;
         dependency.version_spec = VersionSpec::Any;
 
-        let failed = DependencyCheck::unchecked(&dependency, None);
+        let failed = DependencyCheck::unchecked(&dependency, Installed::Declared);
         assert_eq!(failed.reported_latest(), None);
         assert_eq!(failed.current_version(), None);
+    }
+
+    /// An upper bound is not a current version. `<3.0.0` used to report 3.0.0
+    /// as current when nothing was locked, so a registry latest of 2.0.0 looked
+    /// like a downgrade and the row showed no update.
+    #[test]
+    fn an_upper_bound_is_never_the_current_version() {
+        let mut row = check(UpdateSeverity::Patch);
+        row.installed = Installed::Declared;
+        for spec in [
+            VersionSpec::LessThan(Version::new(3, 0, 0)),
+            VersionSpec::Maximum(Version::new(3, 0, 0)),
+            VersionSpec::NotEqual(Version::new(3, 0, 0)),
+        ] {
+            row.dependency.version_spec = spec;
+            assert_eq!(row.current_version(), None);
+        }
+    }
+
+    /// Unknown resolution has no current version even when the declaration
+    /// names a floor: an unmodelled override may have installed below it.
+    #[test]
+    fn unknown_resolution_has_no_current_version() {
+        let mut row = check(UpdateSeverity::Patch);
+        row.installed = Installed::Unknown("no importer".to_string());
+        assert_eq!(row.current_version(), None);
+        row.installed = Installed::Declared;
+        assert_eq!(row.current_version(), Some(&Version::new(6, 0, 0)));
     }
 
     #[test]

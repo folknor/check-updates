@@ -10,5 +10,5 @@ pub use fs::{AtomicWriteError, write_atomically};
 pub use output::TableRenderer;
 pub use progress::progress_bar;
 pub use resolver::DependencyResolver;
-pub use types::{Dependency, DependencyCheck, PackageInfo, UpdateSeverity};
+pub use types::{Dependency, DependencyCheck, Installed, PackageInfo, UpdateSeverity};
 pub use version::{Version, VersionError, VersionSpec};

@@ -362,7 +362,7 @@ mod tests {
                 manifest_key: None,
                 section: None,
             },
-            installed: Some(Version::from_str(spec_str).unwrap()),
+            installed: check_updates_core::Installed::Locked(Version::from_str(spec_str).unwrap()),
             in_range: Some(target.clone()),
             latest: target.clone(),
             target: Some(target.clone()),

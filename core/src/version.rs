@@ -990,6 +990,20 @@ impl VersionSpec {
         }
     }
 
+    /// The lowest version this spec can be said to sit at, for use as a
+    /// current version when nothing was locked.
+    ///
+    /// Like [`VersionSpec::base_version`] except for specs whose named version
+    /// is a ceiling or an exclusion (`<`, `<=`, `!=`): the version they name is
+    /// not one the dependency is on, and treating it as current made every
+    /// release below it look like a downgrade, hiding real updates.
+    pub fn floor_version(&self) -> Option<&Version> {
+        match self {
+            VersionSpec::Maximum(_) | VersionSpec::LessThan(_) | VersionSpec::NotEqual(_) => None,
+            _ => self.base_version(),
+        }
+    }
+
     /// Get the base version from the spec (for comparison)
     pub fn base_version(&self) -> Option<&Version> {
         match self {

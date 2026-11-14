@@ -17,7 +17,8 @@ use ccu::output::GlobalTableRenderer;
 use ccu::parsers::{CargoLockParser, CargoTomlParser, DependencyParser};
 use ccu::updater::FileUpdater;
 use check_updates_core::{
-    DependencyCheck, DependencyResolver, TableRenderer, UpdateSeverity, Version, progress_bar,
+    DependencyCheck, DependencyResolver, Installed, TableRenderer, UpdateSeverity, Version,
+    progress_bar,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -490,8 +491,9 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         // A crate crates.io never answered for keeps a check of its own rather
         // than being dropped: the run was asked about it, and silence about it
         // reads as "up to date" in both the table and the JSON.
+        let installed = Installed::from(installed.cloned());
         let check = match package_infos.get(&dependency.name) {
-            Some(package_info) => resolver.resolve(dependency, package_info, installed),
+            Some(package_info) => resolver.resolve(dependency, package_info, &installed),
             None => DependencyCheck::unchecked(dependency, installed),
         };
         checks.push(check);
@@ -633,7 +635,9 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{dedupe_declarations, retarget_forced};
-    use check_updates_core::{Dependency, DependencyCheck, UpdateSeverity, Version, VersionSpec};
+    use check_updates_core::{
+        Dependency, DependencyCheck, Installed, UpdateSeverity, Version, VersionSpec,
+    };
     use std::path::PathBuf;
 
     /// One workspace-inherited declaration as the parser emits it: every
@@ -649,7 +653,7 @@ mod tests {
                 manifest_key: None,
                 section: Some(section.to_string()),
             },
-            installed: Some(Version::new(1, 0, 190)),
+            installed: Installed::Locked(Version::new(1, 0, 190)),
             in_range: Some(Version::new(1, 0, 195)),
             latest: Version::new(2, 1, 0),
             target: Some(Version::new(1, 0, 195)),
@@ -671,7 +675,8 @@ mod tests {
     fn a_failed_lookup_stays_in_the_checks_array() {
         let resolved = inherited_check("dependencies");
         let installed = Version::new(1, 0, 190);
-        let failed = DependencyCheck::unchecked(&resolved.dependency, Some(&installed));
+        let failed =
+            DependencyCheck::unchecked(&resolved.dependency, Installed::Locked(installed.clone()));
 
         let json = serde_json::to_value(&failed).expect("check serializes");
         assert_eq!(json["check_failed"], true);

@@ -1,18 +1,19 @@
 use anyhow::{Context, Result};
 use check_updates_core::{
-    DependencyCheck, DependencyResolver, UpdateSeverity, Version, progress_bar,
+    Dependency, DependencyCheck, DependencyResolver, Installed, UpdateSeverity, progress_bar,
 };
 use serde::Serialize;
 use clap::Parser;
 use colored::Colorize;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use ncu::cli::Args;
-use ncu::detector::ProjectDetector;
+use ncu::detector::{LockfileState, ProjectDetector, importer_key};
 use ncu::global::{GlobalCheck, GlobalPackageDiscovery, generate_upgrade_commands};
 use ncu::npm::{FetchError, NpmClient};
 use ncu::output::{GlobalTableRenderer, TableRenderer};
-use ncu::parsers::{LockfileParser, PackageJsonParser};
+use ncu::parsers::{LockIndex, PackageJsonParser, Request, Resolution};
 use ncu::updater::FileUpdater;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -97,13 +98,140 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
     forced
 }
 
-fn emit_json_project(checks: &[DependencyCheck], errors: &[FetchError]) -> Result<()> {
+/// Where installed versions come from for this run.
+enum LockSource {
+    /// A parsed lock file, with the directory importer keys are relative to.
+    Index(LockIndex, PathBuf),
+    /// Nothing was ever locked: the declared floor is the baseline.
+    None,
+    /// Installed versions cannot be known for any dependency, for this reason.
+    Unknown(String),
+}
+
+impl LockSource {
+    fn installed(
+        &self,
+        dep: &Dependency,
+        manifests: &HashMap<PathBuf, serde_json::Value>,
+    ) -> Installed {
+        let (index, lock_dir) = match self {
+            LockSource::Index(index, dir) => (index, dir),
+            LockSource::None => return Installed::Declared,
+            LockSource::Unknown(reason) => return Installed::Unknown(reason.clone()),
+        };
+
+        let manifest_dir = dep
+            .source_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let Some(importer) = importer_key(lock_dir, manifest_dir) else {
+            return Installed::Unknown(
+                "this package's directory could not be located in the lock file's workspace"
+                    .to_string(),
+            );
+        };
+
+        // Lock files key edges by the name the manifest declares, which is
+        // the alias for an `npm:` dependency, not the upstream name.
+        let local_key = dep.manifest_key.as_deref().unwrap_or(&dep.name);
+        let raw_spec = manifests
+            .get(&dep.source_file)
+            .zip(dep.section.as_deref())
+            .and_then(|(json, section)| json.get(section)?.get(local_key)?.as_str())
+            .unwrap_or("");
+
+        let request = Request {
+            importer: &importer,
+            local_key,
+            upstream: &dep.name,
+            raw_spec,
+            section: dep.section.as_deref().unwrap_or(""),
+        };
+        let resolution = index.lookup(&request);
+        match resolution {
+            Resolution::Resolved(version) => Installed::Locked(version),
+            other => Installed::Unknown(other.reason().unwrap_or_default()),
+        }
+    }
+}
+
+/// One diagnostic about how the run was set up or what it could not resolve.
+/// Printed to stderr grouped by message, and carried in the JSON report so a
+/// consumer can tell an unknown installed version from a real one.
+#[derive(Serialize)]
+struct Warning {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<PathBuf>,
+    message: String,
+}
+
+impl Warning {
+    fn general(kind: &'static str, message: String) -> Self {
+        Self {
+            kind,
+            package: None,
+            file: None,
+            message,
+        }
+    }
+
+    fn for_dep(kind: &'static str, dep: &Dependency, message: String) -> Self {
+        Self {
+            kind,
+            package: Some(dep.name.clone()),
+            file: Some(dep.source_file.clone()),
+            message,
+        }
+    }
+}
+
+/// Group warnings by message so a lock file with no importer for a member
+/// prints once with the affected packages, not once per dependency.
+fn print_warnings(warnings: &[Warning]) {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for warning in warnings {
+        let names = match groups.iter_mut().find(|(m, _)| *m == warning.message) {
+            Some((_, names)) => names,
+            None => {
+                groups.push((&warning.message, Vec::new()));
+                let last = groups.len() - 1;
+                &mut groups[last].1
+            }
+        };
+        if let Some(package) = &warning.package
+            && !names.contains(&package.as_str())
+        {
+            names.push(package);
+        }
+    }
+    for (message, names) in groups {
+        if names.is_empty() {
+            eprintln!("warning: {message}");
+        } else {
+            eprintln!(
+                "warning: installed version unknown for {}: {message}",
+                names.join(", ")
+            );
+        }
+    }
+}
+
+fn emit_json_project(
+    checks: &[DependencyCheck],
+    errors: &[FetchError],
+    warnings: &[Warning],
+) -> Result<()> {
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "mode": "project",
         "checks": checks,
         "errors": errors_to_json(errors),
+        "warnings": warnings,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -262,35 +390,86 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         anyhow::bail!("Project path does not exist: {project_path:?}");
     }
 
-    // Detect package.json files
+    // Detect package.json files and the lock file that governs them
     let detector = ProjectDetector::new(project_path.clone());
-    let detected_files = detector.detect()?;
+    let workspace = detector.workspace()?;
+    let detected_files = &workspace.manifests;
 
     if detected_files.is_empty() {
         if args.json {
-            emit_json_project(&[], &[])?;
+            emit_json_project(&[], &[], &[])?;
         } else {
             println!("No package.json files found in {project_path:?}");
         }
         return Ok(());
     }
 
-    // Parse lock file for installed versions
-    let installed_versions: HashMap<String, Version> =
-        if let Some(lockfile_type) = detector.detect_lockfile() {
-            let lockfile_path = detector.lockfile_path(lockfile_type);
-            LockfileParser::new()
-                .parse(&lockfile_path, lockfile_type)
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
+    // Load the governing lock file. A failure to read it is a warning and
+    // makes every installed version unknown - never an empty map, which is
+    // indistinguishable from "nothing installed".
+    let mut warnings: Vec<Warning> = workspace
+        .diagnostics
+        .iter()
+        .map(|message| Warning::general("setup", message.clone()))
+        .collect();
+    // One source per manifest, each lock file loaded once however many
+    // manifests it governs.
+    let mut sources: Vec<LockSource> = Vec::new();
+    let mut source_of: HashMap<PathBuf, usize> = HashMap::new();
+    let mut loaded: HashMap<PathBuf, usize> = HashMap::new();
+    for context in &workspace.manifests {
+        let file = &context.file;
+        let index = match &context.lockfile {
+            LockfileState::Found { path, kind, dir } => {
+                if let Some(&i) = loaded.get(path) {
+                    i
+                } else {
+                    let source = match LockIndex::load(path, *kind, &context.lock_context) {
+                        Ok(index) => LockSource::Index(index, dir.clone()),
+                        Err(e) => LockSource::Unknown(format!("{e:#}")),
+                    };
+                    sources.push(source);
+                    loaded.insert(path.clone(), sources.len() - 1);
+                    sources.len() - 1
+                }
+            }
+            LockfileState::None => {
+                sources.push(match &context.resolution_altered {
+                    Some(reason) => LockSource::Unknown(format!(
+                        "no lock file, and {reason}, so the declared range is not proof of what is installed"
+                    )),
+                    None => {
+                        warnings.push(Warning::general(
+                            "no-lockfile",
+                            format!(
+                                "no lock file governs {}; installed versions are the declared ranges' floors",
+                                file.path.display()
+                            ),
+                        ));
+                        LockSource::None
+                    }
+                });
+                sources.len() - 1
+            }
+            LockfileState::Unknown(reason) => {
+                sources.push(LockSource::Unknown(reason.clone()));
+                sources.len() - 1
+            }
         };
+        source_of.insert(file.path.clone(), index);
+    }
 
     // Parse all package.json files
     let parser = PackageJsonParser::new();
     let mut all_deps = Vec::new();
+    let mut manifests: HashMap<PathBuf, serde_json::Value> = HashMap::new();
 
-    for file in &detected_files {
+    for file in detected_files.iter().map(|c| &c.file) {
+        if let Ok(content) = std::fs::read_to_string(&file.path)
+            && let Ok(json) = serde_json::from_str(&content)
+        {
+            manifests.insert(file.path.clone(), json);
+        }
         let deps = parser
             .parse(&file.path)
             .with_context(|| format!("Failed to parse {}", file.path.display()))?;
@@ -299,8 +478,9 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 
     if all_deps.is_empty() {
         if args.json {
-            emit_json_project(&[], &[])?;
+            emit_json_project(&[], &[], &warnings)?;
         } else {
+            print_warnings(&warnings);
             println!("No dependencies found");
         }
         return Ok(());
@@ -310,8 +490,18 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // declared in several workspace members, or in both `dependencies` and
     // `devDependencies` of one manifest, each with its own range. Collapsing those by
     // name reported only the first and silently hid the rest.
+    //
+    // The local key is part of the identity: two `npm:` aliases of one
+    // package in one table are two declarations with their own lock edges.
     let mut seen = HashSet::new();
-    all_deps.retain(|d| seen.insert((d.source_file.clone(), d.section.clone(), d.name.clone())));
+    all_deps.retain(|d| {
+        seen.insert((
+            d.source_file.clone(),
+            d.section.clone(),
+            d.name.clone(),
+            d.manifest_key.clone(),
+        ))
+    });
 
     // Query npm registry. The registry answer is per package, so ask once per distinct
     // name even though several declarations may share it.
@@ -348,12 +538,18 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     let mut checks = Vec::new();
 
     for dep in &all_deps {
-        let installed = installed_versions.get(&dep.name);
+        let installed = match source_of.get(&dep.source_file) {
+            Some(&i) => sources[i].installed(dep, &manifests),
+            None => Installed::Unknown("no lock file was selected for this manifest".to_string()),
+        };
+        if let Some(reason) = installed.unknown_reason() {
+            warnings.push(Warning::for_dep("installed-unknown", dep, reason.to_string()));
+        }
         // A package the registry never answered for keeps a check of its own
         // rather than being dropped: the run was asked about it, and silence
         // about it reads as "up to date" in both the table and the JSON.
         let check = match package_infos.get(&dep.name) {
-            Some(info) => resolver.resolve(dep, info, installed),
+            Some(info) => resolver.resolve(dep, info, &installed),
             None => DependencyCheck::unchecked(dep, installed),
         };
         checks.push(check);
@@ -365,16 +561,18 @@ async fn run_project_mode(args: &Args) -> Result<()> {
             let updater = FileUpdater::new();
             let _ = updater.apply_updates(&checks, args.minor, args.force)?;
         }
-        emit_json_project(&checks, &errors)?;
+        emit_json_project(&checks, &errors, &warnings)?;
         return Ok(());
     }
+
+    print_warnings(&warnings);
 
     // In update mode only list what the severity filter will actually write,
     // so -u/-um never claim to have applied a major bump they skipped.
     //
     // Dependencies are tracked per declaration site, so the same package declared in two
-    // workspace members produces two checks. Collapse rows that agree on name and target
-    // (matching ccu), so only genuinely different ranges show up as separate rows.
+    // workspace members produces two checks; `render_deduped` collapses the ones that
+    // would print identically.
     //
     // Under `-uf` the rows are retargeted onto `latest` first, because that is
     // what `apply_updates` will write. The retargeting is a display copy; the
@@ -383,7 +581,6 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         (args.update && args.force).then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
 
-    let mut seen_rows: HashSet<String> = HashSet::new();
     let to_render: Vec<&DependencyCheck> = display_checks
         .iter()
         // A package that could not be checked is listed outside update mode,
@@ -395,17 +592,6 @@ async fn run_project_mode(args: &Args) -> Result<()> {
                 return !args.update;
             }
             c.has_update() && (!args.update || c.will_update(args.minor, args.force))
-        })
-        .filter(|c| {
-            let key = format!(
-                "{}:{}",
-                c.dependency.name,
-                c.target
-                    .as_ref()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default()
-            );
-            seen_rows.insert(key)
         })
         .collect();
 

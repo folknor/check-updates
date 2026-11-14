@@ -1,6 +1,28 @@
+//! Which manifests to check, and which lock file answers for them.
+//!
+//! Three questions that must stay separate, because each has its own failure
+//! mode when it is answered from the other two:
+//!
+//! - **Membership**: which directories are workspace members. That is the
+//!   package manager's rule, not a union of every file that could declare
+//!   members: pnpm reads `pnpm-workspace.yaml` and ignores `package.json`
+//!   `workspaces`; npm, yarn and bun read `package.json` `workspaces`. The
+//!   manager is identified by the lock file sitting next to the declaration.
+//! - **Ownership**: which lock file governs a project. A project claimed by an
+//!   ancestor workspace is governed by that workspace's lock file, never by a
+//!   stray lock file of its own (npm and yarn ignore those), except where pnpm
+//!   is explicitly told to keep per-project lock files.
+//! - **Eligibility**: whether the governing lock file may be read at all
+//!   (`lockfile: false` makes pnpm ignore one that is still on disk).
+//!
+//! A missing importer inside the governing lock file is answered by the lock
+//! file lookup as "no importer", not by switching to some other lock file.
+
 use anyhow::Result;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+
+use crate::parsers::{LockContext, LockfileType};
 
 /// Directory names that never contain a workspace member's own `package.json`,
 /// only installed or vendored third-party copies of one.
@@ -10,6 +32,124 @@ const NEVER_A_MEMBER: &[&str] = &["node_modules", "bower_components", "jspm_pack
 #[derive(Debug, Clone)]
 pub struct DetectedFile {
     pub path: PathBuf,
+}
+
+/// Workspace member patterns, as the governing package manager reads them.
+#[derive(Debug, Clone, Default)]
+struct Membership {
+    include: Vec<String>,
+    /// pnpm `!pattern` exclusions.
+    exclude: Vec<String>,
+}
+
+/// The lock file a run resolves installed versions from.
+#[derive(Debug, Clone)]
+pub enum LockfileState {
+    /// Read this file; importer keys are relative to `dir`.
+    Found {
+        path: PathBuf,
+        kind: LockfileType,
+        dir: PathBuf,
+    },
+    /// No lock file governs the project.
+    None,
+    /// A lock file situation ncu cannot resolve safely; every dependency's
+    /// installed version is unknown, for this reason.
+    Unknown(String),
+}
+
+/// Everything a project-mode run needs to know about where it is.
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    /// Manifests to check, each with its own governing context. Ownership is
+    /// decided per manifest: nested workspaces mean the members found from
+    /// one root need not all be governed by it.
+    pub manifests: Vec<ManifestContext>,
+    /// Things the user should be told about how the run was set up.
+    pub diagnostics: Vec<String>,
+}
+
+/// One manifest and how its installed versions are to be read.
+#[derive(Debug, Clone)]
+pub struct ManifestContext {
+    /// The manifest, in the spelling the user's path produced.
+    pub file: DetectedFile,
+    pub lockfile: LockfileState,
+    /// When no lock file governs: why the declared floor still cannot be
+    /// trusted as the installed version (an override mechanism is declared,
+    /// or configuration that could declare one is unreadable).
+    pub resolution_altered: Option<String>,
+    pub lock_context: LockContext,
+}
+
+/// Who governs a project directory.
+enum Governor {
+    /// This directory is its own root.
+    Itself,
+    /// A claiming ancestor workspace root.
+    Ancestor(PathBuf),
+    /// An ancestor's workspace configuration could not be read, so whether it
+    /// claims the project - and so which lock file governs it - is unknown.
+    Unknowable(String),
+}
+
+/// The nearest claiming ancestor that holds a lock file governs `project`;
+/// failing that, the nearest claiming ancestor at all. A rejection does not
+/// end the search, and neither does a lock-less nested workspace: an
+/// intermediate declaration must not hide the workspace above it that
+/// actually installed this project.
+fn governor(project: &Path, diagnostics: &mut Vec<String>) -> Governor {
+    let mut nearest_claim = None;
+    for ancestor in project.ancestors().skip(1) {
+        match membership_at(ancestor, diagnostics) {
+            Err(reason) => return Governor::Unknowable(reason),
+            Ok(Some(membership)) if claims(&membership, ancestor, project) => {
+                if !lockfiles_at(ancestor).is_empty() {
+                    return Governor::Ancestor(ancestor.to_path_buf());
+                }
+                if nearest_claim.is_none() {
+                    nearest_claim = Some(ancestor.to_path_buf());
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    nearest_claim.map_or(Governor::Itself, Governor::Ancestor)
+}
+
+/// The full context for the manifest in `dir`, given who governs it.
+fn manifest_context(
+    file: DetectedFile,
+    dir: &Path,
+    governor: &Governor,
+    diagnostics: &mut Vec<String>,
+) -> ManifestContext {
+    let root = match governor {
+        Governor::Itself => dir.to_path_buf(),
+        Governor::Ancestor(root) => root.clone(),
+        Governor::Unknowable(reason) => {
+            return ManifestContext {
+                file,
+                lockfile: LockfileState::Unknown(reason.clone()),
+                resolution_altered: Some(reason.clone()),
+                lock_context: LockContext::default(),
+            };
+        }
+    };
+    let pnpm = PnpmConfig::read(&root);
+    let npmrc = Npmrc::read(&root);
+    let lockfile = select_lockfile(&root, dir, &pnpm, &npmrc, diagnostics);
+    let lock_context = lock_context(&root);
+    // pnpm runs a member's own hooks before the root's, so both count.
+    let resolution_altered = resolution_altered(&root, &pnpm)
+        .or_else(|| pnpmfile_at(dir))
+        .or_else(|| lock_context.yarn_config_error.clone());
+    ManifestContext {
+        file,
+        lockfile,
+        resolution_altered,
+        lock_context,
+    }
 }
 
 /// Detects package.json files in a project, including workspace members
@@ -22,8 +162,74 @@ impl ProjectDetector {
         Self { project_path }
     }
 
-    /// Detect all package.json files in the project
+    /// The project's manifest plus every member its own workspace declares.
     pub fn detect(&self) -> Result<Vec<DetectedFile>> {
+        let mut diagnostics = Vec::new();
+        let membership = membership_at(&self.project_path, &mut diagnostics).ok().flatten();
+        self.manifests(membership.as_ref(), &mut diagnostics)
+    }
+
+    /// Full context: manifests, the governing lock file, and how to read it.
+    pub fn workspace(&self) -> Result<Workspace> {
+        let mut diagnostics = Vec::new();
+        let project = std::path::absolute(&self.project_path)?;
+
+        let project_governor = governor(&project, &mut diagnostics);
+
+        let files = match &project_governor {
+            // A member is checked on its own; its workspace's other members
+            // were not asked about.
+            Governor::Ancestor(_) | Governor::Unknowable(_) => {
+                let manifest = self.project_path.join("package.json");
+                if manifest.exists() {
+                    vec![DetectedFile { path: manifest }]
+                } else {
+                    Vec::new()
+                }
+            }
+            Governor::Itself => {
+                let membership = match membership_at(&self.project_path, &mut diagnostics) {
+                    Ok(membership) => membership,
+                    Err(reason) => {
+                        diagnostics.push(format!("{reason}; its workspace members were not checked"));
+                        None
+                    }
+                };
+                self.manifests(membership.as_ref(), &mut diagnostics)?
+            }
+        };
+
+        let mut manifests = Vec::with_capacity(files.len());
+        for file in files {
+            let dir = file
+                .path
+                .parent()
+                .map(std::path::absolute)
+                .transpose()?
+                .unwrap_or_else(|| project.clone());
+            let context = if dir == project {
+                manifest_context(file, &dir, &project_governor, &mut diagnostics)
+            } else {
+                let member_governor = governor(&dir, &mut diagnostics);
+                manifest_context(file, &dir, &member_governor, &mut diagnostics)
+            };
+            manifests.push(context);
+        }
+
+        let mut seen = HashSet::new();
+        diagnostics.retain(|d| seen.insert(d.clone()));
+
+        Ok(Workspace {
+            manifests,
+            diagnostics,
+        })
+    }
+
+    fn manifests(
+        &self,
+        membership: Option<&Membership>,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<Vec<DetectedFile>> {
         let mut detected = Vec::new();
 
         let package_json = self.project_path.join("package.json");
@@ -43,22 +249,35 @@ impl ProjectDetector {
             path: package_json.clone(),
         });
 
-        // Check for workspace packages (npm/yarn/pnpm workspaces)
-        if let Ok(content) = std::fs::read_to_string(&package_json)
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content)
-            && let Some(workspaces) = self.get_workspaces(&parsed)
-        {
-            for pattern in workspaces {
-                let member_jsons = self.expand_workspace_pattern(&pattern)?;
-                for path in member_jsons {
-                    if seen.insert(normalize(&path)) {
-                        detected.push(DetectedFile { path });
-                    }
+        let Some(membership) = membership else {
+            return Ok(detected);
+        };
+        for pattern in &membership.include {
+            for path in self.expand_workspace_pattern(pattern, diagnostics) {
+                if self.is_negated(&path, membership) {
+                    continue;
+                }
+                if seen.insert(normalize(&path)) {
+                    detected.push(DetectedFile { path });
                 }
             }
         }
 
         Ok(detected)
+    }
+
+    fn is_negated(&self, manifest: &Path, membership: &Membership) -> bool {
+        let Some(dir) = manifest.parent() else {
+            return false;
+        };
+        let Ok(relative) = dir.strip_prefix(&self.project_path) else {
+            return false;
+        };
+        let relative = slash_path(relative);
+        membership
+            .exclude
+            .iter()
+            .any(|pattern| pattern_matches(pattern, &relative))
     }
 
     /// True when `path` lies inside a directory that cannot hold a workspace member:
@@ -70,44 +289,7 @@ impl ProjectDetector {
         let Ok(relative) = path.strip_prefix(&self.project_path) else {
             return false;
         };
-
-        relative.components().any(|component| {
-            let Component::Normal(name) = component else {
-                return false;
-            };
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            if name == "package.json" {
-                return false;
-            }
-            NEVER_A_MEMBER.contains(&name) || name.starts_with('.')
-        })
-    }
-
-    /// Extract workspace patterns from package.json
-    fn get_workspaces(&self, parsed: &serde_json::Value) -> Option<Vec<String>> {
-        // npm/yarn format: "workspaces": ["packages/*"]
-        if let Some(workspaces) = parsed.get("workspaces") {
-            // Direct array format
-            if let Some(arr) = workspaces.as_array() {
-                return Some(
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect(),
-                );
-            }
-            // Yarn format: { "packages": ["packages/*"] }
-            if let Some(packages) = workspaces.get("packages").and_then(|v| v.as_array()) {
-                return Some(
-                    packages
-                        .iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect(),
-                );
-            }
-        }
-        None
+        is_excluded_relative(relative)
     }
 
     /// Expand a workspace pattern (may contain globs).
@@ -132,26 +314,42 @@ impl ProjectDetector {
     /// named `a[b]` or `v*` must not be reinterpreted as a pattern; the prefix is
     /// escaped before the member pattern is spliced onto it. Same rule as ccu's
     /// `expand_workspace_member`.
-    fn expand_workspace_pattern(&self, pattern: &str) -> Result<Vec<PathBuf>> {
+    ///
+    /// A pattern that will not compile, or a directory the walk cannot read,
+    /// is a diagnostic: either can drop whole members from the report.
+    fn expand_workspace_pattern(&self, pattern: &str, diagnostics: &mut Vec<String>) -> Vec<PathBuf> {
         let mut results = Vec::new();
         let pattern_str = format!(
             "{}/{}",
             Self::escape_glob_prefix(&self.project_path),
-            PathBuf::from(pattern)
+            PathBuf::from(normalize_pattern(pattern))
                 .join("package.json")
                 .to_string_lossy()
         );
 
-        if let Ok(paths) = glob::glob(&pattern_str) {
-            for entry in paths.flatten() {
-                if entry.is_file() && !self.is_excluded(&entry) {
-                    results.push(entry);
+        match glob::glob(&pattern_str) {
+            Ok(paths) => {
+                for entry in paths {
+                    match entry {
+                        Ok(entry) if entry.is_file() && !self.is_excluded(&entry) => {
+                            results.push(entry);
+                        }
+                        Ok(_) => {}
+                        Err(e) => diagnostics.push(format!(
+                            "workspace pattern {pattern:?}: could not read {}: {}",
+                            e.path().display(),
+                            e.error()
+                        )),
+                    }
                 }
             }
+            Err(e) => diagnostics.push(format!(
+                "workspace pattern {pattern:?} is not a valid glob ({e}); its members were not checked"
+            )),
         }
 
         results.sort();
-        Ok(results)
+        results
     }
 
     /// Escape glob metacharacters in a path that is data, not pattern.
@@ -160,41 +358,416 @@ impl ProjectDetector {
     fn escape_glob_prefix(path: &Path) -> String {
         glob::Pattern::escape(&path.to_string_lossy())
     }
+}
 
-    /// Check if a lock file exists and return which type
-    pub fn detect_lockfile(&self) -> Option<LockfileType> {
-        if self.project_path.join("package-lock.json").exists() {
-            Some(LockfileType::Npm)
-        } else if self.project_path.join("pnpm-lock.yaml").exists() {
-            Some(LockfileType::Pnpm)
-        } else if self.project_path.join("yarn.lock").exists() {
-            Some(LockfileType::Yarn)
-        } else if self.project_path.join("bun.lock").exists()
-            || self.project_path.join("bun.lockb").exists()
-        {
-            Some(LockfileType::Bun)
-        } else {
-            None
+/// The lock files present in `dir`. `bun.lock` and `bun.lockb` are one format;
+/// the text file is preferred.
+fn lockfiles_at(dir: &Path) -> Vec<(PathBuf, LockfileType)> {
+    let mut found: Vec<(PathBuf, LockfileType)> = Vec::new();
+    for (name, kind) in LockfileType::FILES {
+        let path = dir.join(name);
+        if path.is_file() && !found.iter().any(|(_, k)| *k == kind) {
+            found.push((path, kind));
+        }
+    }
+    found
+}
+
+/// The workspace membership declared at `dir`, read by the rule of the
+/// package manager whose lock file sits there. `Ok(None)` when `dir` declares
+/// no workspace, or when it holds lock files of several managers - then which
+/// rule applies is unknowable and the ambiguity is reported. `Err` when the
+/// membership file exists but cannot be read: whether it claims anything is
+/// then unknown, which is not the same as claiming nothing.
+fn membership_at(
+    dir: &Path,
+    diagnostics: &mut Vec<String>,
+) -> std::result::Result<Option<Membership>, String> {
+    let locks = lockfiles_at(dir);
+    if locks.len() > 1 {
+        let names: Vec<String> = locks
+            .iter()
+            .filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        // Which manager's membership rule applies is unknowable. If `dir`
+        // declares a workspace at all, it may claim the project, so ownership
+        // is unknown rather than "not claimed".
+        let message = format!(
+            "{} holds lock files of several package managers ({})",
+            dir.display(),
+            names.join(", ")
+        );
+        // A manifest that exists but cannot be read may declare a workspace.
+        let manifest = dir.join("package.json");
+        let declares = dir.join("pnpm-workspace.yaml").is_file()
+            || (manifest.exists()
+                && std::fs::read_to_string(&manifest)
+                    .ok()
+                    .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                    .is_none_or(|p| p.get("workspaces").is_some()));
+        if declares {
+            return Err(message);
+        }
+        diagnostics.push(message);
+        return Ok(None);
+    }
+
+    let pnpm_yaml = dir.join("pnpm-workspace.yaml");
+    let is_pnpm = match locks.first() {
+        Some((_, kind)) => *kind == LockfileType::Pnpm,
+        None => pnpm_yaml.is_file(),
+    };
+
+    if is_pnpm {
+        let config = PnpmConfig::read(dir);
+        if let Some(error) = &config.error {
+            return Err(error.clone());
+        }
+        let Some(patterns) = config
+            .value
+            .as_ref()
+            .and_then(|v| v.get("packages"))
+            .and_then(|v| v.as_sequence())
+        else {
+            return Ok(None);
+        };
+        let mut membership = Membership::default();
+        for pattern in patterns.iter().filter_map(|p| p.as_str()) {
+            match pattern.strip_prefix('!') {
+                Some(negated) => membership.exclude.push(normalize_pattern(negated)),
+                None => membership.include.push(normalize_pattern(pattern)),
+            }
+        }
+        return Ok(Some(membership));
+    }
+
+    let manifest = dir.join("package.json");
+    if !manifest.exists() {
+        return Ok(None);
+    }
+    let parsed: serde_json::Value = std::fs::read_to_string(&manifest)
+        .map_err(|e| e.to_string())
+        .and_then(|c| serde_json::from_str(&c).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{} could not be read: {e}", manifest.display()))?;
+    let Some(workspaces) = parsed.get("workspaces") else {
+        return Ok(None);
+    };
+    // npm/yarn: an array, or yarn's { "packages": [...] }.
+    let Some(list) = workspaces
+        .as_array()
+        .or_else(|| workspaces.get("packages").and_then(|v| v.as_array()))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Membership {
+        include: list
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(normalize_pattern)
+            .collect(),
+        exclude: Vec::new(),
+    }))
+}
+
+/// Whether `membership`, declared at `root`, makes `project` a member.
+fn claims(membership: &Membership, root: &Path, project: &Path) -> bool {
+    let Ok(relative) = project.strip_prefix(root) else {
+        return false;
+    };
+    if relative.as_os_str().is_empty() || is_excluded_relative(relative) {
+        return false;
+    }
+    let relative = slash_path(relative);
+    membership
+        .include
+        .iter()
+        .any(|p| pattern_matches(p, &relative))
+        && !membership
+            .exclude
+            .iter()
+            .any(|p| pattern_matches(p, &relative))
+}
+
+fn pattern_matches(pattern: &str, relative: &str) -> bool {
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+    glob::Pattern::new(pattern).is_ok_and(|p| p.matches_with(relative, options))
+}
+
+/// `./packages/*/` and `packages/*` are the same pattern.
+fn normalize_pattern(pattern: &str) -> String {
+    let trimmed = pattern.trim();
+    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn is_excluded_relative(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if name == "package.json" {
+            return false;
+        }
+        NEVER_A_MEMBER.contains(&name) || name.starts_with('.')
+    })
+}
+
+/// A relative path in the forward-slash form lock files and patterns use.
+fn slash_path(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The importer key of the project in `manifest_dir` inside a lock file in
+/// `lock_dir`: the relative path, forward slashes, `"."` for the lock file's
+/// own project. `None` when `manifest_dir` is not lexically below `lock_dir`,
+/// or when the lexical path and the filesystem disagree about which directory
+/// it names (a symlink in between) - then the key would name another importer.
+pub fn importer_key(lock_dir: &Path, manifest_dir: &Path) -> Option<String> {
+    let lock_dir = std::path::absolute(lock_dir).ok()?;
+    let manifest_dir = std::path::absolute(manifest_dir).ok()?;
+    let relative = manifest_dir.strip_prefix(&lock_dir).ok()?;
+    if relative
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let same_dir = std::fs::canonicalize(lock_dir.join(relative)).ok()?
+        == std::fs::canonicalize(&manifest_dir).ok()?;
+    if !same_dir {
+        return None;
+    }
+    let key = slash_path(relative);
+    Some(if key.is_empty() { ".".to_string() } else { key })
+}
+
+/// `pnpm-workspace.yaml`, parsed once.
+///
+/// A file that exists but cannot be read or parsed is recorded as `error`,
+/// not treated as absent: it may hold the membership, overrides or lock-file
+/// settings that decide how installed versions are read, and pnpm refusing to
+/// run on it now says nothing about what it installed before.
+struct PnpmConfig {
+    value: Option<serde_yaml::Value>,
+    error: Option<String>,
+}
+
+impl PnpmConfig {
+    fn read(dir: &Path) -> Self {
+        let path = dir.join("pnpm-workspace.yaml");
+        if !path.exists() {
+            return Self {
+                value: None,
+                error: None,
+            };
+        }
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|c| serde_yaml::from_str::<serde_yaml::Value>(&c).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(value) => Self {
+                value: Some(value),
+                error: None,
+            },
+            Err(e) => Self {
+                value: None,
+                error: Some(format!("{} could not be read: {e}", path.display())),
+            },
         }
     }
 
-    /// Path of the lock file for `lockfile_type`. Bun has two: the text
-    /// `bun.lock`, which the lock-file parser reads, is preferred over the
-    /// binary `bun.lockb`, which it can only warn about.
-    pub fn lockfile_path(&self, lockfile_type: LockfileType) -> PathBuf {
-        match lockfile_type {
-            LockfileType::Npm => self.project_path.join("package-lock.json"),
-            LockfileType::Pnpm => self.project_path.join("pnpm-lock.yaml"),
-            LockfileType::Yarn => self.project_path.join("yarn.lock"),
-            LockfileType::Bun => {
-                let text = self.project_path.join("bun.lock");
-                if text.exists() {
-                    text
-                } else {
-                    self.project_path.join("bun.lockb")
+    fn get(&self, key: &str) -> Option<&serde_yaml::Value> {
+        self.value.as_ref()?.get(key)
+    }
+
+    fn flag(&self, key: &str) -> Option<bool> {
+        self.get(key)?.as_bool()
+    }
+}
+
+/// The root `.npmrc`, as `key=value` lines. Only consulted for the handful of
+/// settings that decide whether and where a lock file is read.
+struct Npmrc {
+    entries: Vec<(String, String)>,
+}
+
+impl Npmrc {
+    fn read(dir: &Path) -> Self {
+        let entries = std::fs::read_to_string(dir.join(".npmrc"))
+            .map(|content| {
+                content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+                    .filter_map(|l| l.split_once('='))
+                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { entries }
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn is_false(&self, key: &str) -> bool {
+        self.get(key) == Some("false")
+    }
+}
+
+fn select_lockfile(
+    root: &Path,
+    project: &Path,
+    pnpm: &PnpmConfig,
+    npmrc: &Npmrc,
+    diagnostics: &mut Vec<String>,
+) -> LockfileState {
+    let locks = lockfiles_at(root);
+    if locks.len() > 1 {
+        let names: Vec<String> = locks
+            .iter()
+            .filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        return LockfileState::Unknown(format!(
+            "{} holds several lock files ({}), so which one is current is unknown",
+            root.display(),
+            names.join(", ")
+        ));
+    }
+
+    let pnpm_context = matches!(locks.first(), Some((_, LockfileType::Pnpm)))
+        || (locks.is_empty() && root.join("pnpm-workspace.yaml").is_file());
+
+    if pnpm_context {
+        if let Some(error) = &pnpm.error {
+            return LockfileState::Unknown(error.clone());
+        }
+        if pnpm.get("lockfileDir").is_some() || npmrc.get("lockfile-dir").is_some() {
+            return LockfileState::Unknown(
+                "a custom pnpm lockfileDir is set, which ncu does not support".to_string(),
+            );
+        }
+        if pnpm.flag("lockfile") == Some(false) || npmrc.is_false("lockfile") {
+            if !locks.is_empty() {
+                diagnostics.push(format!(
+                    "pnpm is configured with lockfile: false, so {} is ignored",
+                    root.join("pnpm-lock.yaml").display()
+                ));
+            }
+            return LockfileState::None;
+        }
+        // Per-project lock files only when pnpm is explicitly told so.
+        if project != root
+            && (pnpm.flag("sharedWorkspaceLockfile") == Some(false)
+                || npmrc.is_false("shared-workspace-lockfile"))
+        {
+            let own = project.join("pnpm-lock.yaml");
+            return if own.is_file() {
+                LockfileState::Found {
+                    path: own,
+                    kind: LockfileType::Pnpm,
+                    dir: project.to_path_buf(),
                 }
+            } else {
+                LockfileState::None
+            };
+        }
+    }
+
+    let Some((path, kind)) = locks.into_iter().next() else {
+        return LockfileState::None;
+    };
+    if kind == LockfileType::Npm && npmrc.is_false("package-lock") {
+        diagnostics.push(format!(
+            "npm is configured with package-lock=false, so {} is ignored",
+            path.display()
+        ));
+        return LockfileState::None;
+    }
+    LockfileState::Found {
+        path,
+        kind,
+        dir: root.to_path_buf(),
+    }
+}
+
+/// An override mechanism declared at the governing root, which means a project
+/// without a lock file may still have installed something other than its
+/// declared floor.
+fn resolution_altered(root: &Path, pnpm: &PnpmConfig) -> Option<String> {
+    if let Ok(content) = std::fs::read_to_string(root.join("package.json"))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content)
+    {
+        for field in ["overrides", "resolutions"] {
+            if parsed.get(field).is_some() {
+                return Some(format!("the root package.json declares `{field}`"));
             }
         }
+        if parsed.get("pnpm").and_then(|p| p.get("overrides")).is_some() {
+            return Some("the root package.json declares `pnpm.overrides`".to_string());
+        }
+    }
+    if pnpm.get("overrides").is_some() {
+        return Some("pnpm-workspace.yaml declares `overrides`".to_string());
+    }
+    if let Some(error) = &pnpm.error {
+        return Some(error.clone());
+    }
+    pnpmfile_at(root)
+}
+
+/// A pnpm hooks file in `dir`, which can rewrite what gets installed.
+fn pnpmfile_at(dir: &Path) -> Option<String> {
+    [".pnpmfile.cjs", ".pnpmfile.mjs"]
+        .into_iter()
+        .find(|hook| dir.join(hook).is_file())
+        .map(|hook| format!("{} can rewrite resolution", dir.join(hook).display()))
+}
+
+fn lock_context(root: &Path) -> LockContext {
+    let yarn_resolutions = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .is_some_and(|p| p.get("resolutions").is_some());
+    let yarnrc = root.join(".yarnrc.yml");
+    let mut yarn_config_error = None;
+    let mut yarn_default_protocol = None;
+    if yarnrc.exists() {
+        match std::fs::read_to_string(&yarnrc)
+            .map_err(|e| e.to_string())
+            .and_then(|c| serde_yaml::from_str::<serde_yaml::Value>(&c).map_err(|e| e.to_string()))
+        {
+            Ok(value) => {
+                yarn_default_protocol = value
+                    .get("defaultProtocol")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .filter(|p| p != "npm:");
+            }
+            Err(e) => {
+                yarn_config_error = Some(format!("{} could not be read: {e}", yarnrc.display()));
+            }
+        }
+    }
+    LockContext {
+        yarn_resolutions,
+        yarn_default_protocol,
+        yarn_config_error,
     }
 }
 
@@ -208,14 +781,6 @@ impl ProjectDetector {
 /// not a symlink-resolved `/proc`-style rewrite of it.
 fn normalize(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockfileType {
-    Npm,
-    Pnpm,
-    Yarn,
-    Bun,
 }
 
 #[cfg(test)]
@@ -370,6 +935,325 @@ mod tests {
             !paths.iter().any(|p| p.to_string_lossy().contains("v2")),
             "detected: {paths:?}"
         );
+        Ok(())
+    }
+
+    /// The lock file governing the first manifest.
+    fn lockfile(ws: &Workspace) -> &LockfileState {
+        &ws.manifests[0].lockfile
+    }
+
+    // Ownership is per manifest: from the outer root, a member claimed by a
+    // nested workspace with its own lock file is governed by that one, exactly
+    // as when ncu is run inside the member.
+    #[test]
+    fn root_run_respects_a_nested_workspace_lockfile() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        write_package_json(root, r#"{"name":"root","workspaces":["packages/**"]}"#)?;
+        fs::write(root.join("package-lock.json"), "{}")?;
+        write_package_json(&root.join("packages/group"), r#"{"name":"g","workspaces":["core"]}"#)?;
+        fs::write(root.join("packages/group/package-lock.json"), "{}")?;
+        write_package_json(&root.join("packages/group/core"), r#"{"name":"core"}"#)?;
+
+        let from_root = ProjectDetector::new(root.to_path_buf()).workspace()?;
+        let core = from_root
+            .manifests
+            .iter()
+            .find(|m| m.file.path.ends_with("group/core/package.json"))
+            .expect("core detected");
+        let LockfileState::Found { dir, .. } = &core.lockfile else {
+            panic!("expected a lock file: {:?}", core.lockfile);
+        };
+        assert!(dir.ends_with("packages/group"), "governed by {dir:?}");
+
+        let from_member = ProjectDetector::new(root.join("packages/group/core")).workspace()?;
+        let LockfileState::Found { dir: member_dir, .. } = lockfile(&from_member) else {
+            panic!("expected a lock file: {:?}", lockfile(&from_member));
+        };
+        assert_eq!(member_dir, dir);
+        Ok(())
+    }
+
+    // An ancestor whose workspace file cannot be read might claim the project;
+    // the answer is unknown, not "no lock file".
+    #[test]
+    fn an_unreadable_ancestor_config_makes_ownership_unknown() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+        fs::write(tmp.path().join("pnpm-workspace.yaml"), "packages: [unclosed\n")?;
+        fs::write(tmp.path().join("packages/core/pnpm-lock.yaml"), "x")?;
+
+        let ws = ProjectDetector::new(tmp.path().join("packages/core")).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+        Ok(())
+    }
+
+    // A workspace root holding two managers' lock files may claim the member;
+    // the member's own stray lock file does not get to win by default.
+    #[test]
+    fn an_ambiguous_ancestor_makes_ownership_unknown() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        write_package_json(root, r#"{"name":"root","workspaces":["packages/*"]}"#)?;
+        fs::write(root.join("package-lock.json"), "{}")?;
+        fs::write(root.join("yarn.lock"), "")?;
+        write_package_json(&root.join("packages/core"), r#"{"name":"core"}"#)?;
+        fs::write(root.join("packages/core/package-lock.json"), "{}")?;
+
+        let ws = ProjectDetector::new(root.join("packages/core")).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+
+        // Same with a root manifest that cannot be parsed.
+        fs::write(root.join("package.json"), "{ not json")?;
+        let ws = ProjectDetector::new(root.join("packages/core")).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+        Ok(())
+    }
+
+    // pnpm runs a member's own hooks too, so they block the floor baseline.
+    #[test]
+    fn a_member_pnpmfile_blocks_the_floor_baseline() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+        fs::write(
+            tmp.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nsharedWorkspaceLockfile: false\n",
+        )?;
+        fs::write(tmp.path().join("packages/core/.pnpmfile.cjs"), "")?;
+
+        let ws = ProjectDetector::new(tmp.path().join("packages/core")).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::None));
+        assert!(ws.manifests[0].resolution_altered.is_some());
+        Ok(())
+    }
+
+    // With no lock file, an unreadable .yarnrc.yml means the declared floor
+    // cannot be trusted either.
+    #[test]
+    fn an_unreadable_yarnrc_blocks_the_floor_baseline() -> Result<()> {
+        let tmp = TempDir::new()?;
+        write_package_json(tmp.path(), r#"{"name":"root"}"#)?;
+        fs::write(tmp.path().join(".yarnrc.yml"), "defaultProtocol: [unclosed\n")?;
+
+        let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::None));
+        assert!(ws.manifests[0].resolution_altered.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn shrinkwrap_takes_precedence_over_package_lock() -> Result<()> {
+        let tmp = TempDir::new()?;
+        write_package_json(tmp.path(), r#"{"name":"root"}"#)?;
+        fs::write(tmp.path().join("package-lock.json"), "{}")?;
+        fs::write(tmp.path().join("npm-shrinkwrap.json"), "{}")?;
+
+        let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
+        let LockfileState::Found { path, .. } = lockfile(&ws) else {
+            panic!("expected a lock file: {:?}", lockfile(&ws));
+        };
+        assert!(path.ends_with("npm-shrinkwrap.json"));
+        Ok(())
+    }
+
+    // Run from the root, every member still gets its own lock file when pnpm
+    // keeps per-project ones.
+    #[test]
+    fn root_run_uses_per_member_lockfiles_when_not_shared() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+        fs::write(
+            tmp.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nsharedWorkspaceLockfile: false\n",
+        )?;
+        fs::write(tmp.path().join("packages/core/pnpm-lock.yaml"), "x")?;
+
+        let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
+        let core = ws
+            .manifests
+            .iter()
+            .find(|m| m.file.path.ends_with("packages/core/package.json"))
+            .expect("core detected");
+        let LockfileState::Found { dir, .. } = &core.lockfile else {
+            panic!("expected core's own lock file: {:?}", core.lockfile);
+        };
+        assert!(dir.ends_with("packages/core"));
+        Ok(())
+    }
+
+    // A lock-less nested workspace declaration must not intercept a member
+    // that the workspace above it installed.
+    #[test]
+    fn a_lockless_intermediate_workspace_does_not_hide_the_real_root() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        write_package_json(root, r#"{"name":"root","workspaces":["group/*"]}"#)?;
+        fs::write(root.join("package-lock.json"), "{}")?;
+        write_package_json(&root.join("group"), r#"{"name":"g","workspaces":["*"]}"#)?;
+        write_package_json(&root.join("group/core"), r#"{"name":"core"}"#)?;
+
+        let ws = ProjectDetector::new(root.join("group/core")).workspace()?;
+        let LockfileState::Found { dir, .. } = lockfile(&ws) else {
+            panic!("expected the root lock file: {:?}", lockfile(&ws));
+        };
+        assert_eq!(dir, &std::path::absolute(root)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unparsable_pnpm_workspace_yaml_is_unknown() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+        fs::write(tmp.path().join("pnpm-workspace.yaml"), "packages: [unclosed\n")?;
+
+        let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+        assert!(!ws.diagnostics.is_empty());
+        Ok(())
+    }
+
+    /// A pnpm workspace root, laid out like the one this was found on.
+    fn pnpm_workspace(root: &Path) -> Result<()> {
+        write_package_json(root, r#"{"name":"root"}"#)?;
+        fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n  - '!packages/skip'\n",
+        )?;
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+        write_package_json(&root.join("packages/core"), r#"{"name":"core"}"#)?;
+        write_package_json(&root.join("packages/skip"), r#"{"name":"skip"}"#)?;
+        Ok(())
+    }
+
+    // pnpm declares members in pnpm-workspace.yaml, which used to be ignored, so
+    // a pnpm root checked only its own manifest.
+    #[test]
+    fn pnpm_workspace_yaml_declares_members_with_negations() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+
+        let detected = ProjectDetector::new(tmp.path().to_path_buf()).detect()?;
+        let paths: Vec<_> = detected.iter().map(|d| d.path.clone()).collect();
+        assert_eq!(paths.len(), 2, "detected: {paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with("packages/core/package.json")));
+        Ok(())
+    }
+
+    // Pointed at a member, the workspace root's lock file governs, and the
+    // member is checked alone.
+    #[test]
+    fn a_member_is_governed_by_its_workspace_lockfile() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+        // A stale standalone lock file inside the member must not win.
+        fs::write(tmp.path().join("packages/core/pnpm-lock.yaml"), "stale")?;
+
+        let ws = ProjectDetector::new(tmp.path().join("packages/core")).workspace()?;
+        assert_eq!(ws.manifests.len(), 1);
+        let LockfileState::Found { path, dir, .. } = &lockfile(&ws) else {
+            panic!("expected a lock file: {:?}", lockfile(&ws));
+        };
+        assert_eq!(path, &std::path::absolute(tmp.path().join("pnpm-lock.yaml"))?);
+        assert_eq!(
+            importer_key(dir, &tmp.path().join("packages/core")).as_deref(),
+            Some("packages/core")
+        );
+        Ok(())
+    }
+
+    // pnpm reads membership from pnpm-workspace.yaml only; a package.json
+    // `workspaces` field next to a pnpm lock file claims nothing.
+    #[test]
+    fn membership_follows_the_package_manager_of_the_lockfile() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        write_package_json(root, r#"{"name":"root","workspaces":["packages/*"]}"#)?;
+        fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")?;
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+        write_package_json(&root.join("packages/core"), r#"{"name":"core"}"#)?;
+
+        let ws = ProjectDetector::new(root.join("packages/core")).workspace()?;
+        assert!(
+            matches!(lockfile(&ws), LockfileState::None),
+            "the pnpm root does not own packages/core: {:?}",
+            lockfile(&ws)
+        );
+
+        // And the reverse: a stray pnpm-workspace.yaml in a yarn repo does not
+        // override package.json membership.
+        fs::remove_file(root.join("pnpm-lock.yaml"))?;
+        fs::write(root.join("yarn.lock"), "")?;
+        let ws = ProjectDetector::new(root.join("packages/core")).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Found { kind: LockfileType::Yarn, .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn pnpm_lockfile_false_makes_the_lockfile_ineligible() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+        fs::write(
+            tmp.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nlockfile: false\noverrides:\n  foo: 1.0.0\n",
+        )?;
+
+        let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::None));
+        assert!(!ws.diagnostics.is_empty(), "the ignored lock file is reported");
+        assert!(
+            ws.manifests[0].resolution_altered.is_some(),
+            "overrides make the floor untrustworthy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pnpm_shared_lockfile_false_uses_the_members_own() -> Result<()> {
+        let tmp = TempDir::new()?;
+        pnpm_workspace(tmp.path())?;
+        fs::write(
+            tmp.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nsharedWorkspaceLockfile: false\n",
+        )?;
+        fs::write(tmp.path().join("packages/core/pnpm-lock.yaml"), "x")?;
+
+        let ws = ProjectDetector::new(tmp.path().join("packages/core")).workspace()?;
+        let LockfileState::Found { dir, .. } = &lockfile(&ws) else {
+            panic!("expected a lock file: {:?}", lockfile(&ws));
+        };
+        assert_eq!(dir, &std::path::absolute(tmp.path().join("packages/core"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn several_lockfiles_at_the_root_are_unknown() -> Result<()> {
+        let tmp = TempDir::new()?;
+        write_package_json(tmp.path(), r#"{"name":"root"}"#)?;
+        fs::write(tmp.path().join("package-lock.json"), "{}")?;
+        fs::write(tmp.path().join("yarn.lock"), "")?;
+
+        let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn importer_key_refuses_a_path_through_a_symlink() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("packages/core"))?;
+        fs::create_dir_all(tmp.path().join("elsewhere/core"))?;
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), root.join("link"))?;
+
+        assert_eq!(
+            importer_key(&root, &root.join("packages/core")).as_deref(),
+            Some("packages/core")
+        );
+        assert_eq!(importer_key(&root, &root), Some(".".to_string()));
+        // `link/../core` reaches elsewhere/core on disk but reads as repo/core.
+        assert_eq!(importer_key(&root, &root.join("link/../core")), None);
         Ok(())
     }
 }

@@ -1,5 +1,7 @@
 use anyhow::Result;
-use check_updates_core::{Dependency, DependencyCheck, DependencyResolver, progress_bar};
+use check_updates_core::{
+    Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
+};
 use clap::Parser;
 use colored::Colorize;
 use pcu::cli::Args;
@@ -607,8 +609,9 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         // reads as "up to date" in both the table and the JSON. This is a
         // failed lookup, not the conda case - a conda-channel dependency is
         // never sent to PyPI at all and stays in `errors`.
+        let installed = Installed::from(installed.cloned());
         let check = match package_infos.get(&dependency.name) {
-            Some(package_info) => resolver.resolve(dependency, package_info, installed),
+            Some(package_info) => resolver.resolve(dependency, package_info, &installed),
             None => DependencyCheck::unchecked(dependency, installed),
         };
         checks.push(check);
@@ -801,7 +804,7 @@ mod tests {
 
         let mut check = DependencyCheck {
             dependency: dep("requests", "/p/requirements.txt", None),
-            installed: Some(Version::new(2, 28, 0)),
+            installed: Installed::Locked(Version::new(2, 28, 0)),
             in_range: Some(Version::new(2, 30, 0)),
             latest: Version::new(3, 0, 0),
             target: Some(Version::new(2, 30, 0)),

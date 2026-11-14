@@ -362,7 +362,7 @@ mod tests {
                 manifest_key: None,
                 section: Some(section.to_string()),
             },
-            installed: Some(
+            installed: check_updates_core::Installed::Locked(
                 Version::from_str(spec_str.trim_start_matches('^').trim_start_matches('~'))
                     .unwrap(),
             ),

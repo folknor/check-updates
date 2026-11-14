@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `ncu` reads `npm-shrinkwrap.json`, preferring it over `package-lock.json` as npm does.
+- **JSON:** every check carries `installed_status` (`locked`, `declared` or `unknown`) and, when unknown, `installed_unknown_reason`. `ncu --json` adds a top-level `warnings` array.
+
 ### Changed
 - `ncu` uses the same progress bar as `ccu` and `pcu`, so it now shows elapsed time and ETA.
+- `ncu` reads each dependency's installed version from its own workspace member's entry in the lock file, never from a copy installed for another member or range. When the lock file cannot prove a dependency's installed version, the row shows `?`, is compared against latest, is marked `[not updatable: installed unknown]`, and a warning says why.
+- `ncu` warns when no lock file governs the project, and when a lock file could not be read, instead of silently using the declared ranges.
+
+### Fixed
+- `ncu` reads pnpm workspace members from `pnpm-workspace.yaml` (with `!` exclusions), so a pnpm workspace root checks its members instead of only the root manifest.
+- `ncu` run inside a workspace member uses the workspace root's lock file, so it reports real installed versions instead of the declared range floors.
+- A `<`, `<=` or `!=` declaration with no lock file no longer treats its upper bound as the installed version, which hid every release below it (all three tools).
+- `ncu` no longer warns twice about the same unreadable pnpm tarball entry.
 
 ## [0.5.0] - 2026-10-18
 
