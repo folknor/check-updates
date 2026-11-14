@@ -13,7 +13,9 @@ use ncu::detector::{LockfileState, ProjectDetector, importer_key};
 use ncu::global::{GlobalCheck, GlobalPackageDiscovery, generate_upgrade_commands};
 use ncu::npm::{FetchError, NpmClient};
 use ncu::output::{GlobalTableRenderer, TableRenderer};
-use ncu::parsers::{LockIndex, PackageJsonParser, Request, Resolution};
+use ncu::parsers::{
+    LockIndex, PackageJsonParser, Request, Resolution, Unchecked, UncheckedClass,
+};
 use ncu::updater::FileUpdater;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -43,6 +45,67 @@ fn errors_to_json(errors: &[FetchError]) -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+/// `kind` for a declaration that was read but deliberately not checked,
+/// shared with pcu's conda-channel entries.
+const UNCHECKED_KIND: &str = "registry_unsupported";
+
+/// JSON `errors` entries for declarations that were not checked. Same
+/// envelope as a failed lookup, plus where the declaration lives, its raw
+/// value and the reason class.
+fn unchecked_to_json(unchecked: &[Unchecked]) -> Vec<serde_json::Value> {
+    unchecked
+        .iter()
+        .map(|u| {
+            serde_json::json!({
+                "name": u.key,
+                "package": u.key,
+                "kind": UNCHECKED_KIND,
+                "reason": u.class,
+                "message": u.reason,
+                "file": u.file,
+                "section": u.section,
+                "key": u.key,
+                "raw": u.raw,
+            })
+        })
+        .collect()
+}
+
+/// List every declaration that was not checked. Local packages are grouped
+/// on one line, since a workspace can have many and each says the same thing;
+/// everything else gets its own line with the reason.
+fn print_unchecked(unchecked: &[Unchecked]) {
+    if unchecked.is_empty() {
+        return;
+    }
+    let (local, other): (Vec<&Unchecked>, Vec<&Unchecked>) = unchecked
+        .iter()
+        .partition(|u| u.class == UncheckedClass::LocalSource);
+
+    println!();
+    if !other.is_empty() {
+        println!("{}", format!("Not checked ({}):", other.len()).dimmed());
+        for u in other {
+            let raw = u.raw.as_str().map_or_else(|| u.raw.to_string(), str::to_string);
+            println!("  {}", format!("{} ({raw}): {}", u.key, u.reason).dimmed());
+        }
+    }
+    if !local.is_empty() {
+        let mut names: Vec<&str> = local.iter().map(|u| u.key.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        println!(
+            "{}",
+            format!(
+                "{} local declaration(s) not checked against the registry: {}",
+                local.len(),
+                names.join(", ")
+            )
+            .dimmed()
+        );
+    }
 }
 
 /// Print registry failures under a header that matches what actually happened.
@@ -224,13 +287,16 @@ fn emit_json_project(
     checks: &[DependencyCheck],
     errors: &[FetchError],
     warnings: &[Warning],
+    unchecked: &[Unchecked],
 ) -> Result<()> {
+    let mut all_errors = errors_to_json(errors);
+    all_errors.extend(unchecked_to_json(unchecked));
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "mode": "project",
         "checks": checks,
-        "errors": errors_to_json(errors),
+        "errors": all_errors,
         "warnings": warnings,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -397,7 +463,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 
     if detected_files.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &[])?;
+            emit_json_project(&[], &[], &[], &[])?;
         } else {
             println!("No package.json files found in {project_path:?}");
         }
@@ -462,6 +528,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // Parse all package.json files
     let parser = PackageJsonParser::new();
     let mut all_deps = Vec::new();
+    let mut unchecked: Vec<Unchecked> = Vec::new();
     let mut manifests: HashMap<PathBuf, serde_json::Value> = HashMap::new();
 
     for file in detected_files.iter().map(|c| &c.file) {
@@ -470,18 +537,20 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         {
             manifests.insert(file.path.clone(), json);
         }
-        let deps = parser
-            .parse(&file.path)
+        let (deps, skipped) = parser
+            .parse_all(&file.path)
             .with_context(|| format!("Failed to parse {}", file.path.display()))?;
         all_deps.extend(deps);
+        unchecked.extend(skipped);
     }
 
     if all_deps.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &warnings)?;
+            emit_json_project(&[], &[], &warnings, &unchecked)?;
         } else {
             print_warnings(&warnings);
             println!("No dependencies found");
+            print_unchecked(&unchecked);
         }
         return Ok(());
     }
@@ -561,7 +630,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
             let updater = FileUpdater::new();
             let _ = updater.apply_updates(&checks, args.minor, args.force)?;
         }
-        emit_json_project(&checks, &errors, &warnings)?;
+        emit_json_project(&checks, &errors, &warnings, &unchecked)?;
         return Ok(());
     }
 
@@ -652,6 +721,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 
     // Show errors at the end
     print_fetch_failures(&errors);
+    print_unchecked(&unchecked);
 
     Ok(())
 }

@@ -14,6 +14,23 @@ pub struct CargoTomlParser {
     workspace_root: Option<std::path::PathBuf>,
 }
 
+/// A declaration as the manifest wrote it, plus who consumes it.
+///
+/// `dep.source_file` is where the updater writes, which for a `.workspace =
+/// true` dependency is the root manifest. The package that actually depends on
+/// the crate is a different fact - the manifest that was parsed - and Cargo.lock
+/// can only prove a version for that package's edges.
+#[derive(Debug, Clone)]
+pub struct Declaration {
+    pub dep: Dependency,
+    /// `[package].name` of the manifest that consumes the dependency. `None`
+    /// for a `[workspace.dependencies]` entry, which declares a requirement
+    /// but makes nothing depend on it.
+    pub consumer: Option<String>,
+    /// The Cargo requirement exactly as written.
+    pub requirement: String,
+}
+
 #[derive(Debug, Clone)]
 struct WorkspaceDependency {
     package_name: String,
@@ -77,7 +94,8 @@ impl CargoTomlParser {
         content: &str,
         section: &str,
         section_path: &[&str],
-    ) -> Vec<Dependency> {
+        consumer: Option<&str>,
+    ) -> Vec<Declaration> {
         let mut deps = Vec::new();
 
         // The root manifest is where workspace-inherited deps are declared, so
@@ -118,11 +136,18 @@ impl CargoTomlParser {
 
                 // For workspace refs, find the line in the root content instead,
                 // under [workspace.dependencies] where the version really lives.
+                // When the root package itself inherits, `content` is the root:
+                // the declaration is still its [workspace.dependencies] line, so
+                // the root and every member share one write declaration.
                 let (line_content, line_number) = match (is_workspace_ref, root_content.as_deref())
                 {
                     (true, Some(root)) => (
                         root,
                         Self::find_line_number(root, &["workspace", "dependencies"], key),
+                    ),
+                    (true, None) => (
+                        content,
+                        Self::find_line_number(content, &["workspace", "dependencies"], key),
                     ),
                     _ => (content, Self::find_line_number(content, section_path, key)),
                 };
@@ -131,15 +156,33 @@ impl CargoTomlParser {
                     .unwrap_or("")
                     .to_string();
 
-                if let Ok(version_spec) = Self::parse_cargo_version(&version_str) {
-                    deps.push(Dependency {
-                        name,
-                        version_spec,
-                        source_file: effective_source.to_path_buf(),
-                        line_number,
-                        original_line,
-                        manifest_key,
-                        section: Some(section.to_string()),
+                // A requirement core cannot model is still a real declaration:
+                // it is kept as an unmodellable spec (reported, never written)
+                // and the lock lookup evaluates the raw requirement itself.
+                let version_spec = Self::parse_cargo_version(&version_str)
+                    .unwrap_or_else(|_| VersionSpec::Complex(version_str.clone()));
+                {
+                    deps.push(Declaration {
+                        dep: Dependency {
+                            name,
+                            version_spec,
+                            source_file: effective_source.to_path_buf(),
+                            line_number,
+                            original_line,
+                            manifest_key,
+                            // `section` is where the updater writes. An
+                            // inherited dependency is written at its
+                            // [workspace.dependencies] line in the root, never
+                            // in the consumer's table name applied to the root,
+                            // which could hit the root's own unrelated entry.
+                            section: Some(if is_workspace_ref {
+                                "workspace.dependencies".to_string()
+                            } else {
+                                section.to_string()
+                            }),
+                        },
+                        consumer: consumer.map(str::to_string),
+                        requirement: version_str,
                     });
                 }
             }
@@ -267,50 +310,30 @@ impl Default for CargoTomlParser {
     }
 }
 
-impl DependencyParser for CargoTomlParser {
-    fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+impl CargoTomlParser {
+    /// Every declaration in `path`, with its consumer and raw requirement.
+    pub fn parse_declarations(&self, path: &Path) -> Result<Vec<Declaration>> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
 
         let parsed: Value = toml::from_str(&content)
             .with_context(|| format!("Failed to parse TOML in {}", path.display()))?;
 
+        let consumer = parsed
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str);
+
         let mut all_deps = Vec::new();
 
-        // Parse [dependencies]
-        if let Some(deps) = parsed.get("dependencies").and_then(|v| v.as_table()) {
-            all_deps.extend(self.parse_deps_table(
-                deps,
-                path,
-                &content,
-                "dependencies",
-                &["dependencies"],
-            ));
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(deps) = parsed.get(kind).and_then(|v| v.as_table()) {
+                all_deps.extend(self.parse_deps_table(deps, path, &content, kind, &[kind], consumer));
+            }
         }
 
-        // Parse [dev-dependencies]
-        if let Some(deps) = parsed.get("dev-dependencies").and_then(|v| v.as_table()) {
-            all_deps.extend(self.parse_deps_table(
-                deps,
-                path,
-                &content,
-                "dev-dependencies",
-                &["dev-dependencies"],
-            ));
-        }
-
-        // Parse [build-dependencies]
-        if let Some(deps) = parsed.get("build-dependencies").and_then(|v| v.as_table()) {
-            all_deps.extend(self.parse_deps_table(
-                deps,
-                path,
-                &content,
-                "build-dependencies",
-                &["build-dependencies"],
-            ));
-        }
-
-        // Parse [workspace.dependencies]
+        // Parse [workspace.dependencies]. These declare requirements without
+        // consuming anything, so they carry no consumer.
         if let Some(workspace) = parsed.get("workspace").and_then(|v| v.as_table())
             && let Some(deps) = workspace.get("dependencies").and_then(|v| v.as_table())
         {
@@ -320,6 +343,7 @@ impl DependencyParser for CargoTomlParser {
                 &content,
                 "workspace.dependencies",
                 &["workspace", "dependencies"],
+                None,
             ));
         }
 
@@ -337,6 +361,7 @@ impl DependencyParser for CargoTomlParser {
                                 &content,
                                 &format!("target.{target_name}.{kind}"),
                                 &["target", target_name, kind],
+                                consumer,
                             ));
                         }
                     }
@@ -345,6 +370,16 @@ impl DependencyParser for CargoTomlParser {
         }
 
         Ok(all_deps)
+    }
+}
+
+impl DependencyParser for CargoTomlParser {
+    fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+        Ok(self
+            .parse_declarations(path)?
+            .into_iter()
+            .map(|d| d.dep)
+            .collect())
     }
 
     fn can_parse(&self, path: &Path) -> bool {
@@ -359,6 +394,53 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
+
+    // A root package that inherits its own [workspace.dependencies] entry shares
+    // the write declaration (same file and line) with every inheriting member,
+    // and is recorded as a consumer of it.
+    #[test]
+    fn a_root_package_inheriting_shares_the_workspace_declaration() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().join("Cargo.toml");
+        fs::write(
+            &root,
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde.workspace = true\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\nserde = \"1\"\n",
+        )?;
+
+        let mut parser = CargoTomlParser::new();
+        parser.load_workspace_deps(&root)?;
+        let decls = parser.parse_declarations(&root)?;
+
+        let inherited = decls
+            .iter()
+            .find(|d| d.consumer.is_some())
+            .expect("inherited entry");
+        let declared = decls
+            .iter()
+            .find(|d| d.consumer.is_none())
+            .expect("workspace entry");
+        assert_eq!(inherited.dep.line_number, declared.dep.line_number);
+        // Written at the workspace declaration, not the root's [dependencies].
+        assert_eq!(inherited.dep.section.as_deref(), Some("workspace.dependencies"));
+        assert_eq!(inherited.consumer.as_deref(), Some("root"));
+        assert_eq!(declared.consumer, None);
+        assert_eq!(inherited.requirement, "1");
+        Ok(())
+    }
+
+    // A requirement core cannot model is kept, not dropped.
+    #[test]
+    fn an_unmodellable_requirement_is_kept() -> Result<()> {
+        let mut file = NamedTempFile::new()?;
+        writeln!(
+            file,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfoo = \"^1, <2\"\n"
+        )?;
+        let decls = CargoTomlParser::new().parse_declarations(file.path())?;
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].requirement, "^1, <2");
+        Ok(())
+    }
 
     #[test]
     fn test_parse_simple_deps() -> Result<()> {

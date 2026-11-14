@@ -2,7 +2,8 @@ use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,10 +15,10 @@ use ccu::global::{
     generate_upgrade_commands,
 };
 use ccu::output::GlobalTableRenderer;
-use ccu::parsers::{CargoLockParser, CargoTomlParser, DependencyParser};
+use ccu::parsers::{CargoLock, CargoTomlParser, Declaration, DependencyParser, LockRequest};
 use ccu::updater::FileUpdater;
 use check_updates_core::{
-    DependencyCheck, DependencyResolver, Installed, TableRenderer, UpdateSeverity, Version,
+    Dependency, DependencyCheck, DependencyResolver, Installed, TableRenderer, UpdateSeverity,
     progress_bar,
 };
 
@@ -90,7 +91,10 @@ fn print_fetch_failures(failures: &[FetchError]) {
 /// section and the declared spec stand in for it, so nothing is collapsed on the
 /// strength of a missing field.
 fn declaration_identity(check: &DependencyCheck) -> String {
-    let dep = &check.dependency;
+    dependency_identity(&check.dependency)
+}
+
+fn dependency_identity(dep: &Dependency) -> String {
     match dep.line_number {
         Some(line) => format!("{}|{}|{line}", dep.name, dep.source_file.display()),
         None => format!(
@@ -101,6 +105,103 @@ fn declaration_identity(check: &DependencyCheck) -> String {
             dep.version_spec
         ),
     }
+}
+
+/// The installed state of every declaration, in order.
+///
+/// Each consumer is resolved from its own Cargo.lock edges, then the entries
+/// that share a write declaration (a `[workspace.dependencies]` line inherited
+/// by several members) are aggregated: they are `Locked` only if every actual
+/// consumer proved the same version. A declaration nothing consumes is unknown.
+/// Without a Cargo.lock the declared floor is the baseline, unless the root
+/// manifest redirects resolution with `[patch]` or `[replace]`.
+fn installed_versions(workspace_root: &Path, declarations: &[Declaration]) -> Vec<Installed> {
+    let lock_path = workspace_root.join("Cargo.lock");
+    let lock = if lock_path.exists() {
+        match CargoLock::parse(&lock_path) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                let reason = format!("{e:#}");
+                return declarations
+                    .iter()
+                    .map(|_| Installed::Unknown(reason.clone()))
+                    .collect();
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(lock) = lock else {
+        let redirected = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
+            .ok()
+            .and_then(|c| c.parse::<toml::Table>().ok())
+            .and_then(|t| {
+                ["patch", "replace"]
+                    .into_iter()
+                    .find(|key| t.contains_key(*key))
+            });
+        return declarations
+            .iter()
+            .map(|_| match redirected {
+                Some(key) => Installed::Unknown(format!(
+                    "no Cargo.lock, and the root manifest has [{key}], so the declared requirement is not proof of what builds"
+                )),
+                None => Installed::Declared,
+            })
+            .collect();
+    };
+
+    // Per consumer entry.
+    let per_entry: Vec<Option<Installed>> = declarations
+        .iter()
+        .map(|d| {
+            let consumer = d.consumer.as_deref()?;
+            Some(lock.installed(&LockRequest {
+                consumer,
+                crate_name: &d.dep.name,
+                requirement: &d.requirement,
+            }))
+        })
+        .collect();
+
+    // Aggregate by write declaration.
+    let mut by_identity: HashMap<String, Vec<&Installed>> = HashMap::new();
+    for (d, installed) in declarations.iter().zip(&per_entry) {
+        if let Some(installed) = installed {
+            by_identity
+                .entry(dependency_identity(&d.dep))
+                .or_default()
+                .push(installed);
+        }
+    }
+    declarations
+        .iter()
+        .map(|d| {
+            let Some(results) = by_identity.get(&dependency_identity(&d.dep)) else {
+                return Installed::Unknown(
+                    "no package in the workspace consumes this declaration".to_string(),
+                );
+            };
+            let first = results[0];
+            if results.iter().all(|r| *r == first) {
+                return first.clone();
+            }
+            let reasons: Vec<String> = results
+                .iter()
+                .map(|r| match r {
+                    Installed::Locked(v) => format!("locked at {v}"),
+                    other => other.unknown_reason().unwrap_or("declared").to_string(),
+                })
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            Installed::Unknown(format!(
+                "workspace members disagree about this declaration: {}",
+                reasons.join("; ")
+            ))
+        })
+        .collect()
 }
 
 /// One entry per distinct declaration, order preserved.
@@ -399,7 +500,6 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 
     // 2. Parse Cargo.toml
     let mut cargo_toml_parser = CargoTomlParser::new();
-    let lockfile_parser = CargoLockParser::new();
 
     // Load workspace dependency versions from root so member crates'
     // `.workspace = true` references can be resolved. Cargo resolves those from the
@@ -412,14 +512,14 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         cargo_toml_parser.load_workspace_deps(&root_cargo_toml)?;
     }
 
-    let mut all_dependencies = Vec::new();
+    let mut declarations: Vec<Declaration> = Vec::new();
 
     for detected in &detected_files {
         if cargo_toml_parser.can_parse(&detected.path) {
-            let deps = cargo_toml_parser.parse(&detected.path)?;
-            all_dependencies.extend(deps);
+            declarations.extend(cargo_toml_parser.parse_declarations(&detected.path)?);
         }
     }
+    let all_dependencies: Vec<Dependency> = declarations.iter().map(|d| d.dep.clone()).collect();
 
     if all_dependencies.is_empty() {
         if args.json {
@@ -432,7 +532,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 
     // Get installed versions from Cargo.lock. A workspace keeps a single lockfile at its
     // root, so look there rather than beside the member manifest.
-    let installed_versions = lockfile_parser.find_and_parse(&workspace_root)?;
+    let installed = installed_versions(&workspace_root, &declarations);
 
     // 3. Query crates.io for latest versions
     // Sorted, because `HashSet` iteration order is not stable between runs and it drives
@@ -471,27 +571,20 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     let resolver = DependencyResolver::new();
     let mut checks: Vec<DependencyCheck> = Vec::new();
 
-    for dependency in &all_dependencies {
-        let installed = installed_versions
-            .get(&dependency.name)
-            .and_then(|versions| {
-                // When multiple versions exist in Cargo.lock (e.g. direct + transitive),
-                // pick the highest version that satisfies the declared spec
-                let mut matching: Vec<&Version> = versions
-                    .iter()
-                    .filter(|v| dependency.version_spec.satisfies(v))
-                    .collect();
-                matching.sort();
-                matching.last().copied().or_else(|| {
-                    // Fallback: highest overall (shouldn't happen in practice)
-                    versions.iter().max()
-                })
-            });
-
+    let mut warned: HashSet<(String, String)> = HashSet::new();
+    for (dependency, installed) in all_dependencies.iter().zip(installed) {
+        if let Some(reason) = installed.unknown_reason()
+            && !args.json
+            && warned.insert((dependency.name.clone(), reason.to_string()))
+        {
+            eprintln!(
+                "warning: installed version unknown for {}: {reason}",
+                dependency.name
+            );
+        }
         // A crate crates.io never answered for keeps a check of its own rather
         // than being dropped: the run was asked about it, and silence about it
         // reads as "up to date" in both the table and the JSON.
-        let installed = Installed::from(installed.cloned());
         let check = match package_infos.get(&dependency.name) {
             Some(package_info) => resolver.resolve(dependency, package_info, &installed),
             None => DependencyCheck::unchecked(dependency, installed),

@@ -12,6 +12,13 @@ impl PackageJsonParser {
 
     /// Parse dependencies from a package.json file
     pub fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+        Ok(self.parse_all(path)?.0)
+    }
+
+    /// Every declaration in a package.json: the ones checked against the
+    /// registry, and the ones that are not, each with its reason. Nothing is
+    /// dropped - `resolution-principles` rule 3.
+    pub fn parse_all(&self, path: &Path) -> Result<(Vec<Dependency>, Vec<Unchecked>)> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
 
@@ -19,17 +26,29 @@ impl PackageJsonParser {
             .with_context(|| format!("Failed to parse JSON in {}", path.display()))?;
 
         let mut deps = Vec::new();
+        let mut unchecked = Vec::new();
 
         // Each section is parsed under its own name so that the resulting
         // `Dependency` records which table it came from; the updater needs that
         // to avoid writing a `dependencies` bump into `peerDependencies`.
         for section in SECTIONS {
-            if let Some(table) = parsed.get(section).and_then(|v| v.as_object()) {
-                deps.extend(self.parse_deps(table, section, path, &content));
+            match parsed.get(section) {
+                None => {}
+                Some(serde_json::Value::Object(table)) => {
+                    deps.extend(self.parse_deps(table, section, path, &content, &mut unchecked));
+                }
+                Some(other) => unchecked.push(Unchecked {
+                    file: path.to_path_buf(),
+                    section: section.to_string(),
+                    key: section.to_string(),
+                    raw: other.clone(),
+                    class: UncheckedClass::InvalidDeclaration,
+                    reason: "the section is not an object".to_string(),
+                }),
             }
         }
 
-        Ok(deps)
+        Ok((deps, unchecked))
     }
 
     fn parse_deps(
@@ -38,17 +57,40 @@ impl PackageJsonParser {
         section: &str,
         source_file: &Path,
         content: &str,
+        unchecked: &mut Vec<Unchecked>,
     ) -> Vec<Dependency> {
         let mut result = Vec::new();
 
         for (key, version_value) in deps {
-            if let Some(version_str) = version_value.as_str() {
+            let skip = |class, reason: &str| Unchecked {
+                file: source_file.to_path_buf(),
+                section: section.to_string(),
+                key: key.clone(),
+                raw: version_value.clone(),
+                class,
+                reason: reason.to_string(),
+            };
+            let Some(version_str) = version_value.as_str() else {
+                unchecked.push(skip(
+                    UncheckedClass::InvalidDeclaration,
+                    "the value is not a string",
+                ));
+                continue;
+            };
+            {
                 // Allow-list, not deny-list: see `classify_specifier`.
                 let Some(specifier) = classify_specifier(version_str) else {
+                    let (class, reason) = explain_unchecked(version_str);
+                    unchecked.push(skip(class, reason));
                     continue;
                 };
 
-                if let Ok(version_spec) = Self::parse_npm_version(specifier.range) {
+                // A range `classify_specifier` accepted is a valid registry
+                // range even when core cannot model it (`^17 || ^18`): it stays
+                // a checked row, reported against latest and never rewritten.
+                let version_spec = Self::parse_npm_version(specifier.range)
+                    .unwrap_or_else(|_| VersionSpec::Complex(specifier.range.to_string()));
+                {
                     let line_number = Self::find_line_number(content, section, key);
                     let original_line = line_number
                         .and_then(|n| content.lines().nth(n.saturating_sub(1)))
@@ -123,6 +165,88 @@ impl PackageJsonParser {
 
         None
     }
+}
+
+/// Why a declaration was not checked, coarsely: what the user can do about it
+/// differs per class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UncheckedClass {
+    /// A package from this repository or disk (`workspace:`, `link:`,
+    /// `file:`, `portal:`, a path). It may still be a copy of a published
+    /// package with newer releases; ncu cannot tell which one.
+    LocalSource,
+    /// A source ncu does not resolve: a pnpm catalog, git, a URL, a yarn
+    /// patch, a dist-tag, or an unrecognized protocol.
+    UnsupportedSource,
+    /// Not a valid declaration: a non-string value, a section that is not an
+    /// object, a malformed alias or range.
+    InvalidDeclaration,
+}
+
+/// A declaration that was read but not checked against the registry.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Unchecked {
+    pub file: std::path::PathBuf,
+    pub section: String,
+    pub key: String,
+    /// The declared value as written.
+    pub raw: serde_json::Value,
+    pub class: UncheckedClass,
+    pub reason: String,
+}
+
+/// Classify a string specifier `classify_specifier` refused. Total: anything
+/// not recognized lands in "unrecognized specifier" rather than vanishing.
+fn explain_unchecked(spec: &str) -> (UncheckedClass, &'static str) {
+    let s = spec.trim();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| s.starts_with(p));
+
+    if starts(&["workspace:"]) {
+        return (UncheckedClass::LocalSource, "workspace package");
+    }
+    if starts(&["link:", "portal:"]) {
+        return (UncheckedClass::LocalSource, "linked local directory; upstream releases not checked");
+    }
+    if starts(&["file:", "./", "../", "/", "~/"]) {
+        return (UncheckedClass::LocalSource, "local path or tarball; upstream releases not checked");
+    }
+    if starts(&["catalog:"]) {
+        return (
+            UncheckedClass::UnsupportedSource,
+            "pnpm catalog; its range lives in pnpm-workspace.yaml and is not checked",
+        );
+    }
+    if starts(&["patch:"]) {
+        return (UncheckedClass::UnsupportedSource, "yarn patch; not checked");
+    }
+    if let Some(alias) = s.strip_prefix("npm:") {
+        // `npm:react@next` is a valid alias to a dist-tag, not a typo.
+        let tag = alias
+            .char_indices()
+            .skip(1)
+            .filter(|(_, c)| *c == '@')
+            .last()
+            .map(|(i, _)| &alias[i + 1..]);
+        if tag.is_some_and(|t| {
+            !t.is_empty()
+                && !t.chars().any(|c| c.is_ascii_digit())
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        }) {
+            return (UncheckedClass::UnsupportedSource, "npm: alias to a dist-tag; there is no range to compare");
+        }
+        return (UncheckedClass::InvalidDeclaration, "malformed npm: alias");
+    }
+    if starts(&["git", "github:", "gitlab:", "bitbucket:", "http://", "https://"]) {
+        return (UncheckedClass::UnsupportedSource, "git or URL source; newer commits or tags are not checked");
+    }
+    if !s.contains(':') && s.contains('/') {
+        return (UncheckedClass::UnsupportedSource, "GitHub shorthand; newer commits or tags are not checked");
+    }
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !s.chars().any(|c| c.is_ascii_digit()) {
+        return (UncheckedClass::UnsupportedSource, "dist-tag; there is no range to compare");
+    }
+    (UncheckedClass::UnsupportedSource, "unrecognized specifier")
 }
 
 /// A package.json specifier we are prepared to resolve against the npm registry.
@@ -299,6 +423,54 @@ mod tests {
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "express");
 
+        Ok(())
+    }
+
+    // Nothing a manifest declares disappears: every declaration ncu does not
+    // check comes back with a reason class.
+    #[test]
+    fn unchecked_declarations_are_returned_with_a_reason() -> Result<()> {
+        let mut file = NamedTempFile::new()?;
+        writeln!(
+            file,
+            r#"{{
+  "dependencies": {{
+    "express": "^4.18.0",
+    "ws": "workspace:*",
+    "vendored": "file:vendor/lodash-4.17.20.tgz",
+    "cat": "catalog:",
+    "gh": "user/repo#v1",
+    "tag": "latest",
+    "weird": "exec:./gen.js",
+    "obj": {{ "version": "1" }},
+    "react": "npm:react@next",
+    "union": "^17 || ^18"
+  }},
+  "peerDependencies": ["not", "an", "object"]
+}}"#
+        )?;
+
+        let (deps, unchecked) = PackageJsonParser::new().parse_all(file.path())?;
+        // express, and the union range: valid even though core cannot model it.
+        assert_eq!(deps.len(), 2, "{deps:?}");
+
+        let class = |key: &str| {
+            unchecked
+                .iter()
+                .find(|u| u.key == key)
+                .map(|u| u.class)
+                .unwrap_or_else(|| panic!("{key} missing from {unchecked:?}"))
+        };
+        assert_eq!(class("ws"), UncheckedClass::LocalSource);
+        assert_eq!(class("vendored"), UncheckedClass::LocalSource);
+        assert_eq!(class("cat"), UncheckedClass::UnsupportedSource);
+        assert_eq!(class("gh"), UncheckedClass::UnsupportedSource);
+        assert_eq!(class("tag"), UncheckedClass::UnsupportedSource);
+        assert_eq!(class("weird"), UncheckedClass::UnsupportedSource);
+        assert_eq!(class("obj"), UncheckedClass::InvalidDeclaration);
+        assert_eq!(class("peerDependencies"), UncheckedClass::InvalidDeclaration);
+        assert_eq!(class("react"), UncheckedClass::UnsupportedSource);
+        assert_eq!(unchecked.len(), 9);
         Ok(())
     }
 

@@ -1,8 +1,8 @@
 pub mod cargo_lock;
 pub mod cargo_toml;
 
-pub use cargo_lock::CargoLockParser;
-pub use cargo_toml::CargoTomlParser;
+pub use cargo_lock::{CargoLock, LockRequest};
+pub use cargo_toml::{CargoTomlParser, Declaration};
 
 // Re-export Dependency from core
 pub use check_updates_core::Dependency;

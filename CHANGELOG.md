@@ -15,12 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ncu` uses the same progress bar as `ccu` and `pcu`, so it now shows elapsed time and ETA.
 - `ncu` reads each dependency's installed version from its own workspace member's entry in the lock file, never from a copy installed for another member or range. When the lock file cannot prove a dependency's installed version, the row shows `?`, is compared against latest, is marked `[not updatable: installed unknown]`, and a warning says why.
 - `ncu` warns when no lock file governs the project, and when a lock file could not be read, instead of silently using the declared ranges.
+- `ncu` lists every declaration it does not check against the registry, with the reason, instead of dropping it: `catalog:`, git and GitHub sources, URLs, `patch:`, dist-tags, unrecognized protocols and invalid values each on their own line, and local `workspace:`, `link:`, `file:` and `portal:` packages grouped on one. In `--json` they are `errors` entries with `kind: "registry_unsupported"`, a `reason` class, and the file, section, key and raw value.
+- `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
 - `ncu` reads pnpm workspace members from `pnpm-workspace.yaml` (with `!` exclusions), so a pnpm workspace root checks its members instead of only the root manifest.
 - `ncu` run inside a workspace member uses the workspace root's lock file, so it reports real installed versions instead of the declared range floors.
 - A `<`, `<=` or `!=` declaration with no lock file no longer treats its upper bound as the installed version, which hid every release below it (all three tools).
 - `ncu` no longer warns twice about the same unreadable pnpm tarball entry.
+- `ccu -u` writes a `.workspace = true` dependency's update to its `[workspace.dependencies]` entry; it used to target the root manifest's table of the same name as the member's, which could rewrite an unrelated root dependency.
+- `ccu` and `ncu` keep declarations whose requirement core cannot model (`^1, <2`, `^17 || ^18`) as reported, unwritable rows instead of dropping them.
 
 ## [0.5.0] - 2026-10-18
 
