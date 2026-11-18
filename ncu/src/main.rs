@@ -698,7 +698,18 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     if args.update {
         let updater = FileUpdater::new();
         let result = updater.apply_updates(&checks, args.minor, args.force)?;
-        result.print_summary();
+        let mut commands: Vec<&str> = workspace
+            .manifests
+            .iter()
+            .filter(|c| result.modified_files.contains(&c.file.path))
+            .filter_map(|c| match &c.lockfile {
+                LockfileState::Found { kind, .. } => Some(kind.install_command()),
+                _ => None,
+            })
+            .collect();
+        commands.sort_unstable();
+        commands.dedup();
+        result.print_summary(&commands);
 
         if skipped > 0 && !args.force {
             println!(

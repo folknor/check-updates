@@ -309,10 +309,20 @@ pub struct UpdateResult {
 }
 
 impl UpdateResult {
-    pub fn print_summary(&self) {
-        if !self.modified_files.is_empty() {
-            println!();
-            println!("Run `npm install` to install updated packages");
+    /// Tell the user how to install what was written. `commands` holds the
+    /// install command of each lock file governing a modified manifest; with
+    /// none known (no lock file anywhere) the wording names no manager rather
+    /// than guessing npm.
+    pub fn print_summary(&self, commands: &[&str]) {
+        if self.modified_files.is_empty() {
+            return;
+        }
+        println!();
+        if commands.is_empty() {
+            println!("Run your package manager's install to install updated packages");
+        } else {
+            let quoted: Vec<String> = commands.iter().map(|c| format!("`{c}`")).collect();
+            println!("Run {} to install updated packages", quoted.join(" and "));
         }
     }
 }

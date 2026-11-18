@@ -42,6 +42,16 @@ impl LockfileType {
         ("bun.lock", LockfileType::Bun),
         ("bun.lockb", LockfileType::Bun),
     ];
+
+    /// The command that installs from this lock file's package manager.
+    pub fn install_command(self) -> &'static str {
+        match self {
+            LockfileType::Npm => "npm install",
+            LockfileType::Pnpm => "pnpm install",
+            LockfileType::Yarn => "yarn install",
+            LockfileType::Bun => "bun install",
+        }
+    }
 }
 
 /// One dependency edge to look up.

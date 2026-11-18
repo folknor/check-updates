@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ncu` no longer warns twice about the same unreadable pnpm tarball entry.
 - `ccu -u` writes a `.workspace = true` dependency's update to its `[workspace.dependencies]` entry; it used to target the root manifest's table of the same name as the member's, which could rewrite an unrelated root dependency.
 - `ccu` and `ncu` keep declarations whose requirement core cannot model (`^1, <2`, `^17 || ^18`) as reported, unwritable rows instead of dropping them.
+- `ncu -u` tells you to run the install command of the package manager whose lock file governs the updated manifests (`pnpm install`, `yarn install`, `bun install`), instead of always `npm install`.
 
 ## [0.5.0] - 2026-10-18
 
