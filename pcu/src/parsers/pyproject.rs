@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::{ManifestSource, toml_string_span};
 use check_updates_core::types::Source;
+use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use std::fs;
 use std::path::Path;
@@ -24,6 +25,7 @@ struct Manifest<'a> {
     text: &'a str,
     source: Option<ManifestSource>,
     dependencies: Vec<Dependency>,
+    unchecked: Vec<Unchecked>,
     uv_sources: Option<&'a dyn TableLike>,
     uv_indexes_configured: bool,
     poetry_alternate_indexes: bool,
@@ -32,15 +34,41 @@ struct Manifest<'a> {
 
 impl Manifest<'_> {
     fn parse_array(&mut self, array: &Array, section: &str) {
-        for value in array {
-            let Some(requirement) = value.as_str() else {
+        for (index, value) in array.iter().enumerate() {
+            if section.starts_with("dependency-groups.")
+                && value.as_inline_table().is_some_and(|item| {
+                    item.len() == 1
+                        && item
+                            .get("include-group")
+                            .and_then(toml_edit::Value::as_str)
+                            .is_some()
+                })
+            {
+                // The referenced group is parsed independently below.
                 continue;
-            };
-            let Some(req) = pep508::parse(requirement) else {
-                continue;
-            };
-            let Some(mut package_source) = req.source() else {
-                continue;
+            }
+            let requirement = value.as_str();
+            let parsed = requirement.map_or(
+                Err((
+                    UncheckedClass::InvalidDeclaration,
+                    "expected a requirement string",
+                )),
+                pep508::parse_declaration,
+            );
+            let (req, mut package_source) = match parsed {
+                Ok(declaration) => declaration,
+                Err((class, reason)) => {
+                    self.unchecked.push(Unchecked::new(
+                        self.path,
+                        section,
+                        &format!("{section}[{index}]"),
+                        requirement
+                            .map_or_else(|| value.to_string().trim().to_string(), str::to_string),
+                        class,
+                        reason,
+                    ));
+                    continue;
+                }
             };
             let name = req.normalized_name();
             if package_source == Source::PyPi {
@@ -53,7 +81,7 @@ impl Manifest<'_> {
             let location = literal
                 .and_then(|literal| {
                     let span = req.specifier_span.clone()?;
-                    if !self.text[literal.clone()].starts_with(requirement.get(..span.end)?) {
+                    if !self.text[literal.clone()].starts_with(requirement?.get(..span.end)?) {
                         return None;
                     }
                     self.source.as_ref()?.locate(
@@ -68,7 +96,7 @@ impl Manifest<'_> {
                 source_file: self.path.to_path_buf(),
                 line_number: value.span().map(|span| self.line_at(span.start)),
                 location,
-                original_line: String::new(),
+                original_line: requirement.unwrap_or_default().to_string(),
                 manifest_key: None,
                 source: package_source,
                 section: Some(section.to_string()),
@@ -168,7 +196,28 @@ impl Manifest<'_> {
             let requirement = match version.and_then(Item::as_str) {
                 Some(requirement) => requirement,
                 None if source == Source::Direct || source == Source::AlternateRegistry => "",
-                None => continue,
+                None if value.as_array().is_some() => {
+                    self.unchecked.push(Unchecked::new(
+                        self.path,
+                        section,
+                        name,
+                        value.to_string().trim(),
+                        UncheckedClass::AmbiguousRegistry,
+                        "Poetry constraint list can select different sources",
+                    ));
+                    continue;
+                }
+                None => {
+                    self.unchecked.push(Unchecked::new(
+                        self.path,
+                        section,
+                        name,
+                        value.to_string().trim(),
+                        UncheckedClass::InvalidDeclaration,
+                        "expected a Poetry version string",
+                    ));
+                    continue;
+                }
             };
 
             let version_spec = if requirement.trim().is_empty() {
@@ -204,7 +253,7 @@ impl Manifest<'_> {
                     .or_else(|| value.span())
                     .map(|span| self.line_at(span.start)),
                 location,
-                original_line: String::new(),
+                original_line: value.to_string().trim().to_string(),
                 manifest_key: None,
                 source,
                 section: Some(section.to_string()),
@@ -224,8 +273,8 @@ fn item_at<'a>(mut item: &'a Item, path: &[&str]) -> Option<&'a Item> {
     Some(item)
 }
 
-impl DependencyParser for PyProjectParser {
-    fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+impl PyProjectParser {
+    pub fn parse_all(&self, path: &Path) -> Result<ParsedDeclarations<Dependency>> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read file: {}", path.display()))?;
         let document = Document::parse(content)
@@ -236,6 +285,7 @@ impl DependencyParser for PyProjectParser {
             text: document.raw(),
             source: ManifestSource::new(path, document.raw()),
             dependencies: Vec::new(),
+            unchecked: Vec::new(),
             uv_sources: item_at(root, &["tool", "uv", "sources"]).and_then(Item::as_table_like),
             uv_indexes_configured: item_at(root, &["tool", "uv", "index"]).is_some_and(|item| {
                 item.as_array_of_tables().is_none_or(|indexes| {
@@ -326,7 +376,13 @@ impl DependencyParser for PyProjectParser {
             }
         }
 
-        Ok(manifest.dependencies)
+        Ok((manifest.dependencies, manifest.unchecked))
+    }
+}
+
+impl DependencyParser for PyProjectParser {
+    fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+        Ok(self.parse_all(path)?.0)
     }
 
     fn can_parse(&self, path: &Path) -> bool {
@@ -679,6 +735,31 @@ normal = "^3.0.0"
         }
         assert!(!deps.iter().any(|d| d.name == "multi"));
         assert!(deps.iter().any(|d| d.name == "normal"));
+    }
+
+    #[test]
+    fn reports_malformed_requirements_and_poetry_constraint_lists() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("pyproject.toml");
+        fs::write(
+            &path,
+            r#"
+[project]
+dependencies = ["good>=1", "bad requirement", 7, "https://example.invalid/pkg.whl"]
+
+[tool.poetry.dependencies]
+multi = [{version = "^1"}, {version = "^2"}]
+"#,
+        )
+        .unwrap();
+        let (dependencies, unchecked) = PyProjectParser::new().parse_all(&path).unwrap();
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(unchecked.len(), 4);
+        assert_eq!(unchecked[0].class, UncheckedClass::InvalidDeclaration);
+        assert_eq!(unchecked[1].class, UncheckedClass::InvalidDeclaration);
+        assert_eq!(unchecked[2].class, UncheckedClass::UnsupportedSource);
+        assert_eq!(unchecked[3].key, "multi");
+        assert_eq!(unchecked[3].class, UncheckedClass::AmbiguousRegistry);
     }
 
     #[test]

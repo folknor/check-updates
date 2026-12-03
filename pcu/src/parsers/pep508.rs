@@ -18,6 +18,7 @@
 
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::substring_span;
+use check_updates_core::unchecked::UncheckedClass;
 use std::ops::Range;
 
 /// A parsed PEP 508 requirement.
@@ -83,6 +84,34 @@ impl Requirement {
     pub fn normalized_name(&self) -> String {
         normalize_name(&self.name)
     }
+}
+
+/// Classify requirements that cannot produce a named dependency.
+pub(super) fn parse_declaration(
+    input: &str,
+) -> Result<(Requirement, check_updates_core::types::Source), (UncheckedClass, &'static str)> {
+    let Some(requirement) = parse(input) else {
+        return Err((
+            UncheckedClass::InvalidDeclaration,
+            "could not parse requirement",
+        ));
+    };
+    let Some(source) = requirement.source() else {
+        return Err((
+            UncheckedClass::UnsupportedSource,
+            "unnamed direct reference",
+        ));
+    };
+    Ok((requirement, source))
+}
+
+/// Pip option lines configure resolution except for editable installs,
+/// which are themselves dependency declarations.
+pub(super) fn is_editable(input: &str) -> bool {
+    input.starts_with("-e") && !input.starts_with("--")
+        || input
+            .strip_prefix("--editable")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '=']))
 }
 
 /// Normalize a distribution name for cross-source matching.

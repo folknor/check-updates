@@ -88,6 +88,17 @@ to each affected alias. Known direct, alternate or ambiguous sources that
 cannot be queried are reported as not checked before version comparison and
 write planning.
 
+Project JSON lists unchecked declarations in `errors`. These entries retain
+the historical `kind: "registry_unsupported"` tag and carry a kebab-case
+`reason` class, a human-readable `message`, and `file`, `section`, `key`
+and `raw` fields. `package` identifies the upstream package when known
+and otherwise repeats the declaration label. A flat requirements file has
+an empty section and may use a line label. `raw` contains the available
+manifest value or requirement text. Cargo entries include `registry` when
+a registry alias is available. npm entries retain their `name` field and
+preserve structured JSON values in `raw`. Fetch failures can use the same
+historical kind and lack the declaration fields.
+
 Shared declarations, including Cargo workspace requirements,
 can have several consumers. The writer collapses identical edits to one
 interval and rejects conflicts and overlaps. It compares each manifest with

@@ -10,8 +10,8 @@ use ccu::cli::Args;
 use ccu::cratesio::{CratesIoClient, FetchError};
 use ccu::detector::ProjectDetector;
 use ccu::global::{
-    GlobalCheck, GlobalPackageDiscovery, Origin, check_git_updates_with_failures,
-    check_path_updates, generate_upgrade_commands,
+    GlobalCheck, GlobalPackageDiscovery, Origin, PATH_INSTALLED_COMMIT_UNKNOWN,
+    check_git_updates_with_failures, check_path_updates, generate_upgrade_commands,
 };
 use ccu::output::GlobalTableRenderer;
 use ccu::parsers::cargo_toml::ManifestRedirection;
@@ -22,8 +22,9 @@ use ccu::registry::{
 use check_updates_core::global::{UpgradeCommand, Verdict};
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{DeclarationId, write_requirements};
-
+use check_updates_core::output::print_unchecked_lines;
 use check_updates_core::types::{PackageId, Source, UpdateMode};
+use check_updates_core::unchecked::{Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, TableRenderer, progress_bar,
@@ -52,57 +53,63 @@ fn errors_to_json(failures: &[FetchError]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// `kind` for a declaration that was read but deliberately not checked,
-/// shared with pcu and ncu.
-const UNCHECKED_KIND: &str = "registry_unsupported";
-
-/// A declaration that was deliberately not checked, and why.
-struct NotChecked {
-    dependency: Dependency,
-    reason: RegistryUnavailable,
+fn unchecked_registry(declaration: &Declaration, reason: &RegistryUnavailable) -> Unchecked {
+    let dep = &declaration.dep;
+    let class = match reason {
+        RegistryUnavailable::Direct => UncheckedClass::UnsupportedSource,
+        RegistryUnavailable::InvalidRegistryKey | RegistryUnavailable::InvalidCrateName(_) => {
+            UncheckedClass::InvalidDeclaration
+        }
+        RegistryUnavailable::GitIndex(_)
+        | RegistryUnavailable::Authentication
+        | RegistryUnavailable::UnstableIndex => UncheckedClass::AlternateRegistry,
+        RegistryUnavailable::Unconfigured(_)
+        | RegistryUnavailable::InvalidUrl(_)
+        | RegistryUnavailable::UnreadableConfig(_)
+        | RegistryUnavailable::InvalidConfig(_)
+        | RegistryUnavailable::ConfigInclude(_)
+        | RegistryUnavailable::InvalidSetting(_)
+        | RegistryUnavailable::MissingAnswer(_) => UncheckedClass::AmbiguousRegistry,
+    };
+    let mut unchecked = Unchecked::new(
+        &dep.source_file,
+        dep.section.as_deref().unwrap_or_default(),
+        dep.manifest_key.as_deref().unwrap_or(&dep.name),
+        if dep.source == Source::Direct {
+            &dep.original_line
+        } else {
+            &declaration.requirement
+        },
+        class,
+        reason.to_string(),
+    );
+    unchecked.package = Some(dep.name.clone());
+    unchecked.registry = dep.source.registry_label().map(str::to_string);
+    unchecked
 }
 
-fn not_checked_to_json(not_checked: &[NotChecked]) -> Vec<serde_json::Value> {
-    not_checked
+fn print_not_checked(not_checked: &[Unchecked]) {
+    let mut seen = HashSet::new();
+    let lines: Vec<_> = not_checked
         .iter()
-        .map(|n| {
-            serde_json::json!({
-                "package": n.dependency.name,
-                "registry": n.dependency.source.registry_label(),
-                "kind": UNCHECKED_KIND,
-                "message": n.reason.to_string(),
-                "file": n.dependency.source_file,
-                "section": n.dependency.section,
+        .filter_map(|entry| {
+            let package = entry.package.as_deref().unwrap_or(&entry.key);
+            if entry.package.is_some() && !seen.insert((package, &entry.registry, &entry.reason)) {
+                return None;
+            }
+            Some(match &entry.registry {
+                _ if entry.package.is_none() => format!(
+                    "{package} ({} [{}]): {}",
+                    entry.file.display(),
+                    entry.section,
+                    entry.reason,
+                ),
+                Some(registry) => format!("{package} ({registry}): {}", entry.reason),
+                None => format!("{package}: {}", entry.reason),
             })
         })
-        .collect()
-}
-
-/// List every declaration that was not checked, once per crate and reason.
-fn print_not_checked(not_checked: &[NotChecked]) {
-    let mut seen = HashSet::new();
-    let lines: Vec<String> = not_checked
-        .iter()
-        .filter(|n| {
-            seen.insert((
-                n.dependency.source.clone(),
-                n.dependency.name.clone(),
-                n.reason.clone(),
-            ))
-        })
-        .map(|n| match n.dependency.source.registry_label() {
-            Some(registry) => format!("{} ({registry}): {}", n.dependency.name, n.reason),
-            None => format!("{}: {}", n.dependency.name, n.reason),
-        })
         .collect();
-    if lines.is_empty() {
-        return;
-    }
-    println!("{}", format!("Not checked ({}):", lines.len()).dimmed());
-    for line in lines {
-        println!("  {}", line.dimmed());
-    }
-    println!();
+    print_unchecked_lines(&lines);
 }
 
 /// Print registry failures under a header that matches what actually happened.
@@ -317,10 +324,14 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
 fn emit_json_project(
     checks: &[&DependencyCheck],
     errors: &[FetchError],
-    not_checked: &[NotChecked],
+    not_checked: &[Unchecked],
 ) -> Result<()> {
     let mut all_errors = errors_to_json(errors);
-    all_errors.extend(not_checked_to_json(not_checked));
+    all_errors.extend(
+        not_checked
+            .iter()
+            .map(|entry| serde_json::json!(entry.json_error())),
+    );
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
@@ -340,9 +351,14 @@ fn global_errors_to_json(checks: &[GlobalCheck], errors: &[FetchError]) -> Vec<s
         else {
             return None;
         };
+        let kind = if *reason == PATH_INSTALLED_COMMIT_UNKNOWN {
+            "installed_commit_unknown"
+        } else {
+            "git_check_failed"
+        };
         Some(serde_json::json!({
             "package": check.package.name,
-            "kind": "git_check_failed",
+            "kind": kind,
             "message": reason,
         }))
     }));
@@ -456,10 +472,11 @@ async fn run_global_mode(args: &Args) -> Result<()> {
         .into_iter()
         .map(|package| {
             let verdict = match &package.origin {
-                Origin::Registry => Verdict::registry(
+                Origin::Registry => Verdict::registry_with_syntax(
                     package.installed_version.as_ref(),
                     package_infos.get(&package.name),
                     false,
+                    RequirementSyntax::Cargo,
                 ),
                 Origin::OtherRegistry => Verdict::NotChecked {
                     reason: "installed from an alternate Cargo registry",
@@ -543,18 +560,23 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let root_cargo_toml = workspace.root.join("Cargo.toml");
     cargo_toml_parser.load_workspace_deps(&root_cargo_toml)?;
 
-    let mut declarations: Vec<Declaration> = Vec::new();
+    let mut declarations = Vec::new();
+    let mut not_checked = Vec::new();
 
     for detected in &detected_files {
         if cargo_toml_parser.can_parse(&detected.path) {
-            declarations.extend(cargo_toml_parser.parse_declarations(&detected.path)?);
+            let (parsed, unchecked) = cargo_toml_parser.parse_all(&detected.path)?;
+            declarations.extend(parsed);
+            not_checked.extend(unchecked);
         }
     }
     if declarations.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &[])?;
-        } else {
+            emit_json_project(&[], &[], &not_checked)?;
+        } else if not_checked.is_empty() {
             println!("No dependencies found in Cargo.toml");
+        } else {
+            print_not_checked(&not_checked);
         }
         return Ok(());
     }
@@ -636,7 +658,6 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         .iter()
         .map(|error| (error.package.clone(), error.clone()))
         .collect();
-    let mut not_checked = Vec::new();
     let mut checked = Vec::new();
     let mut failed_aliases = HashSet::new();
     for declaration in &declarations {
@@ -644,10 +665,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         let source = match &sources[&dependency.source] {
             Ok(source) => source,
             Err(reason) => {
-                not_checked.push(NotChecked {
-                    dependency: dependency.clone(),
-                    reason: reason.clone(),
-                });
+                not_checked.push(unchecked_registry(declaration, reason));
                 continue;
             }
         };
@@ -683,10 +701,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         };
 
         if let RegistryCheck::NotChecked(reason) = answer {
-            not_checked.push(NotChecked {
-                dependency: dependency.clone(),
-                reason,
-            });
+            not_checked.push(unchecked_registry(declaration, &reason));
             continue;
         }
 
@@ -881,8 +896,8 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchError, GlobalCheck, Origin, RequirementSyntax, UpdateMode, Verdict,
-        dedupe_declarations, global_errors_to_json, retarget_forced,
+        FetchError, GlobalCheck, Origin, PATH_INSTALLED_COMMIT_UNKNOWN, RequirementSyntax,
+        UpdateMode, Verdict, dedupe_declarations, global_errors_to_json, retarget_forced,
     };
     use ccu::cratesio::FetchErrorKind;
     use ccu::global::GlobalPackage;
@@ -904,6 +919,7 @@ mod tests {
         };
         let checks = [
             path_check("local", Verdict::unknown("git fetch failed")),
+            path_check("caught-up", Verdict::unknown(PATH_INSTALLED_COMMIT_UNKNOWN)),
             path_check(
                 "skipped",
                 Verdict::NotChecked {
@@ -929,6 +945,11 @@ mod tests {
                     "package": "local",
                     "kind": "git_check_failed",
                     "message": "git fetch failed",
+                }),
+                serde_json::json!({
+                    "package": "caught-up",
+                    "kind": "installed_commit_unknown",
+                    "message": PATH_INSTALLED_COMMIT_UNKNOWN,
                 }),
             ]
         );

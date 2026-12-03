@@ -40,28 +40,13 @@ fn errors_to_json(errors: &[FetchError]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// `kind` for a declaration that was read but deliberately not checked,
-/// shared with pcu's conda-channel entries.
-const UNCHECKED_KIND: &str = "registry_unsupported";
-
-/// JSON `errors` entries for declarations that were not checked. Same
-/// envelope as a failed lookup, plus where the declaration lives, its raw
-/// value and the reason class.
 fn unchecked_to_json(unchecked: &[Unchecked]) -> Vec<serde_json::Value> {
     unchecked
         .iter()
-        .map(|u| {
-            serde_json::json!({
-                "name": u.key,
-                "package": u.key,
-                "kind": UNCHECKED_KIND,
-                "reason": u.class,
-                "message": u.reason,
-                "file": u.file,
-                "section": u.section,
-                "key": u.key,
-                "raw": u.raw,
-            })
+        .map(|entry| {
+            let mut error = serde_json::json!(entry.json_error());
+            error["name"] = serde_json::json!(entry.key);
+            error
         })
         .collect()
 }
@@ -561,6 +546,8 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             section: section.to_string(),
             key: key.clone(),
             raw,
+            package: None,
+            registry: None,
             class,
             reason,
         });

@@ -118,6 +118,30 @@ fn test_json_empty_project_envelope() {
 }
 
 #[test]
+fn reports_unchecked_requirements_without_any_registry_candidates() {
+    let project = common::TempProject::new();
+    project.create_file(
+        "requirements.txt",
+        "-e ./local\ninvalid requirement\n-r missing.txt\n",
+    );
+    let report = project_json(Command::cargo_bin("pcu").unwrap().arg(project.path()));
+
+    assert_eq!(report["checks"], serde_json::json!([]));
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3);
+    for (entry, reason) in errors.iter().zip([
+        "unsupported-source",
+        "invalid-declaration",
+        "unreadable-include",
+    ]) {
+        assert_eq!(entry["kind"], "registry_unsupported");
+        assert_eq!(entry["reason"], reason);
+    }
+    assert_eq!(errors[0]["raw"], "-e ./local");
+    assert_eq!(errors[2]["key"], "line 3");
+}
+
+#[test]
 fn test_json_conda_channel_dependency() {
     let project = common::TempProject::new();
     project.create_file(

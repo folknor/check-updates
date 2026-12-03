@@ -210,6 +210,12 @@ pub struct Release<'a> {
 /// The shared comparison parser accepts multiple ecosystems' version syntax, so
 /// it cannot validate the schema of a specific registry.
 /// An unreadable eligible release makes the latest version unproven.
+/// This constructor applies the registry client's prerelease setting before
+/// any dependency is known. Project resolution needs the unfiltered candidates
+/// and the setting, including when the registry has only prereleases. Global
+/// callers currently rely on `versions` and `latest` reflecting this filter.
+/// Adapters omit withdrawn releases here, so reporting a withdrawn installed
+/// version needs withdrawal metadata from the adapter alongside the candidates.
 pub fn package_info<'a>(
     registry: Registry,
     name: &str,

@@ -4,6 +4,7 @@ use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::manifest::{ManifestSource, substring_span};
 use check_updates_core::types::Source;
+use check_updates_core::unchecked::{Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -25,6 +26,7 @@ pub enum IncludeKind {
 #[derive(Default)]
 pub struct ParsedRequirements {
     pub dependencies: Vec<Dependency>,
+    pub unchecked: Vec<Unchecked>,
     pub includes: HashSet<(PathBuf, IncludeKind)>,
     index_options: IndexOptions,
 }
@@ -135,14 +137,27 @@ impl RequirementsParser {
                 continue;
             }
 
+            let label = || format!("line {}", logical.line_number);
+            let unchecked =
+                |class, reason: &str| Unchecked::new(path, "", &label(), body, class, reason);
+
             if let Some((include, nested_kind)) = include_target(body) {
                 if depth >= MAX_INCLUDE_DEPTH {
-                    continue;
-                }
-                let base = path.parent().unwrap_or_else(|| Path::new("."));
-                let included = base.join(include);
-                if included.is_file() {
-                    self.parse_into(&included, nested_kind, visited, parsed, depth + 1)?;
+                    parsed.unchecked.push(unchecked(
+                        UncheckedClass::IncludeDepthLimit,
+                        "requirements include depth limit reached",
+                    ));
+                } else {
+                    let base = path.parent().unwrap_or_else(|| Path::new("."));
+                    let included = base.join(include);
+                    if included.is_file() {
+                        self.parse_into(&included, nested_kind, visited, parsed, depth + 1)?;
+                    } else {
+                        parsed.unchecked.push(unchecked(
+                            UncheckedClass::UnreadableInclude,
+                            "included requirements path is missing or is not a file",
+                        ));
+                    }
                 }
                 continue;
             }
@@ -157,8 +172,17 @@ impl RequirementsParser {
             }
 
             if body.starts_with('-') {
-                // Option lines configure the run. Editable and anonymous
-                // direct installs have no index requirement to compare.
+                if pep508::is_editable(body) {
+                    parsed.unchecked.push(unchecked(
+                        UncheckedClass::UnsupportedSource,
+                        "editable install",
+                    ));
+                } else if matches!(body, "-r" | "--requirement" | "-c" | "--constraint") {
+                    parsed.unchecked.push(unchecked(
+                        UncheckedClass::InvalidDeclaration,
+                        "include has no target",
+                    ));
+                }
                 continue;
             }
 
@@ -174,12 +198,12 @@ impl RequirementsParser {
                 continue;
             }
 
-            let Some(req) = pep508::parse(&requirement) else {
-                continue;
-            };
-
-            let Some(package_source) = req.source() else {
-                continue;
+            let (req, package_source) = match pep508::parse_declaration(&requirement) {
+                Ok(declaration) => declaration,
+                Err((class, reason)) => {
+                    parsed.unchecked.push(unchecked(class, reason));
+                    continue;
+                }
             };
 
             let location = req
@@ -324,6 +348,40 @@ mod tests {
         assert_eq!(deps.len(), 2);
         assert_eq!(deps[0].name, "dataclasses");
         assert_eq!(deps[1].name, "typing-extensions");
+    }
+
+    #[test]
+    fn reports_unchecked_requirements_and_includes() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("requirements.txt");
+        fs::write(
+            &path,
+            "requests==2.0\n-e ./local\nhttps://example.invalid/pkg.whl\ninvalid requirement\n-r missing.txt\n-r level-1.txt\n",
+        )
+        .unwrap();
+        for depth in 1..=MAX_INCLUDE_DEPTH {
+            fs::write(
+                dir.path().join(format!("level-{depth}.txt")),
+                format!("-r level-{}.txt\n", depth + 1),
+            )
+            .unwrap();
+        }
+
+        let parsed = RequirementsParser::new()
+            .parse_with_includes(&path)
+            .unwrap();
+        assert_eq!(parsed.dependencies.len(), 1);
+        let classes: Vec<_> = parsed.unchecked.iter().map(|entry| entry.class).collect();
+        assert_eq!(
+            classes,
+            [
+                UncheckedClass::UnsupportedSource,
+                UncheckedClass::UnsupportedSource,
+                UncheckedClass::InvalidDeclaration,
+                UncheckedClass::UnreadableInclude,
+                UncheckedClass::IncludeDepthLimit,
+            ],
+        );
     }
 
     #[test]

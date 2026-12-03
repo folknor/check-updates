@@ -57,19 +57,6 @@ admit its target.
 
 Reported by: version-model, write-back, orchestration.
 
-## CON-009 - Was this declaration checked, and if not, why?
-
-Three representations: `NotChecked` in ccu, `Unchecked` in ncu, and `&Dependency` plus a sentence in pcu. The tag
-`registry_unsupported` (`UNCHECKED_KIND`) is copied into three `main.rs` files, kept equal by comments, and means
-different things: conda channels in pcu, also authentication and unreadable config in ccu, also local packages and
-malformed manifests in ncu. It shares a namespace with `FetchErrorKind::as_str` but is in no enum. The JSON shapes
-differ, and only ncu gives a machine-readable class.
-
-**Owner:** one unchecked type in `core` with the label, the raw text and a typed reason covering all three tools. Parsers
-return checked and unchecked entries together. ncu's `UncheckedClass` is the suggested start.
-
-Reported by: version-model, manifests, registries, orchestration.
-
 ## CON-010 - What happens when a manifest cannot be read?
 
 | Site | Policy |

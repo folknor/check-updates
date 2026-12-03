@@ -22,6 +22,8 @@ use check_updates_core::fetch::{
 use check_updates_core::{PackageInfo, Version};
 use reqwest::StatusCode;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -100,7 +102,7 @@ pub enum RegistryUnavailable {
     UnreadableConfig(PathBuf),
     #[error("{0} could not be parsed")]
     InvalidConfig(PathBuf),
-    #[error("{0} uses config include, which ccu does not follow")]
+    #[error("invalid Cargo config include in {0}")]
     ConfigInclude(PathBuf),
     #[error("{0}")]
     InvalidSetting(String),
@@ -272,19 +274,7 @@ impl CargoConfig {
     fn load_files(context_dir: &Path) -> Result<Vec<(PathBuf, toml::Table)>, RegistryUnavailable> {
         let mut tables = Vec::new();
         for file in Self::config_files(context_dir)? {
-            let content = std::fs::read_to_string(&file)
-                .map_err(|_| RegistryUnavailable::UnreadableConfig(file.clone()))?;
-            // The parse error is deliberately not quoted: TOML errors echo the
-            // offending line, and Cargo config can hold registry tokens.
-            let table: toml::Table = content
-                .parse()
-                .map_err(|_| RegistryUnavailable::InvalidConfig(file.clone()))?;
-            // An include could override [registries] from a file this reader
-            // does not follow.
-            if table.contains_key("include") {
-                return Err(RegistryUnavailable::ConfigInclude(file));
-            }
-            tables.push((file, table));
+            tables.extend(load_config_tree(file)?);
         }
 
         Ok(tables)
@@ -366,6 +356,74 @@ impl CargoConfig {
         }
         ConfiguredIndex::Missing
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ConfigInclude {
+    Path(String),
+    Table {
+        path: String,
+        #[serde(default)]
+        optional: bool,
+    },
+}
+
+/// Read one discovered config and its includes, highest precedence first.
+/// Keep each setting's file so callers can resolve config-relative paths.
+pub(crate) fn load_config_tree(
+    file: PathBuf,
+) -> Result<Vec<(PathBuf, toml::Table)>, RegistryUnavailable> {
+    let mut tables = Vec::new();
+    read_config(file, false, &mut HashSet::new(), &mut tables)?;
+    tables.reverse();
+    Ok(tables)
+}
+
+fn read_config(
+    file: PathBuf,
+    optional: bool,
+    seen: &mut HashSet<PathBuf>,
+    tables: &mut Vec<(PathBuf, toml::Table)>,
+) -> Result<(), RegistryUnavailable> {
+    let content = match std::fs::read_to_string(&file) {
+        Ok(content) => content,
+        Err(error) if optional && error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(RegistryUnavailable::UnreadableConfig(file)),
+    };
+    let identity = std::fs::canonicalize(&file)
+        .map_err(|_| RegistryUnavailable::UnreadableConfig(file.clone()))?;
+    // Only the active include chain counts: a file included from two siblings is not a cycle.
+    if !seen.insert(identity.clone()) {
+        return Err(RegistryUnavailable::ConfigInclude(file));
+    }
+    // TOML errors can echo registry credentials from the offending line.
+    let mut table: toml::Table = content
+        .parse()
+        .map_err(|_| RegistryUnavailable::InvalidConfig(file.clone()))?;
+    if let Some(include) = table.remove("include") {
+        let entries: Vec<ConfigInclude> = include
+            .try_into()
+            .map_err(|_| RegistryUnavailable::ConfigInclude(file.clone()))?;
+        let directory = file
+            .parent()
+            .ok_or_else(|| RegistryUnavailable::ConfigInclude(file.clone()))?;
+        for entry in entries {
+            let (path, optional) = match entry {
+                ConfigInclude::Path(path) => (path, false),
+                ConfigInclude::Table { path, optional } => (path, optional),
+            };
+            if Path::new(&path).extension() != Some(OsStr::new("toml"))
+                || path.contains(['*', '?', '[', ']', '{', '}'])
+            {
+                return Err(RegistryUnavailable::ConfigInclude(file));
+            }
+            read_config(directory.join(path), optional, seen, tables)?;
+        }
+    }
+    seen.remove(&identity);
+    tables.push((file, table));
+    Ok(())
 }
 
 /// The outcome of asking one registry about one crate.
@@ -924,43 +982,70 @@ mod tests {
         ));
     }
 
-    // Cargo reads [patch] from config too; an unreadable file might hold one.
     #[test]
-    fn config_patch_is_detected() {
+    fn included_registry_and_patch_use_cargo_precedence() {
         let tmp = TempDir::new().unwrap();
-        let root = tmp.path().join("ws");
-        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        let dir = tmp.path().join(".cargo");
+        std::fs::create_dir_all(dir.join("shared")).unwrap();
+        let config = dir.join("config.toml");
+        let includes = "include = ['early.toml', { path = 'shared/later.toml' }, { path = 'missing.toml', optional = true }]\n";
+        std::fs::write(&config, includes).unwrap();
         std::fs::write(
-            root.join(".cargo/config.toml"),
-            "[patch.crates-io]\nfoo = { path = \"../foo\" }\n",
+            dir.join("early.toml"),
+            "[registries.fixture]\nindex = 'sparse+https://early.test/'\n",
         )
         .unwrap();
-        assert!(CargoConfig::load(&root).may_declare_patch());
-        std::fs::write(root.join(".cargo/config.toml"), "[patch\n").unwrap();
-        assert!(CargoConfig::load(&root).may_declare_patch());
-        std::fs::write(root.join(".cargo/config.toml"), "include = \"more.toml\"\n").unwrap();
-        assert!(CargoConfig::load(&root).may_declare_patch());
+        std::fs::write(
+            dir.join("shared/later.toml"),
+            "include = ['nested.toml']\n[registries.fixture]\ntoken = 'unused'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shared/nested.toml"),
+            "[registries.fixture]\nindex = 'sparse+https://nested.test/'\n[patch.crates-io]\nfoo = { path = '../foo' }\n",
+        )
+        .unwrap();
+
+        let loaded = CargoConfig::load(tmp.path());
+        assert!(loaded.may_declare_patch());
+        assert!(matches!(
+            CargoConfig::configured_index(&loaded.files.unwrap(), "fixture"),
+            ConfiguredIndex::Index("sparse+https://nested.test/")
+        ));
+
+        std::fs::write(
+            config,
+            format!("{includes}[registries.fixture]\nindex = 'sparse+https://local.test/'\n"),
+        )
+        .unwrap();
+        assert!(matches!(
+            CargoConfig::configured_index(&CargoConfig::load(tmp.path()).files.unwrap(), "fixture"),
+            ConfiguredIndex::Index("sparse+https://local.test/")
+        ));
     }
 
     #[test]
-    fn unreadable_or_including_config_is_not_a_fallback() {
+    fn invalid_include_tree_cannot_supply_a_registry() {
         let tmp = TempDir::new().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
-        std::fs::write(tmp.path().join(".cargo/config.toml"), "[registries\n").unwrap();
-        assert!(
-            CargoConfig::load(tmp.path())
-                .resolve_registry("priv")
-                .is_err()
-        );
-        std::fs::write(
-            tmp.path().join(".cargo/config.toml"),
-            "include = \"other.toml\"\n",
-        )
-        .unwrap();
-        assert!(
-            CargoConfig::load(tmp.path())
-                .resolve_registry("priv")
-                .is_err()
-        );
+        let dir = tmp.path().join(".cargo");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("cycle.toml"), "include = ['config.toml']\n").unwrap();
+        std::fs::write(dir.join("broken.toml"), "[registries\n").unwrap();
+        for include in [
+            "'scalar.toml'",
+            "['missing.toml']",
+            "['cycle.toml']",
+            "[{ path = 'broken.toml', optional = true }]",
+            "[{ path = 'bad-extension', optional = true }]",
+        ] {
+            std::fs::write(
+                dir.join("config.toml"),
+                format!("include = {include}\n[registries.fixture]\nindex = 'sparse+https://local.test/'\n"),
+            )
+            .unwrap();
+            let config = CargoConfig::load(tmp.path());
+            assert!(config.resolve_registry("fixture").is_err(), "{include}");
+            assert!(config.may_declare_patch(), "{include}");
+        }
     }
 }

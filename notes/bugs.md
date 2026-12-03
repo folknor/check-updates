@@ -20,14 +20,6 @@ finding arrived from.
 
 # Writing manifests
 
-## BUG-006 - `ccu -g` treats Cargo build metadata as a newer release
-
-Project mode now ignores build metadata for Cargo target selection, but `ccu -g` compares through
-`Verdict::registry` in `core/src/global.rs`, which uses the shared ordering, so `0.9.34` against a published
-`0.9.34+deprecated` still reads as an update.
-
-Reported by: version-model, orchestration.
-
 ## BUG-011 - pcu blocks some requirements it could write
 
 Parsers now record byte spans, so spaced, parenthesised and bare Poetry forms are written. A PEP 508
@@ -35,33 +27,6 @@ specifier embedded in a TOML string with escapes, or a specifier split across ph
 blocked as `unlocatable`.
 
 Reported by: version-model, manifests, write-back, orchestration.
-
-## BUG-013 - `ncu -u` turns an npm partial version into an exact pin
-
-`"18"` means `18.x` to npm. Core parses it as `Pinned(18)`.
-
-- Locked 18.3.0, latest 18.3.1: `-u` writes `"18.3.1"`, an exact pin.
-- Locked 18.3.0, with 18.3.1 and 19.0.0 published: 18.3.1 is never mentioned and the
-  row is a major update to 19.0.0.
-
-`"1.2"` behaves the same way.
-
-Reported by: version-model, manifests, write-back.
-
-## BUG-014 - Cargo short forms are evaluated and rewritten as full versions
-
-`Caret` and `Pinned` ignore declared precision:
-
-- `^0` and `"0"` accept all of 0.x in Cargo; `VersionSpec::satisfies` reads exactly
-  0.0.0. `foo = "0"`, locked 0.8.5, with 0.9.0 and 1.2.0 published: 0.9.0 is judged out
-  of range and the row is a major update to 1.2.0. The lock reader, through the
-  `semver` crate, gives the opposite answer about the same requirement in the same run.
-- `=1.2` accepts any 1.2.x in Cargo, is modelled as exactly 1.2.0, and is rewritten to a
-  full pin.
-- `<=1.2` and `>1.2` split the same way.
-- A ccu test pins that `1.0` does not admit `1.1.0-alpha.1`; `satisfies` says it does.
-
-Reported by: version-model, manifests, write-back.
 
 ## BUG-018 - A file edited between the snapshot check and the rename is overwritten
 
@@ -148,21 +113,6 @@ reading the lock.
 
 Reported by: manifests, installed.
 
-## BUG-037 - ccu and pcu silently drop declarations they cannot check
-
-ncu returns every declaration it did not check, with a class and reason. The others omit:
-
-- ccu: path and git dependencies, entries with no version, non-string versions, and
-  `workspace = true` entries that do not resolve.
-- pcu: direct references, `-e` lines, Poetry git, path, URL and multi-constraint entries,
-  unparsable requirement strings, missing `-r` files, and includes past the depth limit. A
-  typo makes a dependency vanish from the report.
-
-The `DependencyParser` trait returns `Vec<Dependency>`, so those parsers cannot say "seen, not
-checked".
-
-Reported by: manifests, registries, orchestration.
-
 ## BUG-038 - An unreadable `pyproject.toml` looks like a clean project in JSON
 
 The pcu detector warns on stderr and skips the file, so `--json` emits empty `checks` and empty
@@ -172,41 +122,17 @@ Reported by: manifests.
 
 # Establishing installed versions
 
-## BUG-042 - pcu guesses installed versions from a pooled lock map
+## BUG-042 - pcu lock evidence still has gaps
 
-`LockfileParser` returns `HashMap<String, Version>`: one version per name, for every manifest.
-`main.rs` converts it with `Installed::from(installed.cloned())`, which turns every absence into
-`Declared`, "nothing was ever locked". pcu never produces `Unknown`. `Declared` rows are writable.
+The pooled lock map and its highest-version fallbacks are gone; `lookup_dependency` resolves uv members,
+sections and constraints and reports ambiguity, staleness and unreadable pins as typed unknowns. Remaining:
 
-| Situation | What pcu reports |
-|---|---|
-| `requirements.txt` pins `requests==2.28.0` beside a `poetry.lock` holding the latest | no update |
-| uv resolution fork: the root has two edges to `numpy` | whichever edge comes last |
-| uv workspace with several members | one member's edge, for all |
-| uv package locked from git | locked, compared with PyPI |
-| Declaration added after the last lock | declared, writable |
-| Lock record with an unreadable version | stderr note, then declared |
-| Nothing locked satisfies the range | the highest copy anyway |
-| `numpy>=1.20,<2,!=1.24` with a uv fork | the out-of-range 2.x fork, because `satisfies` is false for `Complex` |
-| Run inside a uv workspace member | declared for everything: pcu searches down, never up |
-| `pip:` entry beside `conda-lock.yml` | possibly the conda package's version, or another platform's |
-
-`duplicates_without_a_root_range_resolve_to_the_highest` and
-`conda_lock_keeps_the_highest_platform_copy` assert the guess. The comment on `Candidates` says it
-mirrors ncu, but it mirrors the rule ncu deleted.
-
-Suggested: ask each format what this declaration resolved to.
-
-- `uv.lock`: find the member, follow its edge in the right table, require the PyPI source; several
-  edges are unknown unless markers tie them to the declaration.
-- `poetry.lock`, `pdm.lock`, `pylock.toml`, `requirements.lock`: one PyPI record satisfying the
-  specifier is proof; several are unknown.
-- `conda-lock.yml`: only `manager: pip` records, only for the `pip:` list; disagreeing platforms
-  are unknown.
-- `requirements.txt` and `build-system.requires` are locked by none of these.
-
-This needs a PEP 440 evaluator for multi-clause specifiers. Stopgap: report a name missing from an
-existing lock as unknown.
+- Run from inside a uv workspace member, pcu does not find the ancestor workspace lock.
+- Arbitrary multi-clause PEP 440 specifiers need a full evaluator; competing edges stay unknown.
+- The detector can assign one `requirements.lock` to every discovered `requirements*.txt` without proving
+  which file generated it.
+- The source prefilter is name-based, so a non-PyPI uv variant can suppress a public variant of the same name.
+- Marker-aware selection in Poetry and PDM locks is not modelled.
 
 Reported by: installed, version-model, manifests, orchestration.
 
@@ -259,7 +185,9 @@ with 1.9.0 and rc.5 published, says "up to date". Without 1.9.0 the client retur
 row says "could not check", though the registry answered. Owner: the resolver, applying a
 `PrereleasePolicy` with the spec and installed version in hand.
 
-The same early filtering means a yanked **installed** version can never be reported.
+The same early filtering means a yanked **installed** version can never be reported; npm likewise drops deprecated
+releases before the shared constructor. Blocked on STR-010: the fix needs unfiltered releases with withdrawal
+metadata carried to the resolver, and global mode reads the filtered `versions` and `latest` directly today.
 
 Reported by: registries.
 
@@ -414,14 +342,6 @@ package gets an entry.
 
 Reported by: global.
 
-## BUG-097 - Global discovery drops packages whose version does not parse
-
-ncu, pcu and ccu skip the record, so the package is absent instead of unknown. A missing `[v1]` table or `venvs` key is dropped the
-same way. `parse_uv_tool_list` and `parse_uv_python_list` return `Result` but never fail, so a changed output format reads as a clean
-machine.
-
-Reported by: installed, global.
-
 ## BUG-098 - `pcu -g --json` emits the installed version as `latest` when the lookup failed
 
 ccu and ncu emit `latest_version: null`. pcu's rows also lack `severity`.
@@ -446,31 +366,18 @@ The ncu and pcu blocks fall back to the installed version, reporting a registry 
 
 Reported by: global.
 
-## BUG-111 - ncu certifies the declared floor despite a non-npm yarn `defaultProtocol`
+## BUG-116 - `pcu -g` ignores uv's stderr when `uv tool list` succeeds
 
-A readable `.yarnrc.yml` with a non-npm `defaultProtocol` blocks the yarn lock lookup, but with no lock the declared
-floor is still granted, though resolution is redirected.
+**[external]** uv can omit a tool from stdout when it cannot read its installed version, reporting that only on stderr.
+pcu ignores stderr on a successful run, so the tool silently disappears from the report.
 
-Reported by: a wave fixer, while fixing unreadable-manifest handling in the ncu detector.
+Reported by: a wave fixer, while fixing global discovery of unreadable versions.
 
-## BUG-113 - `ccu -g` path-install reporting gaps
+## BUG-117 - ncu skips explicit `npm:` aliases under a non-npm yarn `defaultProtocol`
 
-Discovery omits a path install whose git worktree cannot be resolved, leaving no row and no error. The JSON encoder labels
-every unknown path verdict `git_check_failed`, including "cannot tell whether the binary was rebuilt".
+The ambiguous-registry skip for a non-npm `defaultProtocol` is applied by package name, so it also skips explicit
+`npm:` aliases in the affected manifest. Keeping those lookups needs the parser to pass each declaration's protocol into
+registry classification.
 
-Reported by: a wave fixer, while fixing path-install checks.
-
-## BUG-114 - A not-checked global verdict serializes as `check_failed: true`
-
-`GlobalCheck` in `core/src/global.rs` writes `check_failed: true` in the legacy field for `Verdict::NotChecked`, while
-`verdict.status` says `not_checked`.
-
-Reported by: a wave fixer, while marking npm linked installs not checked.
-
-## BUG-115 - ccu handles Cargo config `include` differently in global and project mode
-
-Global install-root discovery in `ccu/src/cargo_home.rs` follows config `include`, while project-mode registry
-discovery in `ccu/src/registry.rs` reports a config using `include` as unsupported. One of them is wrong.
-
-Reported by: a wave fixer, while unifying Cargo source identity.
+Reported by: a wave fixer, while fixing yarn `defaultProtocol` handling.
 

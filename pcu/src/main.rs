@@ -1,7 +1,9 @@
 use anyhow::Result;
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{DeclarationId, write_requirements};
+use check_updates_core::output::print_unchecked_lines;
 use check_updates_core::types::{PackageId, Source, UpdateMode};
+use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
@@ -26,16 +28,40 @@ use std::sync::{Arc, Mutex};
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "pcu";
 
-const UNCHECKED_KIND: &str = "registry_unsupported";
-
-fn unchecked_message(dep: &Dependency) -> String {
-    let description = match dep.source {
-        Source::Conda => "conda-channel dependency, not checked (pcu queries PyPI only)",
-        Source::Direct => "direct dependency, not checked against PyPI",
-        Source::AlternateRegistry => "alternate index or source, not checked against PyPI",
-        _ => "package index could not be established, not checked against PyPI",
+fn unchecked_dependency(dep: &Dependency) -> Unchecked {
+    let (class, reason) = match dep.source {
+        Source::Conda => (
+            UncheckedClass::CondaChannel,
+            "conda-channel dependency (pcu queries PyPI only)",
+        ),
+        Source::Direct => (
+            UncheckedClass::UnsupportedSource,
+            "direct dependency, not checked against PyPI",
+        ),
+        Source::AlternateRegistry => (
+            UncheckedClass::AlternateRegistry,
+            "alternate index or source, not checked against PyPI",
+        ),
+        _ => (
+            UncheckedClass::AmbiguousRegistry,
+            "package index could not be established, not checked against PyPI",
+        ),
     };
-    format!("{}: {description}", dep.name)
+    let raw = if dep.source == Source::Conda {
+        unchecked_conda_label(dep)
+    } else {
+        dep.original_line.clone()
+    };
+    let mut entry = Unchecked::new(
+        &dep.source_file,
+        dep.section.as_deref().unwrap_or_default(),
+        dep.manifest_key.as_deref().unwrap_or(&dep.name),
+        raw,
+        class,
+        reason,
+    );
+    entry.package = Some(dep.name.clone());
+    entry
 }
 
 fn unchecked_conda_label(dep: &Dependency) -> String {
@@ -47,25 +73,19 @@ fn unchecked_conda_label(dep: &Dependency) -> String {
         .map_or_else(|| dep.name.clone(), |[spec]| spec)
 }
 
-/// Report parsed dependencies that were deliberately not resolved.
-///
-/// Principle 3: a row that cannot be checked is still shown, with a reason.
-/// Dropping these silently would leave the user believing an `environment.yml`
-/// had been checked end to end.
-fn print_unchecked(unchecked: &[&Dependency]) {
-    if unchecked.is_empty() {
-        return;
-    }
-    println!("{}", format!("Not checked ({}):", unchecked.len()).dimmed());
-    for dep in unchecked {
-        let label = if dep.source == Source::Conda {
-            unchecked_conda_label(dep)
-        } else {
-            unchecked_message(dep)
-        };
-        println!("  {}", label.dimmed());
-    }
-    println!();
+fn print_unchecked(unchecked: &[Unchecked]) {
+    let lines: Vec<_> = unchecked
+        .iter()
+        .map(|entry| {
+            let label = match &entry.package {
+                Some(_) if entry.class == UncheckedClass::CondaChannel => entry.raw.clone(),
+                Some(package) => package.clone(),
+                None => format!("{} ({})", entry.key, entry.file.display()),
+            };
+            format!("{label}: {}", entry.reason)
+        })
+        .collect();
+    print_unchecked_lines(&lines);
 }
 
 /// The JSON `errors` array: one object per failed PyPI lookup, carrying the
@@ -75,7 +95,7 @@ fn print_unchecked(unchecked: &[&Dependency]) {
 /// answer. A present-but-broken tool must never read as a clean machine.
 fn errors_to_json(
     failures: &[FetchError],
-    unchecked: &[&Dependency],
+    unchecked: &[Unchecked],
     tool_errors: &[String],
 ) -> Vec<serde_json::Value> {
     failures
@@ -87,14 +107,11 @@ fn errors_to_json(
                 "message": f.detail,
             })
         })
-        .chain(unchecked.iter().map(|d| {
-            serde_json::json!({
-                "package": d.name,
-                "kind": UNCHECKED_KIND,
-                "message": unchecked_message(d),
-                "file": d.source_file,
-            })
-        }))
+        .chain(
+            unchecked
+                .iter()
+                .map(|entry| serde_json::json!(entry.json_error())),
+        )
         .chain(
             tool_errors
                 .iter()
@@ -159,7 +176,7 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
 fn emit_json_project(
     checks: &[DependencyCheck],
     failures: &[FetchError],
-    unchecked: &[&Dependency],
+    unchecked: &[Unchecked],
 ) -> Result<()> {
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
@@ -450,7 +467,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    let mut all_dependencies = parse_project_dependencies(&detected_files)?;
+    let (mut all_dependencies, mut unchecked) = parse_project_dependencies(&detected_files)?;
     // A discovered include can also be parsed standalone. Its standalone
     // default cannot establish PyPI if another traversal found index options.
     let non_public: HashMap<_, _> = all_dependencies
@@ -497,14 +514,14 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     }
 
     // Only declarations with public registry provenance reach the client.
-    let (unsupported_dependencies, all_dependencies): (Vec<_>, Vec<_>) = all_dependencies
-        .into_iter()
-        .partition(|(dep, _)| dep.source != Source::PyPi);
-    let unsupported_dependencies: Vec<_> = unsupported_dependencies
-        .into_iter()
-        .map(|(dep, _)| dep)
-        .collect();
-    let unchecked: Vec<&Dependency> = unsupported_dependencies.iter().collect();
+    all_dependencies.retain(|(dep, _)| {
+        if dep.source == Source::PyPi {
+            true
+        } else {
+            unchecked.push(unchecked_dependency(dep));
+            false
+        }
+    });
 
     if all_dependencies.is_empty() {
         if args.json {
@@ -577,7 +594,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         // never sent to PyPI at all and stays in `errors`.
         let installed = match &manifest.baseline {
             ManifestBaseline::Locked(path) => match &installed_versions[path.as_path()] {
-                Ok(versions) => Installed::from(versions.lookup(&dependency.name)),
+                Ok(versions) => Installed::from(versions.lookup_dependency(dependency)),
                 Err(reason) => Installed::Unknown(reason.clone()),
             },
             ManifestBaseline::Unlocked(redirection) => Installed::without_lock(redirection.clone()),
@@ -729,7 +746,9 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     Ok(())
 }
 
-fn parse_project_dependencies(files: &[DetectedFile]) -> Result<Vec<(Dependency, &DetectedFile)>> {
+fn parse_project_dependencies(
+    files: &[DetectedFile],
+) -> Result<ParsedDeclarations<(Dependency, &DetectedFile)>> {
     let requirements = RequirementsParser::new();
     let pyproject = PyProjectParser::new();
     let conda = CondaParser::new();
@@ -750,8 +769,9 @@ fn parse_project_dependencies(files: &[DetectedFile]) -> Result<Vec<(Dependency,
         .collect();
 
     let mut dependencies = Vec::new();
+    let mut unchecked = Vec::new();
     for (file, parsed) in files.iter().zip(parsed_requirements) {
-        let declarations = if let Some(parsed) = parsed {
+        let (declarations, skipped) = if let Some(parsed) = parsed {
             let path = file
                 .path
                 .canonicalize()
@@ -761,17 +781,33 @@ fn parse_project_dependencies(files: &[DetectedFile]) -> Result<Vec<(Dependency,
             {
                 continue;
             }
-            parsed.dependencies
+            (parsed.dependencies, parsed.unchecked)
         } else if pyproject.can_parse(&file.path) {
-            pyproject.parse(&file.path)?
+            pyproject.parse_all(&file.path)?
         } else if conda.can_parse(&file.path) {
-            conda.parse(&file.path)?
+            conda.parse_all(&file.path)?
         } else {
             continue;
         };
         dependencies.extend(declarations.into_iter().map(|dep| (dep, file)));
+        unchecked.extend(skipped);
     }
-    Ok(dependencies)
+    // A requirements file can be discovered directly and through several includes.
+    let mut seen = HashSet::new();
+    unchecked.retain(|entry| {
+        let file = entry
+            .file
+            .canonicalize()
+            .unwrap_or_else(|_| entry.file.clone());
+        seen.insert((
+            file,
+            entry.section.clone(),
+            entry.key.clone(),
+            entry.class,
+            entry.raw.clone(),
+        ))
+    });
+    Ok((dependencies, unchecked))
 }
 
 fn print_update_summary(
@@ -872,6 +908,7 @@ mod tests {
         assert_eq!(files.len(), 4);
         let names: BTreeSet<_> = parse_project_dependencies(&files)
             .unwrap()
+            .0
             .into_iter()
             .map(|(dep, _)| dep.name)
             .collect();
@@ -905,7 +942,7 @@ mod tests {
         let files = ProjectDetector::new(dir.path().to_path_buf())
             .detect()
             .unwrap();
-        let declarations = parse_project_dependencies(&files).unwrap();
+        let (declarations, _) = parse_project_dependencies(&files).unwrap();
         assert_eq!(declarations.len(), 2);
 
         let parser = LockfileParser::new();
@@ -1050,10 +1087,15 @@ mod tests {
 
     #[test]
     fn unchecked_unsupported_dependencies_appear_in_the_json_errors_array() {
-        let conda = dep("pytorch", "/p/environment.yml", Some("dependencies"));
-        let errors = errors_to_json(&[], &[&conda], &[]);
+        let mut conda = dep("pytorch", "/p/environment.yml", Some("dependencies"));
+        conda.source = Source::Conda;
+        let errors = errors_to_json(&[], &[unchecked_dependency(&conda)], &[]);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0]["package"], "pytorch");
-        assert_eq!(errors[0]["kind"], UNCHECKED_KIND);
+        assert_eq!(errors[0]["kind"], "registry_unsupported");
+        assert_eq!(errors[0]["reason"], "conda-channel");
+        assert_eq!(errors[0]["section"], "dependencies");
+        assert_eq!(errors[0]["key"], "pytorch");
+        assert_eq!(errors[0]["raw"], "pytorch");
     }
 }

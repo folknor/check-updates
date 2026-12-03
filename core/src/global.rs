@@ -1,6 +1,8 @@
+use crate::version::RequirementSyntax;
 use crate::{DependencyResolver, PackageInfo, UpdateSeverity, Version};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
+use std::cmp::Ordering;
 use std::fmt;
 
 /// A terminal suggestion for a global install.
@@ -157,6 +159,27 @@ impl Verdict {
         info: Option<&PackageInfo>,
         same_major: bool,
     ) -> Self {
+        Self::registry_by(installed, info, same_major, Version::cmp)
+    }
+
+    /// Compare registry releases using the ecosystem's version precedence.
+    pub fn registry_with_syntax(
+        installed: Option<&Version>,
+        info: Option<&PackageInfo>,
+        same_major: bool,
+        syntax: RequirementSyntax,
+    ) -> Self {
+        Self::registry_by(installed, info, same_major, |left, right| {
+            syntax.compare(left, right)
+        })
+    }
+
+    fn registry_by(
+        installed: Option<&Version>,
+        info: Option<&PackageInfo>,
+        same_major: bool,
+        compare: impl Fn(&Version, &Version) -> Ordering,
+    ) -> Self {
         let Some(installed) = installed else {
             return Self::NotChecked {
                 reason: "installed version unavailable",
@@ -169,16 +192,27 @@ impl Verdict {
             info.versions
                 .iter()
                 .filter(|version| version.major == installed.major)
-                .max()
+                .max_by(|left, right| compare(left, right))
                 .unwrap_or(installed)
         } else {
             &info.latest
         };
-        Self::compare(installed, target, &info.latest)
+        let newer_target = Some(target).filter(|target| compare(target, installed).is_gt());
+        let severity = DependencyResolver::calculate_severity(Some(installed), newer_target);
+        Self::registry_comparison(target, &info.latest, severity)
     }
 
     pub fn compare(installed: &Version, target: &Version, latest: &Version) -> Self {
-        match DependencyResolver::calculate_severity(Some(installed), Some(target)) {
+        let severity = DependencyResolver::calculate_severity(Some(installed), Some(target));
+        Self::registry_comparison(target, latest, severity)
+    }
+
+    fn registry_comparison(
+        target: &Version,
+        latest: &Version,
+        severity: Option<UpdateSeverity>,
+    ) -> Self {
+        match severity {
             Some(severity) => Self::Outdated {
                 target: target.clone(),
                 latest: latest.clone(),
@@ -289,7 +323,8 @@ impl<P: Serialize> Serialize for GlobalCheck<P> {
         row.serialize_field("has_dirty_changes", &self.verdict.dirty())?;
         let has_update = self.verdict.severity().is_some() || behind.is_some_and(|n| n > 0);
         row.serialize_field("has_update", &has_update)?;
-        row.serialize_field("check_failed", &self.verdict.reason().is_some())?;
+        let check_failed = matches!(&self.verdict, Verdict::Unknown { .. });
+        row.serialize_field("check_failed", &check_failed)?;
         row.end()
     }
 }
@@ -333,6 +368,46 @@ mod tests {
         assert!(!current.needs_attention());
         assert!(!current.can_upgrade());
         assert_eq!(current.target(), Some(&latest));
+    }
+
+    #[test]
+    fn cargo_registry_ignores_build_metadata_when_checking_for_updates() {
+        let installed = "0.9.34".parse().expect("valid installed version");
+        let latest: Version = "0.9.34+deprecated".parse().expect("valid latest version");
+        let mut info = PackageInfo {
+            name: "test".to_string(),
+            versions: vec![latest.clone()],
+            latest: latest.clone(),
+            latest_stable: Some(latest),
+            published_at: Default::default(),
+        };
+
+        for same_major in [false, true] {
+            let verdict = Verdict::registry_with_syntax(
+                Some(&installed),
+                Some(&info),
+                same_major,
+                RequirementSyntax::Cargo,
+            );
+            assert!(matches!(verdict, Verdict::Current { .. }));
+            assert!(Verdict::registry(Some(&installed), Some(&info), same_major).can_upgrade());
+        }
+
+        let next: Version = "0.9.35+build".parse().expect("valid next version");
+        info.versions.push(next.clone());
+        info.latest = next.clone();
+        info.latest_stable = Some(next.clone());
+        let verdict = Verdict::registry_with_syntax(
+            Some(&installed),
+            Some(&info),
+            false,
+            RequirementSyntax::Cargo,
+        );
+        assert!(matches!(
+            verdict,
+            Verdict::Outdated { target, latest, severity: UpdateSeverity::Patch }
+                if target == next && latest == next
+        ));
     }
 
     #[test]

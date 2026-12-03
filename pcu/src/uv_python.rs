@@ -25,6 +25,8 @@ pub enum UvPythonError {
         "`uv python list` returned no download-available rows, so the latest available Python per series is unknown (is `--only-installed`, `UV_PYTHON_DOWNLOADS=never` or `--offline` in effect?)"
     )]
     NoDownloadBaseline,
+    #[error("`uv python list` reported an unreadable version for {full_name}")]
+    UnreadableVersion { full_name: String },
 }
 
 /// Cached outcome of a single `uv python list` invocation.
@@ -101,6 +103,7 @@ pub struct UvPythonInfo {
 pub(crate) enum UvPythonRow {
     Installed(UvPythonInfo),
     Downloadable(Version),
+    UnreadableVersion(String),
 }
 
 type PythonSeries = (u64, u64);
@@ -116,18 +119,20 @@ pub(crate) struct PythonReleases {
 
 impl PythonReleases {
     pub(crate) fn from_listing(rows: &[UvPythonRow]) -> Result<Self, UvPythonError> {
-        if !rows
-            .iter()
-            .any(|row| matches!(row, UvPythonRow::Downloadable(_)))
-        {
-            return Err(UvPythonError::NoDownloadBaseline);
-        }
-
+        let mut has_download = false;
         let mut latest_by_series = HashMap::new();
         for row in rows {
             let version = match row {
                 UvPythonRow::Installed(info) => &info.version,
-                UvPythonRow::Downloadable(version) => version,
+                UvPythonRow::Downloadable(version) => {
+                    has_download = true;
+                    version
+                }
+                UvPythonRow::UnreadableVersion(full_name) => {
+                    return Err(UvPythonError::UnreadableVersion {
+                        full_name: full_name.clone(),
+                    });
+                }
             };
             let latest = latest_by_series
                 .entry(series_of(version))
@@ -135,6 +140,11 @@ impl PythonReleases {
             if version > &*latest {
                 *latest = version.clone();
             }
+        }
+        // A format change that yields no usable download rows is already an error
+        // for both the global checks and the Python header.
+        if !has_download {
+            return Err(UvPythonError::NoDownloadBaseline);
         }
         Ok(Self { latest_by_series })
     }
@@ -241,21 +251,26 @@ impl UvPythonDiscovery {
             if name.contains("+freethreaded") {
                 continue;
             }
+            let downloadable = details.trim() == "<download available>";
+            let path = details
+                .split_whitespace()
+                .next()
+                .filter(|p| is_path_like(p));
+            if !downloadable && path.is_none() {
+                continue;
+            }
             let Some(version) = name
                 .split('-')
                 .next()
                 .and_then(|v| Version::from_str(v).ok())
             else {
+                versions.push(UvPythonRow::UnreadableVersion(full_name.to_string()));
                 continue;
             };
 
-            if details.trim() == "<download available>" {
+            if downloadable {
                 versions.push(UvPythonRow::Downloadable(version));
-            } else if let Some(path) = details
-                .split_whitespace()
-                .next()
-                .filter(|p| is_path_like(p))
-            {
+            } else if let Some(path) = path {
                 let path = PathBuf::from(path);
                 let is_uv_managed = path_is_uv_managed(&path);
                 versions.push(UvPythonRow::Installed(UvPythonInfo {
@@ -472,6 +487,7 @@ cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
         assert!(versions.iter().all(|row| match row {
             UvPythonRow::Installed(info) => info.is_uv_managed,
             UvPythonRow::Downloadable(_) => true,
+            UvPythonRow::UnreadableVersion(_) => false,
         }));
     }
 
@@ -482,6 +498,19 @@ cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
         let versions = discovery.parse_uv_python_list(output);
         let err = discovery.checks_from_versions(versions).unwrap_err();
         assert!(matches!(err, UvPythonError::NoDownloadBaseline));
+    }
+
+    #[test]
+    fn unreadable_python_version_is_reported_even_with_a_download_baseline() {
+        let discovery = UvPythonDiscovery::new();
+        let output = "cpython-unknown-linux-x86_64-gnu    /usr/bin/python3\ncpython-3.12.4-linux-x86_64-gnu    <download available>\n";
+        let rows = discovery.parse_uv_python_list(output);
+        let err = discovery.checks_from_versions(rows).unwrap_err();
+        assert!(matches!(
+            err,
+            UvPythonError::UnreadableVersion { full_name }
+                if full_name == "cpython-unknown-linux-x86_64-gnu"
+        ));
     }
 
     #[test]

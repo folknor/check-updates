@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
 use check_updates_core::manifest::{ManifestSource, substring_span};
+pub use check_updates_core::unchecked::UncheckedClass;
 use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{Dependency, VersionSpec};
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
+
+pub type Unchecked = check_updates_core::unchecked::Unchecked<serde_json::Value>;
 
 pub struct PackageJsonParser;
 
@@ -59,6 +62,8 @@ impl PackageJsonParser {
                     section: section.to_string(),
                     key: section.to_string(),
                     raw: other.clone(),
+                    package: None,
+                    registry: None,
                     class: UncheckedClass::InvalidDeclaration,
                     reason: "the section is not an object".to_string(),
                 }),
@@ -88,6 +93,8 @@ impl PackageJsonParser {
                 section: section.to_string(),
                 key: key.clone(),
                 raw: version_value.clone(),
+                package: None,
+                registry: None,
                 class,
                 reason: reason.to_string(),
             };
@@ -237,41 +244,6 @@ fn encoded_range(raw: &str, decoded: &str, span: Range<usize>) -> Option<Range<u
         };
     }
     (span.end == decoded.len()).then_some(start?..offset)
-}
-
-/// Why a declaration was not checked, coarsely: what the user can do about it
-/// differs per class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UncheckedClass {
-    /// A package from this repository or disk (`workspace:`, `link:`,
-    /// `file:`, `portal:`, a path). It may still be a copy of a published
-    /// package with newer releases; ncu cannot tell which one.
-    LocalSource,
-    /// A source ncu does not resolve: a pnpm catalog, git, a URL, a yarn
-    /// patch, a dist-tag, or an unrecognized protocol.
-    UnsupportedSource,
-    /// The project's registry settings select a registry other than the
-    /// public npm endpoints for this package.
-    AlternateRegistry,
-    /// The registry the package resolves from could not be established:
-    /// unreadable registry settings, or a lock tarball on an unknown host.
-    AmbiguousRegistry,
-    /// Not a valid declaration: a non-string value, a section that is not an
-    /// object, a malformed alias or range.
-    InvalidDeclaration,
-}
-
-/// A declaration that was read but not checked against the registry.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Unchecked {
-    pub file: std::path::PathBuf,
-    pub section: String,
-    pub key: String,
-    /// The declared value as written.
-    pub raw: serde_json::Value,
-    pub class: UncheckedClass,
-    pub reason: String,
 }
 
 /// Classify a string specifier `classify_specifier` refused. Total: anything

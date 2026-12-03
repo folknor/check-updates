@@ -198,26 +198,44 @@ impl GlobalPackageDiscovery {
     /// May also have lines starting with "-" for entry points (skip these)
     fn parse_uv_tool_list(&self, output: &str) -> Result<Vec<GlobalPackage>> {
         let mut packages = Vec::new();
+        if output.trim() == "No tools installed" {
+            return Ok(packages);
+        }
 
-        for line in output.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('-') {
+        for (index, line) in output.lines().enumerate() {
+            let line = line.trim_end();
+            if line.trim().is_empty() || line.trim_start().starts_with("- ") {
                 continue;
             }
 
-            // Parse "name vX.Y.Z" or "name X.Y.Z" format
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let name = parts[0].to_string();
-                let version_str = parts[1].trim_start_matches('v');
-
-                packages.push(GlobalPackage {
-                    name,
-                    installed_version: Version::from_str(version_str).ok(),
-                    origin: Origin::Uv,
-                    source: Source::PyPi,
-                });
+            let mut columns = line.split_whitespace();
+            let (Some(name), Some(version)) = (columns.next(), columns.next()) else {
+                anyhow::bail!("expected a tool name and version on line {}", index + 1);
+            };
+            if line.starts_with(char::is_whitespace)
+                || columns.next().is_some()
+                || !name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                || !name
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                anyhow::bail!("unexpected tool row on line {}", index + 1);
             }
+
+            packages.push(GlobalPackage {
+                name: name.to_string(),
+                installed_version: Version::from_str(version.strip_prefix('v').unwrap_or(version))
+                    .ok(),
+                origin: Origin::Uv,
+                source: Source::PyPi,
+            });
         }
 
         Ok(packages)
@@ -257,6 +275,7 @@ impl GlobalPackageDiscovery {
             .get("venvs")
             .and_then(serde_json::Value::as_object)
             .ok_or_else(|| anyhow::anyhow!("missing venvs object"))?;
+        // The venv key gives us an identity even when the version metadata is unreadable.
         Ok(venvs
             .iter()
             .map(|(environment, venv)| {
@@ -488,9 +507,15 @@ impl GlobalPackageDiscovery {
             }
         }
 
-        let idx = split_idx?;
-        let pkg_name = &without_suffix[..idx];
-        let version_str = &without_suffix[idx + 1..];
+        // Prefer the legacy split above when a version starts with a digit.
+        // For a corrupt version, a normalized dist-info name still has a separator.
+        let (pkg_name, version_str) = match split_idx {
+            Some(idx) => (&without_suffix[..idx], &without_suffix[idx + 1..]),
+            None => without_suffix.rsplit_once('-')?,
+        };
+        if pkg_name.is_empty() {
+            return None;
+        }
 
         let version = Version::from_str(version_str).ok();
         Some((pkg_name.to_string(), version))
@@ -779,6 +804,29 @@ ty v0.0.5
     }
 
     #[test]
+    fn uv_tool_listing_distinguishes_unreadable_version_and_changed_format() {
+        let discovery = GlobalPackageDiscovery::new(false);
+        let packages = discovery
+            .parse_uv_tool_list("ruff v?\n    - ruff\n")
+            .unwrap();
+        assert_eq!(packages[0].name, "ruff");
+        assert!(packages[0].installed_version.is_none());
+        assert!(
+            discovery
+                .parse_uv_tool_list("listing format changed")
+                .is_err()
+        );
+        assert!(discovery.parse_uv_tool_list("unexpected").is_err());
+        assert!(discovery.parse_uv_tool_list("").unwrap().is_empty());
+        assert!(
+            discovery
+                .parse_uv_tool_list("No tools installed\n")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn test_parse_pipx_json() {
         let discovery = GlobalPackageDiscovery::new(false);
         let json = r#"{
@@ -819,6 +867,19 @@ ty v0.0.5
                 environment: "ruff-preview".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn pipx_distinguishes_unreadable_version_and_missing_venvs() {
+        let discovery = GlobalPackageDiscovery::new(false);
+        let packages = discovery
+            .parse_pipx_json(
+                r#"{"venvs":{"ruff":{"metadata":{"main_package":{"package_version":"?"}}}}}"#,
+            )
+            .unwrap();
+        assert_eq!(packages[0].name, "ruff");
+        assert!(packages[0].installed_version.is_none());
+        assert!(discovery.parse_pipx_json("{}").is_err());
     }
 
     #[test]
@@ -927,6 +988,11 @@ ty v0.0.5
         assert_eq!(version.unwrap().to_string(), "4.12.2");
 
         // Package with underscore
+        assert_eq!(
+            discovery.parse_dist_info_name("my_package-unknown.dist-info"),
+            Some(("my_package".to_string(), None))
+        );
+
         let result = discovery.parse_dist_info_name("my_package-1.0.0.dist-info");
         assert!(result.is_some());
         let (name, version) = result.unwrap();

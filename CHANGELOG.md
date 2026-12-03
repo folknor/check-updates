@@ -22,6 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `pcu` reports conflicting lock pins as unknown, uses a proven uv project edge for installed versions, and excludes native conda records from Python installed-version checks.
+- `ccu` reports missing or invalid dependency versions and unresolved workspace dependencies. `pcu` reports malformed requirements, unnamed direct references, editable installs, skipped requirements includes, and Poetry constraint lists. Project JSON uses shared unchecked declaration fields across all three tools and retains the `registry_unsupported` kind.
+- `ncu` preserves the meaning and precision of partial npm versions such as `18` and `1.2` when matching and rewriting requirements, so an in-range release such as `18.3.1` is no longer skipped.
+- `ccu` preserves the precision of short Cargo requirements such as `0` and `=1.2` when matching and rewriting them, so an in-range release such as `0.5.2` for `^0` is no longer skipped.
+- `ccu -g` reports path installs whose Git worktree cannot be found.
+- `ccu -g` reports a missing or invalid install table in an existing `.crates.toml`.
+- `pcu -g` reports malformed uv tool listings.
+- `pcu -g` reports unreadable versions in recognized uv Python listings.
+- `pcu -g` keeps identifiable Python package installs with unreadable dist-info versions.
+- `ccu` follows Cargo config includes for project registries, patches, and global install roots.
+- With no lock file, `ncu` skips declared version floors and public npm lookups when Yarn's non-npm `defaultProtocol` can redirect resolution.
+- `ccu -g` registry comparisons ignore build metadata when deciding whether an update is available.
+- Global JSON reports `check_failed: false` for verdicts with status `not_checked`.
 - `pcu` reports named direct references and Python dependencies with alternate or ambiguous index provenance as not checked. It leaves their requirements intact.
 - `pcu -g` skips PyPI lookup when available uv or pipx metadata records an alternate index or ambiguous index options.
 - `ncu` skips the public lookup when project registry settings select an alternate registry or a lockfile tarball cannot be attributed to the public registry.
@@ -52,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ncu` updates the same occurrence of a duplicate JSON key that it checks.
 - `ccu -g` checks GitHub installs against their recorded branch, tag or revision and preserves that selector in reinstall commands.
 - `ccu -g` finds path installs in workspace members and percent-encoded paths, and fetches once per worktree.
-- `ccu -g` reports path installs as unknown when the checkout has no upstream commits to pull, since Cargo does not record the commit used to build the installed binary.
+- `ccu -g` reports path installs as unknown when the checkout has no upstream commits to pull, since Cargo does not record the commit used to build the installed binary. Global JSON reports these with error kind `installed_commit_unknown`, keeping `git_check_failed` for failed Git checks.
 - `ccu -g` preserves the user's SSH command when fetching path install worktrees.
 - `ccu -g` reports GitHub and local worktree worker failures for each affected package.
 - `ccu -g` honors `CARGO_INSTALL_ROOT`, `install.root` and `CARGO_HOME`, and reports unreadable install tracking files.

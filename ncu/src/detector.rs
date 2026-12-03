@@ -151,6 +151,11 @@ fn manifest_context(
     });
     let manifest = root_manifest.as_ref().ok().and_then(Option::as_ref);
     let lock_context = lock_context(&root, manifest);
+    // Yarn applies the default protocol to bare semver ranges before resolution.
+    let yarn_redirect = lock_context
+        .yarn_default_protocol
+        .as_deref()
+        .filter(|_| matches!(declared_manager(manifest), None | Some("yarn")));
     let unlocked = || {
         // pnpm runs a member's own hooks before the root's, so both count.
         let reason = root_manifest
@@ -159,7 +164,11 @@ fn manifest_context(
             .cloned()
             .or_else(|| resolution_altered(&root, &pnpm, manifest))
             .or_else(|| pnpmfile_at(dir))
-            .or_else(|| lock_context.yarn_config_error.clone());
+            .or_else(|| lock_context.yarn_config_error.clone())
+            .or_else(|| {
+                yarn_redirect
+                    .map(|protocol| format!(".yarnrc.yml sets `defaultProtocol` to {protocol:?}"))
+            });
         LockfileState::Unlocked(reason.map_or(Ok(()), |reason| {
             Err(UnknownReason::Redirected(format!(
                 "no lock file, and {reason}, so the declared range is not proof of what is installed"
@@ -177,7 +186,10 @@ fn manifest_context(
         ) => LockfileState::Unknown(error.clone()),
         (state, _) => state,
     };
-    let registries = RegistryConfig::read(&root, manifest, &lockfile, &pnpm);
+    let mut registries = RegistryConfig::read(&root, manifest, &lockfile, &pnpm);
+    if matches!(lockfile, LockfileState::Unlocked(_)) && yarn_redirect.is_some() {
+        registries.uncertain = true;
+    }
     ManifestContext {
         file,
         lockfile,
@@ -722,6 +734,12 @@ pub struct RegistryConfig {
     uncertain: bool,
 }
 
+fn declared_manager(manifest: Option<&serde_json::Value>) -> Option<&str> {
+    manifest
+        .and_then(|manifest| manifest.get("packageManager")?.as_str())
+        .and_then(|manager| manager.split_once('@').map(|(name, _)| name))
+}
+
 impl RegistryConfig {
     pub(crate) fn for_manifest(path: &Path) -> Self {
         let root = path.parent().unwrap_or_else(|| Path::new("."));
@@ -739,18 +757,15 @@ impl RegistryConfig {
         lockfile: &LockfileState,
         pnpm: &PnpmConfig,
     ) -> Self {
-        let manager = manifest
-            .and_then(|manifest| manifest.get("packageManager")?.as_str())
-            .and_then(|manager| manager.split_once('@').map(|(name, _)| name))
-            .or(match lockfile {
-                LockfileState::Found { kind, .. } => Some(match kind {
-                    LockfileType::Npm => "npm",
-                    LockfileType::Pnpm => "pnpm",
-                    LockfileType::Yarn => "yarn",
-                    LockfileType::Bun => "bun",
-                }),
-                _ => None,
-            });
+        let manager = declared_manager(manifest).or(match lockfile {
+            LockfileState::Found { kind, .. } => Some(match kind {
+                LockfileType::Npm => "npm",
+                LockfileType::Pnpm => "pnpm",
+                LockfileType::Yarn => "yarn",
+                LockfileType::Bun => "bun",
+            }),
+            _ => None,
+        });
         let mut config = Self::default();
         if let Err(()) = config.read_selectors(root, manager, pnpm) {
             config.uncertain = true;
@@ -1468,6 +1483,41 @@ mod tests {
 
         let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
         assert!(matches!(lockfile(&ws), LockfileState::Unlocked(Err(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn unlocked_yarn_default_protocol_controls_floor_and_registry() -> Result<()> {
+        use check_updates_core::types::Source;
+
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        let detector = ProjectDetector::new(root.to_path_buf());
+        for (manifest, protocol, redirected) in [
+            (r#"{"name":"root"}"#, "workspace:", true),
+            (r#"{"packageManager":"yarn@4.0.0"}"#, "workspace:", true),
+            (r#"{"packageManager":"yarn@4.0.0"}"#, "npm:", false),
+            (r#"{"packageManager":"npm@11.0.0"}"#, "workspace:", false),
+        ] {
+            write_package_json(root, manifest)?;
+            fs::write(
+                root.join(".yarnrc.yml"),
+                format!("defaultProtocol: '{protocol}'\n"),
+            )?;
+            let ws = detector.workspace()?;
+            let source = ws.manifests[0].registries.source("example");
+            if redirected {
+                assert!(matches!(
+                    lockfile(&ws),
+                    LockfileState::Unlocked(Err(UnknownReason::Redirected(reason)))
+                        if reason.contains("defaultProtocol") && reason.contains(protocol)
+                ));
+                assert!(matches!(source, Source::AmbiguousRegistry));
+            } else {
+                assert!(matches!(lockfile(&ws), LockfileState::Unlocked(Ok(()))));
+                assert!(matches!(source, Source::Npm));
+            }
+        }
         Ok(())
     }
 

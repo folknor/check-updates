@@ -700,8 +700,8 @@ pub enum RequirementSyntax {
 }
 
 impl RequirementSyntax {
-    // Global registry verdicts lack a syntax parameter and still use Version::Ord.
-    // That shared ordering must preserve distinct Python local releases.
+    // Cargo ignores build metadata for precedence. Npm and Python keep Version::Ord,
+    // which must preserve distinct Python local releases; Verdict::registry uses it too.
     pub(crate) fn compare(self, left: &Version, right: &Version) -> Ordering {
         match self {
             Self::Cargo => cmp_ignoring_local(left, right),
@@ -987,7 +987,9 @@ impl VersionSpec {
         Ok(VersionSpec::Complex(s.to_string()))
     }
 
-    /// Check if a version satisfies this constraint
+    /// Check a constraint using the shared matcher.
+    ///
+    /// Use [`Self::satisfies_with_syntax`] when the requirement's ecosystem is known.
     pub fn satisfies(&self, version: &Version) -> bool {
         match self {
             VersionSpec::Any => true,
@@ -1061,6 +1063,51 @@ impl VersionSpec {
             }
             VersionSpec::NotEqual(v) => !matches_specifier_version(version, v),
             VersionSpec::Complex(_) => false, // Can't evaluate complex constraints; don't claim in-range
+        }
+    }
+
+    /// Check a requirement using its ecosystem's declared release precision.
+    pub fn satisfies_with_syntax(&self, version: &Version, syntax: RequirementSyntax) -> bool {
+        if syntax == RequirementSyntax::Python {
+            return self.satisfies(version);
+        }
+
+        // A comparator opts in to prereleases only at its own release tuple.
+        if has_semver_prerelease(version)
+            && !self
+                .base_version()
+                .is_some_and(|base| opts_into_prerelease(base, version))
+            && !matches!(self, Self::Range { max, .. } if opts_into_prerelease(max, version))
+        {
+            return false;
+        }
+
+        match self {
+            Self::Pinned(base) => compare_semver_comparator(version, base).is_eq(),
+            Self::Minimum(base) => !compare_semver_comparator(version, base).is_lt(),
+            Self::Maximum(base) => !compare_semver_comparator(version, base).is_gt(),
+            Self::GreaterThan(base) => compare_semver_comparator(version, base).is_gt(),
+            Self::LessThan(base) => compare_semver_comparator(version, base).is_lt(),
+            Self::Range { min, max } => {
+                !compare_semver_comparator(version, min).is_lt()
+                    && compare_semver_comparator(version, max).is_lt()
+            }
+            Self::Caret(base) => {
+                let precision = declared_precision(base);
+                let compatible = if base.major != 0 || precision == 1 {
+                    version.major == base.major
+                } else if base.minor != 0 || precision == 2 {
+                    version.major == 0 && version.minor == base.minor
+                } else {
+                    version.major == 0 && version.minor == 0 && version.patch == base.patch
+                };
+                compatible && !compare_semver_comparator(version, base).is_lt()
+            }
+            Self::Tilde(base) => {
+                matches_release_prefix(version, base, declared_precision(base).min(2))
+                    && !compare_semver_comparator(version, base).is_lt()
+            }
+            _ => self.satisfies(version),
         }
     }
 
@@ -1163,34 +1210,20 @@ impl VersionSpec {
         } else {
             target
         };
-        let spec = self.rewrite_candidate(candidate_target, mode, cargo)?;
-        if !spec.satisfies(candidate_target) {
+        let spec = self.rewrite_candidate(candidate_target, mode, syntax)?;
+        if !spec.satisfies_with_syntax(candidate_target, syntax) {
             return None;
         }
 
-        if let Self::Range { max, .. } = &spec {
+        if syntax == RequirementSyntax::Python
+            && let Self::Range { max, .. } = &spec
+            && target.epoch == max.epoch
+            && compare_release(&target.release, &max.release).is_eq()
+            && target.is_prerelease()
+            && !max.is_prerelease()
+        {
             // PEP 440 exclusive final bounds exclude prereleases of that release.
-            // Use distinct release tuples for semver bounds, whose partial
-            // comparators and prerelease ordering differ from the shared model.
-            let release_order = compare_release(&target.release, &max.release);
-            let admits_target = match syntax {
-                RequirementSyntax::Python => {
-                    !(target.epoch == max.epoch
-                        && release_order.is_eq()
-                        && target.is_prerelease()
-                        && !max.is_prerelease())
-                }
-                RequirementSyntax::Cargo | RequirementSyntax::Npm => {
-                    release_order.is_lt()
-                        || (release_order.is_eq()
-                            && max.release.len() == 3
-                            && has_semver_prerelease(target)
-                            && !has_semver_prerelease(max))
-                }
-            };
-            if !admits_target {
-                return None;
-            }
+            return None;
         }
 
         let base = spec.base_version()?;
@@ -1199,13 +1232,6 @@ impl VersionSpec {
                 || !is_semver_literal(base)
                 || matches!(spec, Self::Wildcard { .. } if base.release.len() > 2)
                 || matches!(&spec, Self::Range { max, .. } if !is_semver_literal(max))
-            {
-                return None;
-            }
-            // Cargo and npm require an explicit prerelease comparator for
-            // this release tuple. A wildcard or truncated floor cannot opt in.
-            if has_semver_prerelease(target)
-                && (!has_semver_prerelease(base) || base.release != target.release)
             {
                 return None;
             }
@@ -1243,18 +1269,31 @@ impl VersionSpec {
         &self,
         new_version: &Version,
         mode: UpdateMode,
-        strip_build: bool,
+        syntax: RequirementSyntax,
     ) -> Option<VersionSpec> {
+        let at_declared_precision = |old: &Version| {
+            if syntax == RequirementSyntax::Python {
+                new_version.clone()
+            } else {
+                with_precision(new_version, declared_precision(old))
+            }
+        };
         Some(match self {
-            VersionSpec::Pinned(_) => VersionSpec::Pinned(new_version.clone()),
-            VersionSpec::Minimum(_) => VersionSpec::Minimum(new_version.clone()),
+            VersionSpec::Pinned(old) => VersionSpec::Pinned(at_declared_precision(old)),
+            VersionSpec::Minimum(old) => VersionSpec::Minimum(at_declared_precision(old)),
             VersionSpec::Range { max, .. } => {
-                let mut max = if strip_build {
+                let mut max = if syntax == RequirementSyntax::Cargo {
                     without_build(max)
                 } else {
                     max.clone()
                 };
-                if new_version >= &max {
+                let reaches_ceiling = match syntax {
+                    RequirementSyntax::Python => new_version >= &max,
+                    RequirementSyntax::Cargo | RequirementSyntax::Npm => {
+                        !compare_semver_comparator(new_version, &max).is_lt()
+                    }
+                };
+                if reaches_ceiling {
                     if mode != UpdateMode::Latest {
                         return None;
                     }
@@ -1269,7 +1308,7 @@ impl VersionSpec {
                     max,
                 }
             }
-            VersionSpec::Caret(_) => VersionSpec::Caret(new_version.clone()),
+            VersionSpec::Caret(old) => VersionSpec::Caret(at_declared_precision(old)),
             // `Tilde` and `Compatible` mean different things at different
             // precisions, so the rewrite has to be rendered at the precision the
             // user declared. Writing the full triple turned `~=1.4` (lock major)
@@ -1303,6 +1342,29 @@ impl VersionSpec {
             _ => return None,
         })
     }
+}
+
+// An omitted field ends the comparison. For example, 1.2.9 compares equal
+// to 1.2 here, so it matches <=1.2 and fails >1.2.
+fn compare_semver_comparator(version: &Version, base: &Version) -> Ordering {
+    let precision = declared_precision(base);
+    let release_order = version.major.cmp(&base.major);
+    if !release_order.is_eq() || precision == 1 {
+        return release_order;
+    }
+
+    let release_order = version.minor.cmp(&base.minor);
+    if !release_order.is_eq() || precision == 2 {
+        return release_order;
+    }
+
+    cmp_ignoring_local(version, base)
+}
+
+fn opts_into_prerelease(base: &Version, version: &Version) -> bool {
+    declared_precision(base) == 3
+        && has_semver_prerelease(base)
+        && matches_release_prefix(version, base, 3)
 }
 
 fn without_build(version: &Version) -> Version {
@@ -1428,6 +1490,9 @@ mod tests {
     #[test]
     fn unsuitable_prerelease_rewrites_are_refused() {
         let cases = [
+            ("18", "19.0.1-rc.1", RequirementSyntax::Npm),
+            ("=1.2", "1.3.0-rc.1", RequirementSyntax::Cargo),
+            ("^0", "0.9.0-rc.1", RequirementSyntax::Cargo),
             ("~=1.4", "2.0rc1", RequirementSyntax::Python),
             (">=1.0,<1.5", "1.5.0rc1", RequirementSyntax::Python),
             ("~1.4", "2.0.1-rc.1", RequirementSyntax::Cargo),
@@ -1455,6 +1520,74 @@ mod tests {
             Some(">=0.17.0, <0.18")
         );
         assert_eq!(writable.requirement(RequirementSyntax::Npm), None);
+    }
+
+    #[test]
+    fn npm_partial_versions_match_prefixes_but_python_pins_stay_exact() {
+        for (declared, accepted, rejected) in [
+            ("18", "18.3.1", "19.0.0"),
+            ("1.2", "1.2.9", "1.3.0"),
+            ("1.2.0", "1.2.0", "1.2.9"),
+            ("18", "18.3.1", "18.4.0-alpha.1"),
+        ] {
+            let spec = VersionSpec::parse(declared).unwrap();
+            assert!(spec.satisfies_with_syntax(&accepted.parse().unwrap(), RequirementSyntax::Npm));
+            assert!(
+                !spec.satisfies_with_syntax(&rejected.parse().unwrap(), RequirementSyntax::Npm)
+            );
+        }
+
+        let spec = VersionSpec::parse("1.2").unwrap();
+        assert!(!spec.satisfies_with_syntax(&"1.2.9".parse().unwrap(), RequirementSyntax::Python));
+    }
+
+    #[test]
+    fn cargo_short_comparators_follow_declared_precision() {
+        // Cargo's manifest parser represents a bare requirement as a caret.
+        for (declared, candidate, expected) in [
+            ("^0", "0.9.0", true),
+            ("^0", "1.2.0", false),
+            ("^0.0", "0.0.9", true),
+            ("^0.0", "0.1.0", false),
+            ("^0.0.0", "0.0.9", false),
+            ("=1.2", "1.2.9", true),
+            ("=1.2", "1.3.0", false),
+            ("=1.2.0", "1.2.9", false),
+            ("<=1.2", "1.2.9", true),
+            ("<=1.2", "1.3.0", false),
+            (">1.2", "1.2.9", false),
+            (">1.2", "1.3.0", true),
+            ("^1.0", "1.1.0-alpha.1", false),
+            ("^1.1.0-alpha.1", "1.1.0-alpha.2", true),
+            ("^1.1.0-alpha.1", "1.2.0-alpha.1", false),
+            ("=1.2", "1.2.9+build", true),
+        ] {
+            let spec = VersionSpec::parse(declared).unwrap();
+            assert_eq!(
+                spec.satisfies_with_syntax(&candidate.parse().unwrap(), RequirementSyntax::Cargo),
+                expected,
+                "{declared} against {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_rewrites_preserve_precision_and_admit_the_target() {
+        for (syntax, declared, target, expected) in [
+            (RequirementSyntax::Npm, "18", "18.3.1", "18"),
+            (RequirementSyntax::Npm, "18", "19.0.1", "19"),
+            (RequirementSyntax::Npm, "1.2", "1.3.4", "1.3"),
+            (RequirementSyntax::Cargo, "^0", "0.9.0", "0"),
+            (RequirementSyntax::Cargo, "^0.0", "0.0.9", "0.0"),
+            (RequirementSyntax::Cargo, "=1.2", "1.3.4", "=1.3"),
+            (RequirementSyntax::Cargo, ">=1.2", "1.3.4", ">=1.3"),
+        ] {
+            let spec = VersionSpec::parse(declared).unwrap();
+            let target = target.parse().unwrap();
+            let writable = spec.rewrite(&target, UpdateMode::Latest, syntax).unwrap();
+            assert_eq!(writable.requirement(syntax), Some(expected));
+            assert!(writable.spec.satisfies_with_syntax(&target, syntax));
+        }
     }
 
     #[test]
@@ -1782,7 +1915,11 @@ mod tests {
         let bump = |spec: &str, to: &str| {
             VersionSpec::parse(spec)
                 .unwrap()
-                .rewrite_candidate(&Version::from_str(to).unwrap(), UpdateMode::Latest, false)
+                .rewrite_candidate(
+                    &Version::from_str(to).unwrap(),
+                    UpdateMode::Latest,
+                    RequirementSyntax::Python,
+                )
                 .unwrap()
                 .to_string()
         };
@@ -1807,7 +1944,7 @@ mod tests {
             .rewrite_candidate(
                 &Version::from_str("2.0.0").unwrap(),
                 UpdateMode::Latest,
-                false,
+                RequirementSyntax::Python,
             )
             .unwrap();
         assert!(
@@ -1852,7 +1989,7 @@ mod tests {
         for (spec, expected) in cases {
             let rewritten = VersionSpec::parse(spec)
                 .unwrap()
-                .rewrite_candidate(&candidate, UpdateMode::Latest, false)
+                .rewrite_candidate(&candidate, UpdateMode::Latest, RequirementSyntax::Python)
                 .unwrap();
             assert_eq!(rewritten.to_string(), expected);
             assert_eq!(VersionSpec::parse(expected).unwrap(), rewritten);

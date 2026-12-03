@@ -1,3 +1,4 @@
+use crate::registry::load_config_tree;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::env;
@@ -49,10 +50,9 @@ fn configured_install_root(home: &Path) -> Result<Option<PathBuf>> {
         }
         for name in ["config", "config.toml"] {
             let path = directory.join(name);
-            match fs::read_to_string(&path) {
-                Ok(contents) => {
-                    let mut includes = HashSet::from([path.canonicalize()?]);
-                    if let Some(root) = root_from_config(&path, &contents, &mut includes)? {
+            match fs::metadata(&path) {
+                Ok(_) => {
+                    if let Some(root) = root_from_config(path)? {
                         return Ok(Some(root));
                     }
                     // An existing legacy config takes precedence over config.toml.
@@ -67,68 +67,30 @@ fn configured_install_root(home: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn root_from_config(
-    path: &Path,
-    contents: &str,
-    includes: &mut HashSet<PathBuf>,
-) -> Result<Option<PathBuf>> {
-    let config: CargoConfig =
-        toml::from_str(contents).with_context(|| format!("could not parse {}", path.display()))?;
-    let directory = path
-        .parent()
-        .context("Cargo config has no parent directory")?;
-    let mut included_root = None;
-    for entry in config.include {
-        let (file, optional) = match entry {
-            ConfigInclude::Path(file) => (file, false),
-            ConfigInclude::Table { path, optional } => (path, optional),
+fn root_from_config(path: PathBuf) -> Result<Option<PathBuf>> {
+    let mut root = None;
+    for (file, mut table) in load_config_tree(path)? {
+        let Some(install) = table.remove("install") else {
+            continue;
         };
-        let file = directory.join(file);
-        let contents = match fs::read_to_string(&file) {
-            Ok(contents) => contents,
-            Err(error) if optional && error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(config_read_error(&file, error)),
-        };
-        let identity = file.canonicalize()?;
-        anyhow::ensure!(
-            includes.insert(identity.clone()),
-            "Cargo config include cycle at {}",
-            file.display()
-        );
-        if let Some(root) = root_from_config(&file, &contents, includes)? {
-            included_root = Some(root);
+        let install: InstallConfig = install
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid [install] in {}", file.display()))?;
+        if root.is_none()
+            && let Some(path) = install.root
+        {
+            let directory = file
+                .parent()
+                .context("Cargo config has no parent directory")?;
+            let base = directory.parent().unwrap_or(directory);
+            root = Some(base.join(path));
         }
-        includes.remove(&identity);
     }
-
-    let base = directory.parent().unwrap_or(directory);
-    Ok(config
-        .install
-        .and_then(|install| install.root)
-        .map(|root| base.join(root))
-        .or(included_root))
+    Ok(root)
 }
 
 fn config_read_error(path: &Path, error: io::Error) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("could not read {}", path.display()))
-}
-
-#[derive(serde::Deserialize)]
-struct CargoConfig {
-    #[serde(default)]
-    include: Vec<ConfigInclude>,
-    install: Option<InstallConfig>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum ConfigInclude {
-    Path(PathBuf),
-    Table {
-        path: PathBuf,
-        #[serde(default)]
-        optional: bool,
-    },
 }
 
 #[derive(serde::Deserialize)]
@@ -160,9 +122,15 @@ mod tests {
         )?;
         std::fs::write(
             home.join("config.toml"),
-            "include = ['shared/install.toml']\n",
+            "include = [{ path = 'missing.toml', optional = true }, 'shared/install.toml']\n",
         )?;
         assert_eq!(resolve(None)?, home.join("included"));
+
+        std::fs::write(
+            home.join("config.toml"),
+            "include = ['shared/install.toml']\n[install]\nroot = 'from-parent'\n",
+        )?;
+        assert_eq!(resolve(None)?, cwd.join("from-parent"));
 
         std::fs::write(home.join("config"), "[install]\nroot = 'from-legacy'\n")?;
         assert_eq!(resolve(None)?, cwd.join("from-legacy"));

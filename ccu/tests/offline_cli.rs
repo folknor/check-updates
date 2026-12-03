@@ -17,6 +17,40 @@ fn json_report(command: &mut Command) -> Value {
     report
 }
 
+#[test]
+fn reports_invalid_declarations_in_an_otherwise_uncheckable_project() {
+    let project = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("create project");
+    fs::write(
+        project.path().join("Cargo.toml"),
+        r#"[package]
+name = "offline-project"
+version = "0.1.0"
+
+[dependencies]
+missing = { features = ["std"] }
+inherited = { workspace = true }
+"#,
+    )
+    .expect("write manifest");
+
+    let report = json_report(Command::new(env!("CARGO_BIN_EXE_ccu")).arg(project.path()));
+    assert_eq!(report["checks"], json!([]));
+    let errors = report["errors"].as_array().expect("errors array");
+    assert_eq!(errors.len(), 2);
+    for (key, reason) in [
+        ("missing", "invalid-declaration"),
+        ("inherited", "unresolved-workspace"),
+    ] {
+        let entry = errors
+            .iter()
+            .find(|entry| entry["key"] == key)
+            .expect("dependency entry");
+        assert_eq!(entry["kind"], "registry_unsupported");
+        assert_eq!(entry["reason"], reason);
+        assert_eq!(entry["section"], "dependencies");
+    }
+}
+
 #[tokio::test]
 async fn shares_sparse_requests_and_reports_failure_under_each_alias() {
     let server = MockServer::start().await;

@@ -7,6 +7,7 @@ pub mod output;
 pub mod progress;
 pub mod resolver;
 pub mod types;
+pub mod unchecked;
 pub mod version;
 
 // Re-export commonly used types at crate root

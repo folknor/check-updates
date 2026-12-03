@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::{ManifestSource, toml_string_span};
 use check_updates_core::types::Source;
+use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,9 +15,11 @@ pub struct CargoTomlParser {
     workspace: Option<WorkspaceManifest>,
 }
 
+type ParsedDeclaration = Result<Declaration, Box<Unchecked>>;
+
 struct WorkspaceManifest {
     manifest: Manifest,
-    dependencies: BTreeMap<String, Declaration>,
+    dependencies: BTreeMap<String, ParsedDeclaration>,
 }
 
 struct Manifest {
@@ -107,7 +110,7 @@ impl CargoTomlParser {
         }
     }
 
-    fn workspace_declarations(manifest: &Manifest) -> BTreeMap<String, Declaration> {
+    fn workspace_declarations(manifest: &Manifest) -> BTreeMap<String, ParsedDeclaration> {
         let section = ["workspace", "dependencies"];
         let Some(deps) = manifest
             .parsed
@@ -118,9 +121,11 @@ impl CargoTomlParser {
             return BTreeMap::new();
         };
         deps.iter()
-            .filter_map(|(key, value)| {
-                Self::parse_declaration(manifest, &section, key, value, None)
-                    .map(|declaration| (key.clone(), declaration))
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    Self::parse_declaration(manifest, &section, key, value, None),
+                )
             })
             .collect()
     }
@@ -131,24 +136,46 @@ impl CargoTomlParser {
         manifest: &Manifest,
         section: &[&str],
         consumer: Option<&str>,
-    ) -> Vec<Declaration> {
-        table
-            .iter()
-            .filter_map(|(key, value)| {
-                if let Value::Table(table) = value
-                    && table.get("workspace").and_then(Value::as_bool) == Some(true)
-                {
-                    if table.contains_key("git") || table.contains_key("path") {
-                        return None;
+    ) -> impl Iterator<Item = ParsedDeclaration> {
+        table.iter().map(move |(key, value)| {
+            if let Value::Table(table) = value
+                && table.get("workspace").and_then(Value::as_bool) == Some(true)
+            {
+                let inherited = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|root| root.dependencies.get(key));
+                let (class, reason) = match inherited {
+                    _ if manifest_source(value) == Source::Direct => (
+                        UncheckedClass::InvalidDeclaration,
+                        "workspace inheritance cannot be combined with git or path",
+                    ),
+                    Some(Ok(declaration)) => {
+                        let mut declaration = declaration.clone();
+                        declaration.consumer = consumer.map(str::to_string);
+                        return Ok(declaration);
                     }
-                    let mut declaration = self.workspace.as_ref()?.dependencies.get(key)?.clone();
-                    declaration.consumer = consumer.map(str::to_string);
-                    Some(declaration)
-                } else {
-                    Self::parse_declaration(manifest, section, key, value, consumer)
-                }
-            })
-            .collect()
+                    Some(Err(_)) => (
+                        UncheckedClass::UnresolvedWorkspace,
+                        "the inherited workspace dependency has an invalid declaration",
+                    ),
+                    None => (
+                        UncheckedClass::UnresolvedWorkspace,
+                        "no matching workspace dependency was found",
+                    ),
+                };
+                Err(Box::new(Unchecked::new(
+                    &manifest.path,
+                    &section.join("."),
+                    key,
+                    value.to_string(),
+                    class,
+                    reason,
+                )))
+            } else {
+                Self::parse_declaration(manifest, section, key, value, consumer)
+            }
+        })
     }
 
     fn parse_declaration(
@@ -157,12 +184,28 @@ impl CargoTomlParser {
         key: &str,
         value: &Value,
         consumer: Option<&str>,
-    ) -> Option<Declaration> {
+    ) -> ParsedDeclaration {
         let source = manifest_source(value);
         let requirement = match Self::extract_version(value) {
             Some(version) => version,
             None if source == Source::Direct => String::new(),
-            None => return None,
+            None => {
+                let reason = match value {
+                    Value::Table(table) if table.contains_key("version") => {
+                        "version is not a string"
+                    }
+                    Value::Table(_) => "no version was declared",
+                    _ => "expected a version string or a dependency table",
+                };
+                return Err(Box::new(Unchecked::new(
+                    &manifest.path,
+                    &section.join("."),
+                    key,
+                    value.to_string(),
+                    UncheckedClass::InvalidDeclaration,
+                    reason,
+                )));
+            }
         };
         let (name, manifest_key) = match Self::extract_package_rename(value) {
             Some(upstream) => (upstream, Some(key.to_string())),
@@ -195,15 +238,20 @@ impl CargoTomlParser {
         });
 
         // Keep the raw requirement for lock lookup even if core cannot model it.
+        let original_line = if source == Source::Direct {
+            value.to_string()
+        } else {
+            String::new()
+        };
         let version_spec = Self::parse_cargo_version(&requirement)
             .unwrap_or_else(|_| VersionSpec::Complex(requirement.clone()));
-        Some(Declaration {
+        Ok(Declaration {
             dep: Dependency {
                 name,
                 version_spec,
                 source_file: manifest.path.clone(),
                 line_number,
-                original_line: String::new(),
+                original_line,
                 location,
                 manifest_key,
                 section: Some(section.join(".")),
@@ -283,8 +331,13 @@ impl Default for CargoTomlParser {
 }
 
 impl CargoTomlParser {
-    /// Every declaration in `path`, with its consumer and raw requirement.
+    /// Declarations available for lock lookup and update consumers.
     pub fn parse_declarations(&self, path: &Path) -> Result<Vec<Declaration>> {
+        Ok(self.parse_all(path)?.0)
+    }
+
+    /// Every declaration in `path`, including entries that could not be read.
+    pub fn parse_all(&self, path: &Path) -> Result<ParsedDeclarations<Declaration>> {
         let loaded;
         let workspace = self
             .workspace
@@ -337,14 +390,21 @@ impl CargoTomlParser {
             }
         }
 
-        Ok(all_deps)
+        let mut parsed = (Vec::new(), Vec::new());
+        for declaration in all_deps {
+            match declaration {
+                Ok(declaration) => parsed.0.push(declaration),
+                Err(unchecked) => parsed.1.push(*unchecked),
+            }
+        }
+        Ok(parsed)
     }
 }
 
 impl DependencyParser for CargoTomlParser {
     fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
         // The registry-only parser API is also used by consumers that expect
-        // a version requirement. Project reports use parse_declarations.
+        // a version requirement. Project reports use parse_all.
         Ok(self
             .parse_declarations(path)?
             .into_iter()
@@ -444,6 +504,41 @@ mod tests {
     }
 
     // A requirement core cannot model is kept, not dropped.
+    #[test]
+    fn reports_invalid_and_unresolved_declarations() -> Result<()> {
+        let dir = tempfile::tempdir_in(".")?;
+        let path = dir.path().join("Cargo.toml");
+        fs::write(
+            &path,
+            r#"
+[dependencies]
+valid = "1"
+missing = { features = ["std"] }
+wrong = { version = 3 }
+inherited = { workspace = true }
+contradictory = { workspace = true, path = "../local" }
+local = { path = "../local" }
+"#,
+        )?;
+
+        let (declarations, unchecked) = CargoTomlParser::new().parse_all(&path)?;
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(unchecked.len(), 4);
+        for (key, class) in [
+            ("missing", UncheckedClass::InvalidDeclaration),
+            ("wrong", UncheckedClass::InvalidDeclaration),
+            ("inherited", UncheckedClass::UnresolvedWorkspace),
+            ("contradictory", UncheckedClass::InvalidDeclaration),
+        ] {
+            assert!(
+                unchecked
+                    .iter()
+                    .any(|entry| entry.key == key && entry.class == class)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_unmodellable_requirement_is_kept() -> Result<()> {
         let mut file = NamedTempFile::new()?;
@@ -696,7 +791,7 @@ direct-dep = "2.0"
 
     #[test]
     fn test_workspace_deps_without_load() -> Result<()> {
-        // Without calling load_workspace_deps, .workspace = true deps should be silently skipped
+        // The dependency-only API omits unresolved entries. Project reports use parse_all.
         let mut file = NamedTempFile::new()?;
         writeln!(
             file,

@@ -132,6 +132,7 @@ impl GlobalPackageDiscovery {
                 .as_object()
                 .context("expected an npm dependencies object")?;
             for (name, dep_data) in deps {
+                // The dependency key identifies the install even without a usable version.
                 let installed_version = dep_data
                     .get("version")
                     .and_then(serde_json::Value::as_str)

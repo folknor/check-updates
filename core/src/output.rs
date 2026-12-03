@@ -2,6 +2,18 @@ use crate::types::{DependencyCheck, Installed, UpdateBlocker, UpdateSeverity};
 use colored::Colorize;
 use std::collections::HashSet;
 
+/// Print already formatted unchecked declaration labels and reasons.
+pub fn print_unchecked_lines(lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    println!("{}", format!("Not checked ({}):", lines.len()).dimmed());
+    for line in lines {
+        println!("  {}", line.dimmed());
+    }
+    println!();
+}
+
 /// Renders the dependency check results in a table format
 pub struct TableRenderer {
     show_colors: bool,

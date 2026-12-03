@@ -26,6 +26,7 @@ impl DependencyResolver {
             &dependency.version_spec,
             &package_info.versions,
             installed.version(),
+            syntax,
         );
 
         // The comparison baseline: locked version, declared floor, or nothing
@@ -143,7 +144,8 @@ impl DependencyResolver {
     ///
     /// For every bounded spec that is exactly "the maximum version the spec
     /// accepts", so the answer comes straight from
-    /// [`VersionSpec::satisfies`].
+    /// [`VersionSpec::satisfies_with_syntax`], read in the manifest's own
+    /// ecosystem (npm `18` is a release prefix, Cargo `^0` spans `0.x`).
     ///
     /// `Minimum` and `GreaterThan` need an extra rule, and it is deliberate.
     /// An unbounded spec is satisfied by every version ever published, so
@@ -169,11 +171,12 @@ impl DependencyResolver {
         spec: &VersionSpec,
         available_versions: &[Version],
         installed: Option<&Version>,
+        syntax: RequirementSyntax,
     ) -> Option<Version> {
         available_versions
             .iter()
             .filter(|v| {
-                if !spec.satisfies(v) {
+                if !spec.satisfies_with_syntax(v, syntax) {
                     return false;
                 }
 
@@ -188,7 +191,7 @@ impl DependencyResolver {
                     _ => true,
                 }
             })
-            .max()
+            .max_by(|left, right| syntax.compare(left, right))
             .cloned()
     }
 }
@@ -252,6 +255,45 @@ mod tests {
             assert!(check.target.is_none());
             assert!(check.severity.is_none());
             assert!(check.force_spec.is_none());
+        }
+    }
+
+    #[test]
+    fn short_requirements_find_their_in_range_release_per_ecosystem() {
+        for (syntax, declared, versions, installed, expected) in [
+            (
+                RequirementSyntax::Cargo,
+                "^0",
+                ["0.1.0", "0.5.2", "1.0.0"],
+                "0.1.0",
+                "0.5.2",
+            ),
+            (
+                RequirementSyntax::Cargo,
+                "=1.2",
+                ["1.2.0", "1.2.7", "1.3.0"],
+                "1.2.0",
+                "1.2.7",
+            ),
+            (
+                RequirementSyntax::Npm,
+                "18",
+                ["18.0.0", "18.3.1", "19.0.0"],
+                "18.0.0",
+                "18.3.1",
+            ),
+        ] {
+            let mut dep = create_test_dependency("demo", declared);
+            dep.location = crate::manifest::test_location(syntax);
+            let info = create_package_info("demo", &versions);
+            let installed = Installed::Locked(installed.parse().unwrap());
+            let check = DependencyResolver::new().resolve(&dep, &info, &installed, syntax);
+            assert_eq!(
+                check.in_range.as_ref().map(ToString::to_string).as_deref(),
+                Some(expected),
+                "{declared} under {syntax:?}"
+            );
+            assert_eq!(check.target, Some(expected.parse().unwrap()));
         }
     }
 

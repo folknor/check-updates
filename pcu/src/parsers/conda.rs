@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::{CondaPrefix, ManifestSource, substring_span};
 use check_updates_core::types::Source;
+use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use serde_yaml::Value;
 use std::fs;
@@ -228,19 +229,6 @@ impl CondaParser {
 
         Some((name, version_spec))
     }
-
-    /// Parse a pip requirement from the `pip:` section.
-    ///
-    /// These really are PEP 508 requirements, so they go through the shared
-    /// parser - which also means names here are normalized the same way as
-    /// everywhere else in pcu. They previously were not, so `typing_extensions`
-    /// in a conda pip section produced a key that could never match the
-    /// `typing-extensions` a lock file or a requirements.txt produced.
-    fn parse_pip_dependency(dep_str: &str) -> Option<pep508::Requirement> {
-        let req = pep508::parse(strip_yaml_comment(dep_str))?;
-        req.source()?;
-        Some(req)
-    }
 }
 
 /// True for `X.Y.Z` (three or more purely numeric segments): a version that a
@@ -281,8 +269,8 @@ fn leftmost_operator(spec: &str) -> Option<(usize, &'static str)> {
     best
 }
 
-impl DependencyParser for CondaParser {
-    fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+impl CondaParser {
+    pub fn parse_all(&self, path: &Path) -> Result<ParsedDeclarations<Dependency>> {
         let content =
             fs::read_to_string(path).context(format!("Failed to read file: {}", path.display()))?;
 
@@ -290,11 +278,12 @@ impl DependencyParser for CondaParser {
             .context(format!("Failed to parse YAML: {}", path.display()))?;
 
         let mut dependencies = Vec::new();
+        let mut unchecked = Vec::new();
         let source = ManifestSource::new(path, &content);
         let mut cursor = YamlCursor::new(&content);
 
         if let Some(deps) = yaml.get("dependencies").and_then(|v| v.as_sequence()) {
-            for dep in deps {
+            for (index, dep) in deps.iter().enumerate() {
                 if let Some(dep_str) = dep.as_str() {
                     let (line_number, original_line, body) = cursor.next_item(dep_str, false);
                     if let Some((name, version_spec)) = Self::parse_conda_dependency(dep_str) {
@@ -328,6 +317,15 @@ impl DependencyParser for CondaParser {
                             source: Source::Conda,
                             section: Some("dependencies".to_string()),
                         });
+                    } else {
+                        unchecked.push(Unchecked::new(
+                            path,
+                            "dependencies",
+                            &format!("dependencies[{index}]"),
+                            dep_str,
+                            UncheckedClass::InvalidDeclaration,
+                            "could not parse Conda MatchSpec",
+                        ));
                     }
                 } else if let Some(pip_section) = dep.as_mapping()
                     && let Some(pip_deps) = pip_section.get("pip").and_then(|v| v.as_sequence())
@@ -338,48 +336,88 @@ impl DependencyParser for CondaParser {
                         indexes.observe(strip_yaml_comment(declaration).trim());
                     }
                     let pip_source = indexes.source();
-                    for pip_dep in pip_deps {
+                    for (pip_index, pip_dep) in pip_deps.iter().enumerate() {
+                        let key = format!("dependencies[{index}].pip[{pip_index}]");
                         if let Some(pip_dep_str) = pip_dep.as_str() {
                             let (line_number, original_line, body) =
                                 cursor.next_item(pip_dep_str, true);
-                            if let Some(req) = Self::parse_pip_dependency(pip_dep_str)
-                                && let Some(package_source) = req.source()
-                            {
-                                let location = req.specifier_span.clone().and_then(|span| {
-                                    let base =
-                                        substring_span(&content, strip_yaml_comment(body))?.start;
-                                    source.as_ref()?.locate(
-                                        base + span.start..base + span.end,
-                                        RequirementSyntax::Python,
-                                    )
-                                });
-                                dependencies.push(Dependency {
-                                    name: req.normalized_name(),
-                                    version_spec: req.version_spec(),
-                                    source_file: path.to_path_buf(),
-                                    line_number,
-                                    original_line: original_line.to_string(),
-                                    location,
-                                    manifest_key: None,
-                                    source: if package_source == Source::PyPi {
-                                        pip_source.clone()
-                                    } else {
-                                        package_source
-                                    },
-                                    section: Some("dependencies.pip".to_string()),
-                                });
+                            let requirement = strip_yaml_comment(pip_dep_str).trim();
+                            let parsed = if pep508::is_editable(requirement) {
+                                Err((UncheckedClass::UnsupportedSource, "editable install"))
+                            } else if requirement.is_empty() || requirement.starts_with('-') {
+                                continue;
+                            } else {
+                                pep508::parse_declaration(requirement)
+                            };
+                            match parsed {
+                                Ok((req, package_source)) => {
+                                    let location = req.specifier_span.clone().and_then(|span| {
+                                        let base =
+                                            substring_span(&content, strip_yaml_comment(body))?
+                                                .start;
+                                        source.as_ref()?.locate(
+                                            base + span.start..base + span.end,
+                                            RequirementSyntax::Python,
+                                        )
+                                    });
+                                    dependencies.push(Dependency {
+                                        name: req.normalized_name(),
+                                        version_spec: req.version_spec(),
+                                        source_file: path.to_path_buf(),
+                                        line_number,
+                                        original_line: original_line.to_string(),
+                                        location,
+                                        manifest_key: None,
+                                        source: if package_source == Source::PyPi {
+                                            pip_source.clone()
+                                        } else {
+                                            package_source
+                                        },
+                                        section: Some("dependencies.pip".to_string()),
+                                    });
+                                }
+                                Err((class, reason)) => unchecked.push(Unchecked::new(
+                                    path,
+                                    "dependencies.pip",
+                                    &key,
+                                    requirement,
+                                    class,
+                                    reason,
+                                )),
                             }
                         } else {
                             cursor.active = false;
+                            unchecked.push(Unchecked::new(
+                                path,
+                                "dependencies.pip",
+                                &key,
+                                serde_yaml::to_string(pip_dep).unwrap_or_default().trim(),
+                                UncheckedClass::InvalidDeclaration,
+                                "expected a pip requirement string",
+                            ));
                         }
                     }
                 } else {
                     cursor.active = false;
+                    unchecked.push(Unchecked::new(
+                        path,
+                        "dependencies",
+                        &format!("dependencies[{index}]"),
+                        serde_yaml::to_string(dep).unwrap_or_default().trim(),
+                        UncheckedClass::InvalidDeclaration,
+                        "expected a Conda MatchSpec or pip list",
+                    ));
                 }
             }
         }
 
-        Ok(dependencies)
+        Ok((dependencies, unchecked))
+    }
+}
+
+impl DependencyParser for CondaParser {
+    fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+        Ok(self.parse_all(path)?.0)
     }
 
     fn can_parse(&self, path: &Path) -> bool {
@@ -476,25 +514,25 @@ mod tests {
 
     #[test]
     fn test_parse_pip_dependency() {
-        let req = CondaParser::parse_pip_dependency("requests").unwrap();
+        let req = pep508::parse_declaration("requests").unwrap().0;
         let name = req.normalized_name();
         let spec = req.version_spec();
         assert_eq!(name, "requests");
         assert!(matches!(spec, VersionSpec::Any));
 
-        let req = CondaParser::parse_pip_dependency("requests==2.28.0").unwrap();
+        let req = pep508::parse_declaration("requests==2.28.0").unwrap().0;
         let name = req.normalized_name();
         let spec = req.version_spec();
         assert_eq!(name, "requests");
         assert!(matches!(spec, VersionSpec::Pinned(_)));
 
-        let req = CondaParser::parse_pip_dependency("numpy>=1.24.0,<2.0.0").unwrap();
+        let req = pep508::parse_declaration("numpy>=1.24.0,<2.0.0").unwrap().0;
         let name = req.normalized_name();
         let spec = req.version_spec();
         assert_eq!(name, "numpy");
         assert!(matches!(spec, VersionSpec::Range { .. }));
 
-        let req = CondaParser::parse_pip_dependency("flask~=2.0.0").unwrap();
+        let req = pep508::parse_declaration("flask~=2.0.0").unwrap().0;
         let name = req.normalized_name();
         let spec = req.version_spec();
         assert_eq!(name, "flask");
@@ -504,7 +542,9 @@ mod tests {
     /// Pip-section names must normalize like every other pip source.
     #[test]
     fn test_pip_names_are_normalized() {
-        let req = CondaParser::parse_pip_dependency("typing_extensions>=4.0").unwrap();
+        let req = pep508::parse_declaration("typing_extensions>=4.0")
+            .unwrap()
+            .0;
         let name = req.normalized_name();
         assert_eq!(name, "typing-extensions");
     }
@@ -513,7 +553,7 @@ mod tests {
     /// operator-list scan would have named this package `django<3.0,`.
     #[test]
     fn test_pip_reversed_range_keeps_the_name() {
-        let req = CondaParser::parse_pip_dependency("pkg<3.0,>=2.0").unwrap();
+        let req = pep508::parse_declaration("pkg<3.0,>=2.0").unwrap().0;
         let name = req.normalized_name();
         assert_eq!(name, "pkg");
     }
@@ -644,6 +684,24 @@ dependencies:
         assert_eq!(dependencies.len(), 1);
         assert_eq!(dependencies[0].name, "numpy");
         assert_eq!(dependencies[0].line_number, Some(3));
+    }
+
+    #[test]
+    fn reports_unchecked_pip_and_conda_entries() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("environment.yml");
+        fs::write(
+            &path,
+            "dependencies:\n  - numpy\n  - 7\n  - pip:\n    - requests>=2\n    - '-e ./local'\n    - 'bad requirement'\n",
+        )
+        .unwrap();
+        let (dependencies, unchecked) = CondaParser::new().parse_all(&path).unwrap();
+        assert_eq!(dependencies.len(), 2);
+        assert_eq!(unchecked.len(), 3);
+        assert_eq!(unchecked[0].class, UncheckedClass::InvalidDeclaration);
+        assert_eq!(unchecked[1].class, UncheckedClass::UnsupportedSource);
+        assert_eq!(unchecked[1].section, "dependencies.pip");
+        assert_eq!(unchecked[2].class, UncheckedClass::InvalidDeclaration);
     }
 
     #[test]

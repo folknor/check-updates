@@ -63,7 +63,7 @@ $ ccu -g --json | jq '.checks[] | {name: .package.name, source: .package.source,
 
 `package` carries `name`, `installed_version`, `source` (`registry` / `git` / `path`), `binaries`, `git_url`, `git_hash` and `local_path`. The check itself carries `latest_version`, `latest_hash`, `commits_behind`, `has_dirty_changes`, `has_update`, `check_failed` and `severity`. `check_failed: true` means `has_update: false` is "unknown", not "up to date".
 
-In global mode, `errors[]` also includes GitHub lookup failures with their fetch error kinds and failed local path checks with kind `git_check_failed`. Each entry gives the package and the failure reason in `message`.
+In global mode, `errors[]` also includes GitHub lookup failures with their fetch error kinds and failed local path checks with kind `git_check_failed`. A path install whose checkout is up to date with its upstream gets kind `installed_commit_unknown`, because Cargo does not record the commit the installed binary was built from. Each entry gives the package and the failure reason in `message`.
 
 ## Supported files
 

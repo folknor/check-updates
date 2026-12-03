@@ -1,141 +1,272 @@
 use anyhow::{Context, Result};
 use check_updates_core::installed::UnknownReason;
-use check_updates_core::types::Source;
+use check_updates_core::types::{Dependency, Source};
 use check_updates_core::{Version, VersionSpec};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::detector::{LOCK_FILES, ProjectDetector};
 use crate::parsers::pep508;
 use crate::parsers::requirement_lines::{logical_lines, strip_comment, strip_hashes};
+use crate::parsers::requirements::IndexOptions;
 
 /// Parser for various lock files to get installed versions
 pub struct LockfileParser;
 
-/// The readable pins from a selected lock file.
+/// Evidence from a selected lock file.
 #[derive(Debug)]
 pub struct LockedVersions {
     versions: HashMap<String, Version>,
-    source_exceptions: HashMap<String, Source>,
+    unknown: HashMap<String, UnknownReason>,
+    candidates: Candidates,
+    path: PathBuf,
+    uv: Vec<TomlPackage>,
 }
 
 impl LockedVersions {
     pub fn source_exception(&self, name: &str) -> Option<&Source> {
-        self.source_exceptions.get(name)
+        self.candidates
+            .source_exceptions
+            .get(&pep508::normalize_name(name))
     }
 
     pub fn lookup(&self, name: &str) -> Result<Version, UnknownReason> {
-        self.versions.get(name).cloned().ok_or_else(|| {
-            UnknownReason::EdgeMissing(
-                "no readable pin in the selected lock file; regenerate the lock file".to_string(),
-            )
+        let name = pep508::normalize_name(name);
+        self.versions.get(&name).cloned().ok_or_else(|| {
+            self.unknown.get(&name).cloned().unwrap_or_else(|| {
+                if self.source_exception(&name).is_some() {
+                    other_source()
+                } else {
+                    missing_edge()
+                }
+            })
         })
+    }
+
+    /// Resolve using the declaration's section, manifest path and constraint.
+    /// The caller selects the governing lock before calling this method.
+    pub fn lookup_dependency(&self, dependency: &Dependency) -> Result<Version, UnknownReason> {
+        let name = pep508::normalize_name(&dependency.name);
+        let section = dependency.section.as_deref();
+        if section == Some("build-system.requires") {
+            return Err(UnknownReason::UnsupportedResolution(
+                "project locks do not resolve build-system requirements".to_string(),
+            ));
+        }
+        match self.path.file_name().and_then(|name| name.to_str()) {
+            Some("uv.lock") => {
+                // The detector supplies the governing lock. Searching upward
+                // here could pick a lock from an unrelated enclosing project.
+                let parent = dependency.source_file.parent().unwrap_or(Path::new(""));
+                let root = self.path.parent().unwrap_or(Path::new(""));
+                let relative = parent.strip_prefix(root).map_err(|_| missing_consumer())?;
+                let mut members = self.uv.iter().filter(|package| {
+                    package.member_path().is_some_and(|path| {
+                        Path::new(path) == relative
+                            || (path == "." && relative.as_os_str().is_empty())
+                    })
+                });
+                let member = members.next().ok_or_else(missing_consumer)?;
+                if members.next().is_some() {
+                    return Err(ambiguous_pin());
+                }
+
+                let edges = match section {
+                    Some("project.dependencies") => member.dependencies.as_ref(),
+                    Some("tool.uv.dev-dependencies") => member
+                        .dev_dependencies
+                        .as_ref()
+                        .and_then(|table| table.get("dev")),
+                    Some(section) => {
+                        if let Some(extra) = section.strip_prefix("project.optional-dependencies.")
+                        {
+                            member
+                                .optional_dependencies
+                                .as_ref()
+                                .and_then(|table| table.get(extra))
+                        } else if let Some(group) = section.strip_prefix("dependency-groups.") {
+                            member
+                                .dev_dependencies
+                                .as_ref()
+                                .and_then(|table| table.get(group))
+                        } else {
+                            return Err(missing_edge());
+                        }
+                    }
+                    None => return Err(missing_edge()),
+                };
+                let version = resolve_uv_edge(&self.uv, edges, &name)?;
+                check_constraint(&dependency.version_spec, &version)?;
+                Ok(version)
+            }
+            Some("conda-lock.yml" | "conda-lock.yaml") => {
+                if section != Some("dependencies.pip") {
+                    return Err(missing_edge());
+                }
+                let version = self.lookup(&name)?;
+                check_constraint(&dependency.version_spec, &version)?;
+                Ok(version)
+            }
+            _ => {
+                // Package lists alone cannot establish lock ownership or
+                // recover the active environment's groups and markers.
+                if self.source_exception(&name).is_some() {
+                    return Err(other_source());
+                }
+                self.candidates.resolve(&name, &dependency.version_spec)
+            }
+        }
     }
 }
 
-/// Shared resolution rule for every lock-file format.
-///
-/// A Python lock file can record several resolved copies of the same
-/// distribution: `uv.lock` and `poetry.lock` fork on environment markers
-/// (`sys_platform`, `python_version`), so `numpy` can legitimately appear twice
-/// with different versions. pcu reports one installed version per dependency,
-/// so the copy it picks has to be the one that answers "which resolution does
-/// this project actually get".
-///
-/// The rule, applied identically by every format here, mirrors
-/// `ncu/src/parsers/lockfiles.rs`:
-///
-/// 1. If the lock file states the root project's own resolved copy, use it.
-///    `uv.lock` names the version on a forked root dependency edge, and
-///    `Pipfile.lock` records exactly one pin per distribution under
-///    `default`/`develop`.
-/// 2. Otherwise, if the lock file records the root project's declared range
-///    (`uv.lock`'s `[package.metadata] requires-dist`), keep only the
-///    candidates satisfying it and take the highest.
-/// 3. Otherwise - `poetry.lock`, `pdm.lock` and `conda-lock.yml` do not say who
-///    asked - take the highest of all candidates.
-///
-/// Steps 2 and 3 are fallbacks, not the rule. "Highest satisfying the range"
-/// alone picks whichever fork happens to be newest rather than the one the root
-/// resolved to. All three steps are deterministic, which the previous
-/// last-`insert`-wins behaviour was not.
-#[derive(Default)]
+fn missing_edge() -> UnknownReason {
+    UnknownReason::EdgeMissing(
+        "no readable pin in the selected lock file; regenerate the lock file".to_string(),
+    )
+}
+
+fn missing_consumer() -> UnknownReason {
+    UnknownReason::ConsumerMissing("the selected uv lock has no matching project entry".to_string())
+}
+
+fn ambiguous_pin() -> UnknownReason {
+    UnknownReason::Ambiguous("multiple lock records could satisfy this dependency".to_string())
+}
+
+fn other_source() -> UnknownReason {
+    UnknownReason::OtherSource("the selected lock uses a non-PyPI source".to_string())
+}
+
+fn unreadable_entry() -> UnknownReason {
+    UnknownReason::UnreadableEntry("the selected lock contains an unreadable pin".to_string())
+}
+
+fn check_constraint(spec: &VersionSpec, version: &Version) -> Result<(), UnknownReason> {
+    // The shared version model does not evaluate arbitrary PEP 440 specifiers.
+    // A fork or stale lock must not be resolved using a guessed range.
+    if matches!(spec, VersionSpec::Complex(_)) {
+        return Err(UnknownReason::UnsupportedResolution(
+            "cannot evaluate this version constraint against the selected lock".to_string(),
+        ));
+    }
+    if !spec.satisfies(version) {
+        return Err(UnknownReason::Stale(
+            "no pin satisfies the version constraint; regenerate the lock file".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
 struct Candidates {
-    /// Every resolved version seen for a distribution name.
     versions: HashMap<String, Vec<Version>>,
-    /// The copy the root project resolved to, where the format states it.
-    direct: HashMap<String, Version>,
-    /// The root project's declared range, where the format records it.
-    root_specs: HashMap<String, VersionSpec>,
-    /// Version strings the lock file contained that could not be parsed.
-    ///
-    /// `Version::from_str` is strict, so a malformed or non-PEP-440 pin is an
-    /// diagnostic rather than a silent zero. A skipped pin leaves the version
-    /// unknown if no readable candidate remains.
-    unparsed: Vec<String>,
+    unreadable: HashMap<String, Vec<String>>,
+    allow_agreeing_pins: bool,
+    source_exceptions: HashMap<String, Source>,
 }
 
 impl Candidates {
-    fn add(&mut self, name: &str, version_str: &str) {
+    fn add(&mut self, name: &str, version: Option<&str>) {
         let name = pep508::normalize_name(name);
-        match Version::from_str(version_str) {
-            Ok(version) => self.versions.entry(name).or_default().push(version),
-            Err(_) => self.unparsed.push(format!("{name}@{version_str}")),
+        if let Some(version) = version.and_then(|value| Version::from_str(value).ok()) {
+            self.versions.entry(name).or_default().push(version);
+        } else {
+            let pin = version.unwrap_or("<missing version>");
+            self.unreadable
+                .entry(name.clone())
+                .or_default()
+                .push(format!("{name}@{pin}"));
         }
     }
 
-    /// Record the copy the root project itself resolved to. Also counted as a
-    /// candidate, so a distribution with only that copy still resolves.
-    fn add_direct(&mut self, name: &str, version_str: &str) {
-        self.add(name, version_str);
-        if let Ok(version) = Version::from_str(version_str) {
-            self.direct.insert(pep508::normalize_name(name), version);
-        }
+    fn record_source(&mut self, name: &str, source: Source) {
+        self.source_exceptions
+            .entry(pep508::normalize_name(name))
+            .and_modify(|previous| {
+                if *previous != source {
+                    *previous = Source::AmbiguousRegistry;
+                }
+            })
+            .or_insert(source);
     }
 
-    fn add_root_spec(&mut self, name: &str, spec_str: &str) {
-        if let Ok(spec) = VersionSpec::parse(spec_str) {
-            self.root_specs.insert(pep508::normalize_name(name), spec);
+    fn resolve(&self, name: &str, spec: &VersionSpec) -> Result<Version, UnknownReason> {
+        if self.unreadable.contains_key(name) {
+            return Err(unreadable_entry());
         }
-    }
-
-    fn resolve(self, path: &Path) -> HashMap<String, Version> {
-        warn_unparsed(path, &self.unparsed);
-
-        let mut resolved = HashMap::with_capacity(self.versions.len());
-        for (name, mut candidates) in self.versions {
-            if let Some(direct) = self.direct.get(&name) {
-                resolved.insert(name, direct.clone());
-                continue;
+        let candidates = self.versions.get(name).ok_or_else(missing_edge)?;
+        let mut selected = None;
+        let mut stale = None;
+        for version in candidates {
+            match check_constraint(spec, version) {
+                Ok(())
+                    if selected.is_some_and(|previous| {
+                        !self.allow_agreeing_pins || previous != version
+                    }) =>
+                {
+                    return Err(ambiguous_pin());
+                }
+                Ok(()) => selected = Some(version),
+                Err(reason @ UnknownReason::Stale(_)) => stale = Some(reason),
+                Err(reason) => return Err(reason),
             }
-            candidates.sort();
-            let best = match self.root_specs.get(&name) {
-                Some(spec) => candidates
-                    .iter()
-                    .rev()
-                    .find(|v| spec.satisfies(v))
-                    .or_else(|| candidates.last()),
-                None => candidates.last(),
+        }
+        selected
+            .cloned()
+            .ok_or_else(|| stale.unwrap_or_else(missing_edge))
+    }
+
+    fn finish(self, path: &Path) -> LockedVersions {
+        let mut versions = HashMap::new();
+        let mut unknown = HashMap::new();
+        let mut unparsed: Vec<_> = self
+            .unreadable
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        unparsed.sort_unstable();
+        warn_unparsed(path, &unparsed);
+        for name in self.versions.keys().chain(
+            self.unreadable
+                .keys()
+                .filter(|name| !self.versions.contains_key(*name)),
+        ) {
+            let result = if self.source_exceptions.contains_key(name) {
+                Err(other_source())
+            } else {
+                self.resolve(name, &VersionSpec::Any)
             };
-            if let Some(best) = best {
-                resolved.insert(name, best.clone());
+            match result {
+                Ok(version) => {
+                    versions.insert(name.clone(), version);
+                }
+                Err(reason) => {
+                    unknown.insert(name.clone(), reason);
+                }
             }
         }
-        resolved
+        LockedVersions {
+            versions,
+            unknown,
+            candidates: self,
+            path: path.to_path_buf(),
+            uv: Vec::new(),
+        }
     }
 }
 
 /// Report lock entries whose version could not be read, on stderr so `--json`
 /// on stdout stays valid. Silence here is indistinguishable from "not
 /// installed", which changes what the tool reports as available.
-fn warn_unparsed(path: &Path, unparsed: &[String]) {
+fn warn_unparsed(path: &Path, unparsed: &[&str]) {
     if unparsed.is_empty() {
         return;
     }
-    let shown: Vec<&str> = unparsed.iter().take(3).map(String::as_str).collect();
+    let shown = &unparsed[..unparsed.len().min(3)];
     let more = unparsed.len().saturating_sub(shown.len());
     let suffix = if more > 0 {
         format!(" (and {more} more)")
@@ -152,30 +283,33 @@ fn warn_unparsed(path: &Path, unparsed: &[String]) {
     );
 }
 
-/// A `[[package]]` entry as it appears in `uv.lock`, `poetry.lock` and
-/// `pdm.lock`. The three formats share the `name`/`version` pair; everything
-/// else is optional because each format fills in a different subset.
-///
-/// `source`, `dependencies` and `metadata` are kept as raw `toml::Value`
-/// because their shapes disagree across formats - poetry writes
-/// `dependencies` as a table of name -> constraint, pdm as an array of
-/// requirement strings, uv as an array of `{ name, version }` tables - and a
-/// typed field would make the *other* formats fail to deserialize entirely.
+/// Shared package fields, with format-specific tables kept as TOML values.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct TomlPackage {
     name: String,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
+    version: Option<toml::Value>,
     source: Option<toml::Value>,
-    #[serde(default)]
     dependencies: Option<toml::Value>,
-    #[serde(default)]
-    metadata: Option<toml::Value>,
+    dev_dependencies: Option<toml::Value>,
+    optional_dependencies: Option<toml::Value>,
+    #[serde(flatten)]
+    other: HashMap<String, toml::Value>,
 }
 
-/// TOML lock files with a package array. `package` is uv/poetry/pdm;
-/// `packages` is PEP 751 `pylock.toml`.
+impl TomlPackage {
+    fn version(&self) -> Option<&str> {
+        self.version.as_ref().and_then(toml::Value::as_str)
+    }
+
+    fn member_path(&self) -> Option<&str> {
+        let source = self.source.as_ref()?;
+        ["editable", "virtual"]
+            .into_iter()
+            .find_map(|key| source.get(key).and_then(toml::Value::as_str))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TomlLockFile {
     #[serde(default)]
@@ -184,12 +318,122 @@ struct TomlLockFile {
     packages: Vec<TomlPackage>,
 }
 
+fn uv_edge_names(edges: Option<&toml::Value>) -> impl Iterator<Item = String> {
+    edges
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|edge| edge.get("name").and_then(toml::Value::as_str))
+        .map(pep508::normalize_name)
+}
+
+fn resolve_uv_edge(
+    packages: &[TomlPackage],
+    edges: Option<&toml::Value>,
+    name: &str,
+) -> Result<Version, UnknownReason> {
+    let edges = edges
+        .and_then(toml::Value::as_array)
+        .ok_or_else(missing_edge)?;
+    let mut matching = edges.iter().filter(|edge| {
+        edge.get("name")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|edge_name| pep508::normalize_name(edge_name) == name)
+    });
+    let edge = matching.next().ok_or_else(missing_edge)?;
+    // uv can simplify markers relative to its resolution environment. Without
+    // evaluating those markers, declaration text cannot reliably select a fork.
+    if matching.next().is_some() {
+        return Err(ambiguous_pin());
+    }
+    let version = edge
+        .get("version")
+        .map(|version| {
+            version
+                .as_str()
+                .filter(|value| Version::from_str(value).is_ok())
+                .ok_or_else(unreadable_entry)
+        })
+        .transpose()?;
+    let mut matching = packages.iter().filter(|package| {
+        pep508::normalize_name(&package.name) == name
+            && version.is_none_or(|version| Some(version) == package.version())
+            && edge
+                .get("source")
+                .is_none_or(|source| Some(source) == package.source.as_ref())
+    });
+    let package = matching.next().ok_or_else(|| {
+        if packages.iter().any(|package| {
+            pep508::normalize_name(&package.name) == name
+                && edge
+                    .get("source")
+                    .is_none_or(|source| Some(source) == package.source.as_ref())
+                && package
+                    .version()
+                    .is_none_or(|version| Version::from_str(version).is_err())
+        }) {
+            unreadable_entry()
+        } else {
+            missing_edge()
+        }
+    })?;
+    if matching.next().is_some() {
+        return Err(ambiguous_pin());
+    }
+    let registry = package
+        .source
+        .as_ref()
+        .and_then(|source| source.get("registry"))
+        .and_then(toml::Value::as_str);
+    if !registry.is_some_and(super::is_pypi_index) {
+        return Err(if package.source.is_some() {
+            other_source()
+        } else {
+            UnknownReason::UnverifiedRegistry("uv pin does not identify its registry".to_string())
+        });
+    }
+    package
+        .version()
+        .and_then(|version| Version::from_str(version).ok())
+        .ok_or_else(unreadable_entry)
+}
+
+fn check_uv_root_constraint(
+    root: &TomlPackage,
+    name: &str,
+    version: &Version,
+) -> Result<(), UnknownReason> {
+    let Some(requirements) = root
+        .other
+        .get("metadata")
+        .and_then(|metadata| metadata.get("requires-dist"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Ok(());
+    };
+    // The name-only caller cannot tell which marked declaration it is handling.
+    // Metadata can rule out a pin, but cannot manufacture or select an edge.
+    for requirement in requirements {
+        if requirement
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|other| pep508::normalize_name(other) == name)
+            && let Some(raw) = requirement.get("specifier").and_then(toml::Value::as_str)
+        {
+            let spec =
+                VersionSpec::parse(raw).unwrap_or_else(|_| VersionSpec::Complex(raw.to_string()));
+            check_constraint(&spec, version)?;
+        }
+    }
+    Ok(())
+}
+
 impl LockfileParser {
     pub fn new() -> Self {
         Self
     }
 
-    /// Parse a lock file and return a map of package name -> installed version.
+    /// Return the pins that are unambiguous with name-only lookup.
     pub fn parse(&self, path: &Path) -> Result<HashMap<String, Version>> {
         self.read(path).map(|locked| locked.versions)
     }
@@ -200,19 +444,16 @@ impl LockfileParser {
             .file_name()
             .and_then(|n| n.to_str())
             .context("Invalid lock file path")?;
-        let versions = match filename {
+        let candidates = match filename {
             "uv.lock" | "poetry.lock" | "pdm.lock" | "pylock.toml" => {
-                return self.parse_toml_lock(path);
+                return self.parse_toml_lock(path, filename);
             }
             "Pipfile.lock" => self.parse_pipfile_lock(path),
             "requirements.lock" => self.parse_pinned_requirements(path),
             "conda-lock.yml" | "conda-lock.yaml" => self.parse_conda_lock(path),
             _ => anyhow::bail!("Unsupported lock file: {filename}"),
         }?;
-        Ok(LockedVersions {
-            versions,
-            source_exceptions: HashMap::new(),
-        })
+        Ok(candidates.finish(path))
     }
 
     /// Try to find and parse a lock file for the given project.
@@ -247,57 +488,106 @@ impl LockfileParser {
         }
     }
 
-    /// Parse a TOML lock file with a package array: `uv.lock`, `poetry.lock`,
-    /// `pdm.lock` and PEP 751 `pylock.toml`.
-    ///
-    /// One function, not three: the three formats differ only in which optional
-    /// fields they populate, and the shared resolution rule reads whichever are
-    /// present.
-    fn parse_toml_lock(&self, path: &Path) -> Result<LockedVersions> {
+    fn parse_toml_lock(&self, path: &Path, format: &str) -> Result<LockedVersions> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-
         let lock_file: TomlLockFile = toml::from_str(&content)
             .with_context(|| format!("Failed to parse {}", path.display()))?;
-
-        let mut candidates = Candidates::default();
-        let packages = if lock_file.package.is_empty() {
-            &lock_file.packages
+        let packages = if format == "pylock.toml" {
+            lock_file.packages
         } else {
-            &lock_file.package
+            lock_file.package
         };
-
-        let mut source_exceptions = HashMap::new();
-        for package in packages {
-            // The pin map is keyed by name and cannot establish which of
-            // several source variants this declaration selected.
-            if let Some(source) = Self::source_exception(package) {
-                source_exceptions
-                    .entry(pep508::normalize_name(&package.name))
-                    .and_modify(|previous| {
-                        if *previous != source {
-                            *previous = Source::AmbiguousRegistry;
-                        }
-                    })
-                    .or_insert(source);
+        let mut candidates = Candidates::default();
+        for package in &packages {
+            if let Some(source) = Self::source_exception(package, format) {
+                candidates.record_source(&package.name, source);
             }
-            if Self::is_root_project(package) {
-                Self::collect_uv_root(&mut candidates, package);
-                continue;
-            }
-            if let Some(version) = &package.version {
-                candidates.add(&package.name, version);
+            if format != "uv.lock" {
+                candidates.add(&package.name, package.version());
             }
         }
 
-        Ok(LockedVersions {
-            versions: candidates.resolve(path),
-            source_exceptions,
-        })
+        let mut locked = candidates.finish(path);
+        if format == "uv.lock" {
+            let mut members = packages
+                .iter()
+                .filter(|package| package.member_path().is_some());
+            let root = members
+                .next()
+                .filter(|member| member.member_path() == Some("."));
+            if let Some(root) = root
+                && members.next().is_none()
+            {
+                // The legacy name-only caller can use the root runtime table
+                // only when no other section could own the declaration.
+                let edges = root.dependencies.as_ref();
+                let other_names: HashSet<_> = [&root.dev_dependencies, &root.optional_dependencies]
+                    .into_iter()
+                    .filter_map(|table| table.as_ref().and_then(toml::Value::as_table))
+                    .flat_map(|groups| groups.values())
+                    .flat_map(|edges| uv_edge_names(Some(edges)))
+                    .collect();
+                let names: HashSet<_> = uv_edge_names(edges)
+                    .chain(other_names.iter().cloned())
+                    .collect();
+                for name in names {
+                    let result = if locked.source_exception(&name).is_some() {
+                        Err(other_source())
+                    } else if other_names.contains(&name) {
+                        Err(ambiguous_pin())
+                    } else {
+                        resolve_uv_edge(&packages, edges, &name).and_then(|version| {
+                            check_uv_root_constraint(root, &name, &version)?;
+                            Ok(version)
+                        })
+                    };
+                    match result {
+                        Ok(version) => {
+                            locked.versions.insert(name, version);
+                        }
+                        Err(reason) => {
+                            locked.unknown.insert(name, reason);
+                        }
+                    }
+                }
+            } else {
+                for package in &packages {
+                    locked
+                        .unknown
+                        .insert(pep508::normalize_name(&package.name), missing_consumer());
+                }
+            }
+            locked.uv = packages;
+        }
+        Ok(locked)
     }
 
-    fn source_exception(package: &TomlPackage) -> Option<Source> {
-        let source = package.source.as_ref()?.as_table()?;
+    fn source_exception(package: &TomlPackage, format: &str) -> Option<Source> {
+        let direct_keys: &[&str] = match format {
+            "pylock.toml" => &["vcs", "directory", "archive"],
+            "pdm.lock" => &["git", "hg", "svn", "bzr", "path", "url"],
+            _ => &[],
+        };
+        if direct_keys
+            .iter()
+            .any(|key| package.other.contains_key(*key))
+        {
+            return Some(Source::Direct);
+        }
+        if format == "pylock.toml" {
+            return match package.other.get("index").and_then(toml::Value::as_str) {
+                Some(index) if super::is_pypi_index(index) => None,
+                Some(_) => Some(Source::AlternateRegistry),
+                None => Some(Source::AmbiguousRegistry),
+            };
+        }
+        let Some(source) = package.source.as_ref() else {
+            return (format == "uv.lock").then_some(Source::AmbiguousRegistry);
+        };
+        let Some(source) = source.as_table() else {
+            return Some(Source::AmbiguousRegistry);
+        };
         let registry = source.get("registry").or_else(|| {
             (source.get("type").and_then(toml::Value::as_str) == Some("legacy"))
                 .then(|| source.get("url"))
@@ -321,137 +611,129 @@ impl LockfileParser {
         {
             return Some(Source::Direct);
         }
-        None
-    }
-
-    /// uv writes the workspace root as an editable or virtual source at ".".
-    fn is_root_project(package: &TomlPackage) -> bool {
-        package
-            .source
-            .as_ref()
-            .and_then(toml::Value::as_table)
-            .is_some_and(|source| {
-                ["editable", "virtual"]
-                    .into_iter()
-                    .any(|key| source.get(key).and_then(toml::Value::as_str) == Some("."))
-            })
-    }
-
-    /// Read the root entry of a `uv.lock`: the declared ranges from
-    /// `[package.metadata] requires-dist`, and any dependency edge that names a
-    /// version outright (uv does this when the resolution forked, which is
-    /// exactly the case where the duplicate matters).
-    fn collect_uv_root(candidates: &mut Candidates, package: &TomlPackage) {
-        if let Some(requires) = package
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("requires-dist"))
-            .and_then(|r| r.as_array())
-        {
-            for entry in requires {
-                let Some(name) = entry.get("name").and_then(|n| n.as_str()) else {
-                    continue;
-                };
-                if let Some(spec) = entry.get("specifier").and_then(|s| s.as_str())
-                    && !spec.trim().is_empty()
-                {
-                    candidates.add_root_spec(name, spec);
-                }
-            }
-        }
-
-        // uv's dependency edges are an array of `{ name, version?, source? }`.
-        // poetry and pdm use other shapes here, which `as_array` rejects.
-        if let Some(deps) = package.dependencies.as_ref().and_then(|d| d.as_array()) {
-            for dep in deps {
-                if let Some(name) = dep.get("name").and_then(|n| n.as_str())
-                    && let Some(version) = dep.get("version").and_then(|v| v.as_str())
-                {
-                    candidates.add_direct(name, version);
-                }
-            }
-        }
+        Some(Source::AmbiguousRegistry)
     }
 
     /// Parse `Pipfile.lock` (JSON). `default` and `develop` each hold one pin
     /// per distribution, written as a `==` specifier, so every entry is the
     /// copy the project resolved to.
-    fn parse_pipfile_lock(&self, path: &Path) -> Result<HashMap<String, Version>> {
+    fn parse_pipfile_lock(&self, path: &Path) -> Result<Candidates> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
 
         let parsed: serde_json::Value = serde_json::from_str(&content)
             .with_context(|| format!("Failed to parse {}", path.display()))?;
 
-        let mut candidates = Candidates::default();
+        // A package locked in both `default` and `develop` at one version is one pin.
+        let mut candidates = Candidates {
+            allow_agreeing_pins: true,
+            ..Candidates::default()
+        };
         for section in ["default", "develop"] {
             let Some(entries) = parsed.get(section).and_then(|v| v.as_object()) else {
                 continue;
             };
             for (name, entry) in entries {
                 let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
-                    // A VCS or path pin has `git`/`path` instead of `version`.
-                    // There is no installed version to report for it.
+                    if ["git", "hg", "svn", "bzr", "path", "file"]
+                        .into_iter()
+                        .any(|key| entry.get(key).is_some())
+                    {
+                        candidates.record_source(name, Source::Direct);
+                    }
                     continue;
                 };
-                candidates.add_direct(name, version.trim_start_matches('='));
+                candidates.add(name, version.strip_prefix("=="));
             }
         }
 
-        Ok(candidates.resolve(path))
+        Ok(candidates)
     }
 
     /// Parse a fully pinned requirements file used as a lock file: rye's
     /// `requirements.lock`, and anything `pip-compile` produced.
-    fn parse_pinned_requirements(&self, path: &Path) -> Result<HashMap<String, Version>> {
+    fn parse_pinned_requirements(&self, path: &Path) -> Result<Candidates> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
 
         let mut candidates = Candidates::default();
+        let mut indexes = IndexOptions::default();
         for logical in logical_lines(&content) {
             let body = strip_comment(&logical.text).trim();
-            if body.is_empty() || body.starts_with('-') {
+            if body.starts_with('-') {
+                indexes.observe(body);
+                continue;
+            }
+            if body.is_empty() {
                 continue;
             }
             let body = strip_hashes(body);
             let Some(req) = pep508::parse(&body) else {
                 continue;
             };
+            if req.is_direct_reference() && !req.name.is_empty() {
+                candidates.record_source(&req.name, Source::Direct);
+                continue;
+            }
             let Some(pinned) = req.specifier.strip_prefix("==") else {
                 // Not a pin. A lock file that is not pinned is not telling us
                 // what is installed, so there is nothing to record.
                 continue;
             };
-            candidates.add_direct(&req.name, pinned.trim());
+            candidates.add(&req.name, Some(pinned.trim()));
         }
 
-        Ok(candidates.resolve(path))
+        let source = indexes.source();
+        if source != Source::PyPi {
+            let names: Vec<_> = candidates.versions.keys().cloned().collect();
+            for name in names {
+                candidates.record_source(&name, source.clone());
+            }
+        }
+        Ok(candidates)
     }
 
-    /// Parse a conda lock file. Its `package` list is per-platform, so the same
-    /// distribution appears once per locked platform; the shared rule takes the
-    /// highest, since the file does not say which platform is this machine.
-    fn parse_conda_lock(&self, path: &Path) -> Result<HashMap<String, Version>> {
+    /// Only pip records participate. The caller supplies no target platform,
+    /// so disagreeing versions across platforms are ambiguous.
+    fn parse_conda_lock(&self, path: &Path) -> Result<Candidates> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
 
         let parsed: serde_yaml::Value = serde_yaml::from_str(&content)
             .with_context(|| format!("Failed to parse {}", path.display()))?;
 
-        let mut candidates = Candidates::default();
+        let mut candidates = Candidates {
+            allow_agreeing_pins: true,
+            ..Candidates::default()
+        };
         if let Some(packages) = parsed.get("package").and_then(|p| p.as_sequence()) {
             for package in packages {
                 let Some(name) = package.get("name").and_then(|n| n.as_str()) else {
                     continue;
                 };
-                let Some(version) = package.get("version").and_then(|v| v.as_str()) else {
+                if package.get("manager").and_then(|value| value.as_str()) != Some("pip") {
                     continue;
-                };
-                candidates.add(name, version);
+                }
+                if package.get("source").is_some_and(|value| !value.is_null()) {
+                    candidates.record_source(name, Source::Direct);
+                } else if !package
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .and_then(|value| reqwest::Url::parse(value).ok())
+                    .is_some_and(|url| {
+                        url.scheme() == "https" && url.host_str() == Some("files.pythonhosted.org")
+                    })
+                {
+                    candidates.record_source(name, Source::AmbiguousRegistry);
+                }
+                candidates.add(
+                    name,
+                    package.get("version").and_then(|value| value.as_str()),
+                );
             }
         }
 
-        Ok(candidates.resolve(path))
+        Ok(candidates)
     }
 }
 
@@ -466,7 +748,6 @@ impl Default for LockfileParser {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::path::PathBuf;
     use tempfile::NamedTempFile;
 
     fn write_lock(dir: &Path, name: &str, content: &str) -> PathBuf {
@@ -475,22 +756,168 @@ mod tests {
         path
     }
 
+    fn dependency(path: PathBuf, section: &str, spec: &str) -> Dependency {
+        Dependency {
+            name: "numpy".to_string(),
+            version_spec: VersionSpec::parse(spec).unwrap(),
+            source_file: path,
+            line_number: None,
+            location: None,
+            original_line: format!("numpy{spec}"),
+            manifest_key: None,
+            section: Some(section.to_string()),
+            source: Source::PyPi,
+        }
+    }
+
+    #[test]
+    fn uv_workspace_members_and_sections_resolve_their_own_edges() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = write_lock(
+            dir.path(),
+            "uv.lock",
+            r#"
+[[package]]
+name = "root"
+source = { virtual = "." }
+dependencies = [{ name = "numpy", version = "1.26.4" }]
+[package.dev-dependencies]
+dev = [{ name = "numpy", version = "2.1.0" }]
+
+[[package]]
+name = "member"
+source = { editable = "packages/member" }
+dependencies = [{ name = "numpy", version = "2.1.0" }]
+
+[[package]]
+name = "numpy"
+version = "1.26.4"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "numpy"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+"#,
+        );
+        let locked = LockfileParser::new().read(&path).unwrap();
+        for (manifest, section, expected) in [
+            ("pyproject.toml", "project.dependencies", "1.26.4"),
+            ("pyproject.toml", "dependency-groups.dev", "2.1.0"),
+            (
+                "packages/member/pyproject.toml",
+                "project.dependencies",
+                "2.1.0",
+            ),
+        ] {
+            let dep = dependency(dir.path().join(manifest), section, ">=1");
+            assert_eq!(
+                locked.lookup_dependency(&dep).unwrap().to_string(),
+                expected
+            );
+        }
+        assert!(matches!(
+            locked.lookup("numpy"),
+            Err(UnknownReason::ConsumerMissing(_))
+        ));
+    }
+
+    #[test]
+    fn uv_forks_remain_ambiguous_even_if_one_pin_is_newer() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = write_lock(
+            dir.path(),
+            "uv.lock",
+            r#"
+[[package]]
+name = "root"
+source = { virtual = "." }
+dependencies = [
+    { name = "numpy", version = "1.26.4", marker = "sys_platform == 'linux'" },
+    { name = "numpy", version = "2.1.0", marker = "sys_platform != 'linux'" },
+]
+
+[[package]]
+name = "numpy"
+version = "1.26.4"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "numpy"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+"#,
+        );
+        let locked = LockfileParser::new().read(&path).unwrap();
+        let dep = dependency(
+            dir.path().join("pyproject.toml"),
+            "project.dependencies",
+            ">=1.20,<2,!=1.24",
+        );
+        assert!(matches!(
+            locked.lookup("numpy"),
+            Err(UnknownReason::Ambiguous(_))
+        ));
+        assert!(matches!(
+            locked.lookup_dependency(&dep),
+            Err(UnknownReason::Ambiguous(_))
+        ));
+    }
+
+    #[test]
+    fn poetry_range_selects_a_unique_pin_or_reports_stale() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = write_lock(
+            dir.path(),
+            "poetry.lock",
+            r#"
+[[package]]
+name = "numpy"
+version = "1.26.4"
+
+[[package]]
+name = "numpy"
+version = "2.1.0"
+"#,
+        );
+        let locked = LockfileParser::new().read(&path).unwrap();
+        let manifest = dir.path().join("pyproject.toml");
+        let dep = dependency(manifest.clone(), "project.dependencies", "<2");
+        assert_eq!(
+            locked.lookup_dependency(&dep).unwrap().to_string(),
+            "1.26.4"
+        );
+        let dep = dependency(manifest, "project.dependencies", ">=3");
+        assert!(matches!(
+            locked.lookup_dependency(&dep),
+            Err(UnknownReason::Stale(_))
+        ));
+    }
+
     #[test]
     fn test_parse_uv_lock() {
         let lock_content = r#"
 version = 1
 
 [[package]]
+name = "project"
+source = { virtual = "." }
+dependencies = [{ name = "requests" }, { name = "numpy" }, { name = "flask" }]
+
+[[package]]
 name = "requests"
 version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
 
 [[package]]
 name = "numpy"
 version = "1.24.3"
+source = { registry = "https://pypi.org/simple" }
 
 [[package]]
 name = "flask"
 version = "2.3.0"
+source = { registry = "https://pypi.org/simple" }
 "#;
 
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -498,7 +925,7 @@ version = "2.3.0"
         let path = temp_file.path().to_path_buf();
 
         let parser = LockfileParser::new();
-        let versions = parser.parse_toml_lock(&path).unwrap().versions;
+        let versions = parser.parse_toml_lock(&path, "uv.lock").unwrap().versions;
 
         assert_eq!(versions.len(), 3);
         assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
@@ -528,7 +955,10 @@ description = "A high-level Python Web framework"
         let path = temp_file.path().to_path_buf();
 
         let parser = LockfileParser::new();
-        let versions = parser.parse_toml_lock(&path).unwrap().versions;
+        let versions = parser
+            .parse_toml_lock(&path, "poetry.lock")
+            .unwrap()
+            .versions;
 
         assert_eq!(versions.len(), 2);
         assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
@@ -553,7 +983,7 @@ version = "2.3.0"
         let path = temp_file.path().to_path_buf();
 
         let parser = LockfileParser::new();
-        let versions = parser.parse_toml_lock(&path).unwrap().versions;
+        let versions = parser.parse_toml_lock(&path, "pdm.lock").unwrap().versions;
 
         assert_eq!(versions.len(), 2);
         assert_eq!(versions.get("click").unwrap().to_string(), "8.1.3");
@@ -568,12 +998,13 @@ lock-version = "1.0"
 [[packages]]
 name = "attrs"
 version = "25.1.0"
+index = "https://pypi.org/simple"
 "#;
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(lock_content.as_bytes()).unwrap();
 
         let versions = LockfileParser::new()
-            .parse_toml_lock(temp_file.path())
+            .parse_toml_lock(temp_file.path(), "pylock.toml")
             .unwrap()
             .versions;
         assert_eq!(versions.get("attrs").unwrap().to_string(), "25.1.0");
@@ -602,7 +1033,7 @@ version = "25.1.0"
         let temp_dir = tempfile::tempdir().unwrap();
         write_lock(
             temp_dir.path(),
-            "uv.lock",
+            "poetry.lock",
             "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\n",
         );
 
@@ -739,26 +1170,53 @@ version = "25.1.0"
             .unwrap();
         assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
         assert_eq!(versions.lookup("pytest").unwrap().to_string(), "8.0.0");
-        assert!(matches!(
-            versions.lookup("from-git"),
-            Err(UnknownReason::EdgeMissing(_))
-        ));
+        assert_eq!(versions.source_exception("from-git"), Some(&Source::Direct));
     }
 
     #[test]
-    fn conda_lock_keeps_the_highest_platform_copy() {
+    fn conda_lock_ignores_conda_records_and_rejects_disagreeing_pip_pins() {
         let temp_dir = tempfile::tempdir().unwrap();
         write_lock(
             temp_dir.path(),
             "conda-lock.yml",
-            "version: 1\npackage:\n  - name: numpy\n    version: 1.24.3\n    platform: linux-64\n  - name: numpy\n    version: 1.24.4\n    platform: osx-64\n",
+            r"version: 1
+package:
+  - name: requests
+    manager: conda
+    version: 9.0
+    platform: linux-64
+  - name: requests
+    manager: pip
+    version: 2.31.0
+    platform: linux-64
+    url: https://files.pythonhosted.org/requests.whl
+  - name: numpy
+    manager: pip
+    version: 1.24.3
+    platform: linux-64
+    url: https://files.pythonhosted.org/numpy-linux.whl
+  - name: numpy
+    manager: pip
+    version: 1.24.4
+    platform: osx-64
+    url: https://files.pythonhosted.org/numpy-mac.whl
+",
         );
 
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
             .unwrap()
             .unwrap();
-        assert_eq!(versions.lookup("numpy").unwrap().to_string(), "1.24.4");
+        assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
+        assert!(matches!(
+            versions.lookup("numpy"),
+            Err(UnknownReason::Ambiguous(_))
+        ));
+        let dep = dependency(temp_dir.path().join("environment.yml"), "dependencies", "*");
+        assert!(matches!(
+            versions.lookup_dependency(&dep),
+            Err(UnknownReason::EdgeMissing(_))
+        ));
     }
 
     #[test]
@@ -768,7 +1226,7 @@ version = "25.1.0"
         write_lock(
             dir,
             "conda-lock.yaml",
-            "package:\n  - name: numpy\n    version: 1.24.4\n",
+            "package:\n  - name: numpy\n    version: 1.24.4\n    manager: pip\n    url: https://files.pythonhosted.org/numpy.whl\n",
         );
 
         let parser = LockfileParser::new();
@@ -778,7 +1236,7 @@ version = "25.1.0"
         write_lock(
             dir,
             "conda-lock.yml",
-            "package:\n  - name: numpy\n    version: 1.24.3\n",
+            "package:\n  - name: numpy\n    version: 1.24.3\n    manager: pip\n    url: https://files.pythonhosted.org/numpy.whl\n",
         );
         let versions = parser.find_and_parse(dir).unwrap().unwrap();
         assert_eq!(versions.lookup("numpy").unwrap().to_string(), "1.24.3");
@@ -832,9 +1290,7 @@ unpinned>=1.0 --hash=sha256:jkl
     }
 
     #[test]
-    fn a_marker_split_duplicate_resolves_against_the_root_range() {
-        // uv forks on markers, so numpy appears twice. Last-insert-wins made
-        // the answer depend on file order; the root's declared range decides.
+    fn an_uv_range_without_an_edge_does_not_prove_a_pin() {
         let lock_content = r#"
 version = 1
 
@@ -849,21 +1305,23 @@ requires-dist = [{ name = "numpy", specifier = "<2" }]
 [[package]]
 name = "numpy"
 version = "1.26.4"
+source = { registry = "https://pypi.org/simple" }
 
 [[package]]
 name = "numpy"
 version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
 "#;
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(lock_content.as_bytes()).unwrap();
 
         let versions = LockfileParser::new()
-            .parse_toml_lock(temp_file.path())
-            .unwrap()
-            .versions;
-        assert_eq!(versions.get("numpy").unwrap().to_string(), "1.26.4");
-        // The project's own entry is not one of its dependencies.
-        assert!(!versions.contains_key("myproject"));
+            .parse_toml_lock(temp_file.path(), "uv.lock")
+            .unwrap();
+        assert!(matches!(
+            versions.lookup("numpy"),
+            Err(UnknownReason::EdgeMissing(_))
+        ));
     }
 
     #[test]
@@ -883,16 +1341,18 @@ requires-dist = [{ name = "numpy", specifier = ">=1.26" }]
 [[package]]
 name = "numpy"
 version = "1.26.4"
+source = { registry = "https://pypi.org/simple" }
 
 [[package]]
 name = "numpy"
 version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
 "#;
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(lock_content.as_bytes()).unwrap();
 
         let versions = LockfileParser::new()
-            .parse_toml_lock(temp_file.path())
+            .parse_toml_lock(temp_file.path(), "uv.lock")
             .unwrap()
             .versions;
         // Highest-satisfying alone would report 2.1.0.
@@ -900,7 +1360,7 @@ version = "2.1.0"
     }
 
     #[test]
-    fn duplicates_without_a_root_range_resolve_to_the_highest() {
+    fn competing_package_records_are_ambiguous() {
         let lock_content = r#"
 [[package]]
 name = "numpy"
@@ -914,10 +1374,12 @@ version = "1.24.3"
         temp_file.write_all(lock_content.as_bytes()).unwrap();
 
         let versions = LockfileParser::new()
-            .parse_toml_lock(temp_file.path())
-            .unwrap()
-            .versions;
-        assert_eq!(versions.get("numpy").unwrap().to_string(), "1.26.4");
+            .parse_toml_lock(temp_file.path(), "poetry.lock")
+            .unwrap();
+        assert!(matches!(
+            versions.lookup("numpy"),
+            Err(UnknownReason::Ambiguous(_))
+        ));
     }
 
     #[test]
@@ -925,7 +1387,7 @@ version = "1.24.3"
         let lock_content = r#"
 [[package]]
 name = "broken"
-version = "not a version"
+version = 123
 
 [[package]]
 name = "fine"
@@ -935,11 +1397,13 @@ version = "1.2.3"
         temp_file.write_all(lock_content.as_bytes()).unwrap();
 
         let versions = LockfileParser::new()
-            .parse_toml_lock(temp_file.path())
-            .unwrap()
-            .versions;
-        assert!(!versions.contains_key("broken"));
-        assert_eq!(versions.get("fine").unwrap().to_string(), "1.2.3");
+            .parse_toml_lock(temp_file.path(), "poetry.lock")
+            .unwrap();
+        assert!(matches!(
+            versions.lookup("broken"),
+            Err(UnknownReason::UnreadableEntry(_))
+        ));
+        assert_eq!(versions.lookup("fine").unwrap().to_string(), "1.2.3");
     }
 
     #[test]
@@ -953,7 +1417,7 @@ version = "4.12.2"
         temp_file.write_all(lock_content.as_bytes()).unwrap();
 
         let versions = LockfileParser::new()
-            .parse_toml_lock(temp_file.path())
+            .parse_toml_lock(temp_file.path(), "poetry.lock")
             .unwrap()
             .versions;
         assert_eq!(
@@ -984,7 +1448,7 @@ version = "0.2.8"
         temp_file.write_all(lock_content.as_bytes()).unwrap();
 
         let versions = LockfileParser::new()
-            .parse_toml_lock(temp_file.path())
+            .parse_toml_lock(temp_file.path(), "poetry.lock")
             .unwrap()
             .versions;
         assert_eq!(versions.get("zope-interface").unwrap().to_string(), "6.1");

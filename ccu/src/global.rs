@@ -121,9 +121,10 @@ impl GlobalPackageDiscovery {
         let parsed: toml::Value = toml::from_str(contents)?;
         let mut packages = Vec::new();
 
-        let Some(v1) = parsed.get("v1").and_then(|v| v.as_table()) else {
-            return Ok(packages);
-        };
+        let v1 = parsed
+            .get("v1")
+            .and_then(toml::Value::as_table)
+            .context("missing or invalid [v1] install table")?;
 
         for (key, value) in v1 {
             let binaries: Vec<String> = value
@@ -159,6 +160,7 @@ impl GlobalPackageDiscovery {
         let name = &name_version[..space_idx];
         let version_str = &name_version[space_idx + 1..];
 
+        // The package identity and source are usable even when its version is unreadable.
         let installed_version = Version::from_str(version_str).ok();
 
         let source = CargoSource::from_record(Some(source_str));
@@ -199,7 +201,7 @@ impl GlobalPackageDiscovery {
             } else {
                 PathBuf::from(path)
             };
-            git_worktree_root(&local_path)?;
+            // Worktree discovery belongs to the check so failures still get a row.
             Origin::Path { local_path }
         };
 
@@ -584,6 +586,10 @@ fn git_fetch_command(path: &Path) -> Command {
     cmd
 }
 
+// The comparison succeeded, but Cargo cannot establish the installed binary's commit.
+pub const PATH_INSTALLED_COMMIT_UNKNOWN: &str =
+    "Cargo does not record the installed commit for path installs";
+
 /// Check a local git repo for how far behind it is from its remote.
 fn check_local_git_repo(path: &Path) -> Verdict {
     let head = Command::new("git")
@@ -627,7 +633,7 @@ fn check_local_git_repo(path: &Path) -> Verdict {
         // Cargo's path install record has no commit. A checkout that has
         // caught up with upstream may still have an older binary installed.
         Some(0) => Verdict::Unknown {
-            reason: "Cargo does not record the installed commit for path installs",
+            reason: PATH_INSTALLED_COMMIT_UNKNOWN,
             dirty: Some(dirty),
         },
         Some(count) => Verdict::source(count, None, dirty),
@@ -880,10 +886,26 @@ mod tests {
     #[test]
     fn test_parse_crate_key_path_no_git() {
         let discovery = GlobalPackageDiscovery::new();
-        // A path outside a Git checkout is skipped.
-        let key = "fakecrate 0.1.0 (path+file:///nonexistent/path/fakecrate)";
-        let pkg = discovery.parse_crate_key(key, vec!["fakecrate".to_string()]);
-        assert!(pkg.is_none());
+        let temp = tempfile::tempdir_in(".").unwrap();
+        let absent = temp.path().canonicalize().unwrap().join("missing");
+        let url = Url::from_file_path(&absent).unwrap();
+        let key = format!("fakecrate 0.1.0 (path+{url})");
+        let pkg = discovery
+            .parse_crate_key(&key, vec!["fakecrate".to_string()])
+            .unwrap();
+        assert_eq!(
+            pkg.origin,
+            Origin::Path {
+                local_path: absent.clone()
+            }
+        );
+
+        let (worktrees, failures) = group_worktrees(vec![(pkg.name.clone(), absent)]);
+        assert!(worktrees.is_empty());
+        assert_eq!(
+            failures[&pkg.name].reason(),
+            Some("could not find local Git worktree")
+        );
     }
 
     #[test]
@@ -908,19 +930,27 @@ mod tests {
     fn test_parse_crates_toml() {
         let discovery = GlobalPackageDiscovery::new();
         let toml = r#"[v1]
-"bat 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)" = ["bat"]
+"bat unknown (registry+https://github.com/rust-lang/crates.io-index)" = ["bat"]
 "rtk 0.35.0 (git+https://github.com/rtk-ai/rtk#8a7106c8f2996ebc75b38a71c5f342f17811ce39)" = ["rtk"]
 "fakecrate 0.1.0 (path+file:///nonexistent/fakecrate)" = ["fakecrate"]
 "#;
         let packages = discovery.parse_crates_toml(toml).unwrap();
-        // Should have 2 packages (nonexistent path is skipped)
-        assert_eq!(packages.len(), 2);
+        assert_eq!(packages.len(), 3);
 
         let registry = packages.iter().find(|p| p.name == "bat").unwrap();
         assert_eq!(registry.origin, Origin::Registry);
+        assert!(registry.installed_version.is_none());
 
         let git = packages.iter().find(|p| p.name == "rtk").unwrap();
         assert!(matches!(git.origin, Origin::Git { .. }));
+    }
+
+    #[test]
+    fn crates_toml_requires_v1_table() {
+        let discovery = GlobalPackageDiscovery::new();
+        assert!(discovery.parse_crates_toml("[v2]\n").is_err());
+        assert!(discovery.parse_crates_toml("v1 = []").is_err());
+        assert!(discovery.parse_crates_toml("[v1]\n").unwrap().is_empty());
     }
 
     #[test]
