@@ -296,6 +296,63 @@ fn from_cell(check: &DependencyCheck) -> String {
         .unwrap_or_default()
 }
 
+/// Render the global registry rows that need attention.
+pub fn render_global_versions<'a, P: 'a>(
+    header: &str,
+    checks: impl IntoIterator<Item = &'a crate::global::GlobalCheck<P>>,
+    package: impl Fn(&P) -> (&str, Option<&crate::Version>),
+    show_colors: bool,
+) {
+    println!("{header}");
+    let mut rows = Vec::new();
+    for check in checks
+        .into_iter()
+        .filter(|check| check.verdict.needs_attention())
+    {
+        let (name, installed) = package(&check.package);
+        let installed = installed.map_or_else(|| "?".to_string(), ToString::to_string);
+        let target = check
+            .verdict
+            .target()
+            .map_or_else(String::new, ToString::to_string);
+        rows.push((name, installed, target, &check.verdict));
+    }
+    if rows.is_empty() {
+        println!("  All packages up to date.");
+        return;
+    }
+
+    let name_width = rows
+        .iter()
+        .map(|row| row.0.chars().count())
+        .max()
+        .unwrap_or(0);
+    let installed_width = rows
+        .iter()
+        .map(|row| row.1.chars().count())
+        .max()
+        .unwrap_or(0);
+    let target_width = rows
+        .iter()
+        .map(|row| row.2.chars().count())
+        .max()
+        .unwrap_or(0);
+    rows.sort_by_key(|row| row.0.to_lowercase());
+
+    let renderer = TableRenderer::new(show_colors);
+    for (name, installed, target, verdict) in rows {
+        if let Some(reason) = verdict.reason() {
+            println!("  {name:<name_width$}  could not check: {reason}");
+        } else {
+            let severity = renderer.format_severity(verdict.severity());
+            let row = format!(
+                "  {name:<name_width$}  {installed:>installed_width$} \u{2192} {target:<target_width$}  {severity}"
+            );
+            println!("{}", row.trim_end());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::TableRenderer;

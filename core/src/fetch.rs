@@ -1,0 +1,319 @@
+//! Shared HTTP and release selection policy for registry clients.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use crate::{PackageInfo, Version};
+
+/// Why a registry fetch failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchErrorKind {
+    /// The registry reported the package absent to this client.
+    NotFound,
+    /// 429: the registry rate-limited the request.
+    RateLimited,
+    /// 5xx: the registry is broken, the package may well exist.
+    ServerError,
+    /// Any other non-success status.
+    HttpStatus,
+    /// The request timed out.
+    Timeout,
+    /// The HTTP client could not be built or the request or body transfer failed.
+    Network,
+    /// The registry response could not be interpreted.
+    Parse,
+    /// The registry answered, but not one version string was usable.
+    NoUsableVersions,
+    /// Versions exist but all are prereleases and `--pre-release` is off.
+    NoStableVersions,
+    /// The worker task panicked or was cancelled.
+    TaskFailed,
+}
+
+impl FetchErrorKind {
+    /// Whether the registry reported the package absent to this client.
+    pub fn is_missing(self) -> bool {
+        matches!(self, Self::NotFound)
+    }
+
+    /// Stable machine-readable tag for the `--json` envelope.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::RateLimited => "rate_limited",
+            Self::ServerError => "server_error",
+            Self::HttpStatus => "http_status",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::Parse => "parse",
+            Self::NoUsableVersions => "no_usable_versions",
+            Self::NoStableVersions => "no_stable_versions",
+            Self::TaskFailed => "task_failed",
+        }
+    }
+}
+
+/// A classified fetch failure that always carries the package it belongs to.
+#[derive(Debug, Clone)]
+pub struct FetchError {
+    pub package: String,
+    /// The configured name of a non-default registry, when available.
+    pub registry: Option<String>,
+    pub kind: FetchErrorKind,
+    pub detail: String,
+}
+
+impl FetchError {
+    pub fn new(
+        package: impl Into<String>,
+        kind: FetchErrorKind,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            package: package.into(),
+            registry: None,
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// Attribute the failure to a non-default registry.
+    #[must_use]
+    pub fn in_registry(mut self, registry: &str) -> Self {
+        self.registry = Some(registry.to_string());
+        self
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail)
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+/// Classify errors from sending a request or consuming its response.
+pub fn classify_transport(err: &reqwest::Error) -> FetchErrorKind {
+    if err.is_timeout() {
+        FetchErrorKind::Timeout
+    } else if err.is_decode() {
+        FetchErrorKind::Parse
+    } else {
+        FetchErrorKind::Network
+    }
+}
+
+pub fn classify_status(
+    status: reqwest::StatusCode,
+    absent: &[reqwest::StatusCode],
+) -> FetchErrorKind {
+    if absent.contains(&status) {
+        FetchErrorKind::NotFound
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        FetchErrorKind::RateLimited
+    } else if status.is_server_error() {
+        FetchErrorKind::ServerError
+    } else {
+        FetchErrorKind::HttpStatus
+    }
+}
+
+/// Client policy for each registry endpoint.
+#[derive(Clone, Copy)]
+pub enum Registry {
+    CratesIo,
+    Sparse,
+    Npm,
+    PyPi,
+}
+
+impl Registry {
+    pub fn concurrency(self) -> usize {
+        match self {
+            Self::CratesIo => 5,
+            Self::Sparse => 1,
+            Self::Npm | Self::PyPi => 10,
+        }
+    }
+
+    pub fn client(self) -> FetchClient {
+        let version = env!("CARGO_PKG_VERSION");
+        let user_agent = match self {
+            Self::CratesIo | Self::Sparse => {
+                format!("cargo-check-updates/{version} (https://github.com/folknor/check-updates)")
+            }
+            Self::Npm => format!("node-check-updates/{version}"),
+            Self::PyPi => format!("python-check-updates/{version}"),
+        };
+        FetchClient(
+            reqwest::Client::builder()
+                .user_agent(user_agent)
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|error| error.without_url().to_string()),
+        )
+    }
+}
+
+/// Retains a construction failure for callers with infallible constructors.
+#[derive(Clone)]
+pub struct FetchClient(Result<reqwest::Client, String>);
+
+impl FetchClient {
+    pub fn get(&self, package: &str) -> Result<&reqwest::Client, FetchError> {
+        self.0.as_ref().map_err(|error| {
+            FetchError::new(
+                package,
+                FetchErrorKind::Network,
+                format!("Could not initialize registry HTTP client: {error}"),
+            )
+        })
+    }
+}
+
+/// An eligible registry release and its optional publication date.
+pub struct Release<'a> {
+    pub version: &'a str,
+    pub published_at: Option<&'a str>,
+}
+
+/// Select the highest eligible release and retain dates for installed prereleases.
+/// Callers supply the releases admitted by their endpoint's schema and metadata.
+/// The shared comparison parser accepts multiple ecosystems' version syntax, so
+/// it cannot validate the schema of a specific registry.
+/// An unreadable eligible release makes the latest version unproven.
+pub fn package_info<'a>(
+    name: &str,
+    response_name: String,
+    releases: impl IntoIterator<Item = Release<'a>>,
+    latest_tag: Option<&str>,
+    include_prerelease: bool,
+) -> Result<PackageInfo, FetchError> {
+    let mut versions: Vec<Version> = Vec::new();
+    let mut published_at = HashMap::new();
+    let mut unreadable = Vec::new();
+    for release in releases {
+        match release.version.parse::<Version>() {
+            Ok(version) => {
+                if let Some(date) = release.published_at {
+                    published_at.insert(version.original.clone(), date.to_string());
+                }
+                versions.push(version);
+            }
+            Err(_) => unreadable.push(release.version),
+        }
+    }
+    if versions.is_empty() {
+        return Err(FetchError::new(
+            name,
+            FetchErrorKind::NoUsableVersions,
+            format!(
+                "No usable versions for '{name}' ({} unreadable)",
+                unreadable.len()
+            ),
+        ));
+    }
+    if !unreadable.is_empty() {
+        unreadable.sort_unstable();
+        return Err(FetchError::new(
+            name,
+            FetchErrorKind::Parse,
+            format!(
+                "Latest version for '{name}' is unproven: {} unreadable release(s), including {:?}",
+                unreadable.len(),
+                &unreadable[..unreadable.len().min(3)]
+            ),
+        ));
+    }
+    let tagged_latest = latest_tag
+        .map(str::parse::<Version>)
+        .transpose()
+        .map_err(|error| {
+            FetchError::new(
+                name,
+                FetchErrorKind::Parse,
+                format!("Latest version for '{name}' is unproven: unreadable latest tag ({error})"),
+            )
+        })?
+        .filter(|version| include_prerelease || !version.is_prerelease());
+
+    versions.sort();
+    let latest_stable = versions
+        .iter()
+        .rfind(|version| !version.is_prerelease())
+        .cloned();
+    if !include_prerelease {
+        versions.retain(|version| !version.is_prerelease());
+    }
+    let latest = versions.last().cloned().ok_or_else(|| {
+        FetchError::new(
+            name,
+            FetchErrorKind::NoStableVersions,
+            format!(
+                "No stable versions found for '{name}' (use --pre-release to include pre-releases)"
+            ),
+        )
+    })?;
+    let latest = match tagged_latest {
+        Some(tag) => tag.max(latest),
+        None => latest,
+    };
+    Ok(PackageInfo {
+        name: response_name,
+        versions,
+        latest,
+        latest_stable,
+        published_at,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn absence_depends_on_the_endpoint() {
+        assert_eq!(
+            classify_status(StatusCode::NOT_FOUND, &[StatusCode::NOT_FOUND]),
+            FetchErrorKind::NotFound
+        );
+        assert_eq!(
+            classify_status(StatusCode::NOT_FOUND, &[]),
+            FetchErrorKind::HttpStatus
+        );
+        assert_eq!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS, &[]),
+            FetchErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_status(StatusCode::SERVICE_UNAVAILABLE, &[]),
+            FetchErrorKind::ServerError
+        );
+    }
+
+    #[test]
+    fn construction_failure_is_attributed_to_each_package() {
+        let client = FetchClient(Err("TLS initialization failed".to_string()));
+        for package in ["one", "two"] {
+            let error = client.get(package).expect_err("client failed to build");
+            assert_eq!(error.package, package);
+            assert_eq!(error.kind, FetchErrorKind::Network);
+            assert!(error.detail.contains("TLS initialization failed"));
+        }
+    }
+
+    #[test]
+    fn a_readable_release_cannot_prove_latest_if_another_is_unreadable() {
+        let releases = ["1.0.0", "not-a-version"].map(|version| Release {
+            version,
+            published_at: None,
+        });
+        let error = package_info("demo", "demo".to_string(), releases, None, false)
+            .expect_err("latest is unproven");
+        assert_eq!(error.kind, FetchErrorKind::Parse);
+        assert!(error.detail.contains("not-a-version"));
+    }
+}

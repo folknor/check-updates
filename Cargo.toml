@@ -36,6 +36,10 @@ toml = "1.1.2"
 # Dev dependencies
 tempfile = "3.25.0"
 
+# npm workspace patterns and bare selectors
+brace-expansion = "0.1.1"
+regex = "1"
+
 [workspace.lints.clippy]
 # Style: modern idiomatic Rust
 uninlined_format_args = "deny"

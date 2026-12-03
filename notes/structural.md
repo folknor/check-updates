@@ -189,25 +189,6 @@ next step differs for each.
 
 Reported by: registries.
 
-## STR-013 - Replace the three `GlobalCheck` structs with one verdict
-
-`has_update`, `check_failed` and an optional or placeholder latest allow impossible states; a ccu test builds a failed check that has an update. Source
-installs represent "not determined" four ways, translated in six arms in `main.rs`. `installed_version: Version` cannot say "installed, version unreadable".
-
-**Move:** a `core` verdict: current, outdated (target, latest and severity together), source drift, not checked, unknown. One serializer, one answer to
-"does this need attention", and one input for commands. `Installed` does not fit here, because `Declared` means nothing.
-
-Reported by: version-model, registries, global.
-
-## STR-014 - Give each globally installed package an origin that carries its data
-
-- ccu has `source` with loose `git_url`, `git_hash` and `local_path`.
-- pcu has `python_version: Option<String>`, set only for pip; two sites fall back to `"unknown"`, which could produce `pythonunknown -m pip`.
-
-**Move:** an `Origin` enum per tool. Only a registry origin can reach a registry client.
-
-Reported by: global.
-
 ## STR-015 - Type upgrade commands, and put them in JSON
 
 ccu returns `Vec<String>`, including things that are not commands; pcu has `UpgradeCommand`. No tool includes commands in its JSON.
@@ -366,6 +347,6 @@ Reported by: installed, version-model, manifests, registries, write-back, global
 
 ## STR-034 - ccu's detector parses each manifest twice
 
-`ccu/src/detector.rs` parses manifests for discovery and again for workspace-root selection. The parsed snapshot is shared only downstream of detection.
+`ccu/src/detector.rs` offers `detect_with_workspace_root()`, which shares one parse between discovery and workspace-root selection, but `ccu/src/main.rs` still calls `detect()` and `workspace_root()` separately. The dependency parser also loads its own snapshot of the same files.
 
 Reported by: a wave fixer, while consolidating `[workspace.dependencies]` parsing.

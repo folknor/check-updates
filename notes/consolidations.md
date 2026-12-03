@@ -212,57 +212,13 @@ matcher that supports braces.
 
 Reported by: manifests.
 
-## CON-013 - What does a registry answer say?
+## CON-015 - The `ccu -g` GitHub client bypasses the shared fetch layer
 
-`CratesIoClient::build_package_info`, `parse_index_file`, `NpmClient::build_package_info` and
-`PyPiClient::build_package_info` each decide it:
+The registry clients build their HTTP client, timeout, user agent and error classification through `core/src/fetch.rs`.
+The GitHub client in `ccu/src/global.rs` still has its own 10s timeout, a hard-coded `0.1.0` user agent, a fallback to a
+bare client with no timeout, and no failure classification.
 
-| Question | crates.io | sparse index | npm | PyPI |
-|---|---|---|---|---|
-| Unreadable version | drop, warn | fail the lookup | drop, warn | drop, warn |
-| Only pre-releases exist | `NoStableVersions` | `NoUsableVersions`, no hint | `NoStableVersions` | `NoStableVersions` |
-| Withdrawn release | excluded | excluded | deprecated, included | excluded if every file is yanked |
-| Date of an installed pre-release, no `-p` | kept | none | lost | kept |
-| Answer names the package asked for | unchecked | verified | unchecked | unchecked |
-| `latest` | last of list | last of list | max of list and tag | last of list |
-
-**Owner:** one constructor in `core` that clients feed releases with facts attached. The ecosystem says whether a string is
-a legal release; a legal one that `Version` cannot read must make `latest` unproven.
-
-Reported by: version-model, registries, orchestration.
-
-## CON-014 - Why did this request fail?
-
-`FetchErrorKind`, `FetchError`, `classify_status`, `classify_transport`, `is_missing` and `as_str` exist in three copies; the
-JSON tags are a machine contract held together by copying. A fourth classifier in ccu's `registry.rs` disagrees:
-
-| Event | API clients | `registry.rs` |
-|---|---|---|
-| 429 | `RateLimited` | `HttpStatus` |
-| 401 / 403 | `HttpStatus`, a failure | not checked: requires authentication |
-| 5xx on `config.json` | n/a | `HttpStatus`, though `ServerError` for a crate |
-| Timeout on `config.json` | n/a | `Network` |
-| Timeout reading the body | `Parse` | `Network`, or `HttpStatus` on `config.json` |
-| `config.json` is not valid JSON | n/a | `HttpStatus`, with status 200 |
-
-GitHub checks in `ccu -g` keep no reason at all. `is_transient` is called only by tests, and JSON does not expose it.
-
-**Owner:** one `FetchError` and classifier. Clients supply only which statuses mean "absent". Version-model, global and
-orchestration put it in `core`; registries puts the failure types in `core` and the classifier in a new fetch crate.
-
-Reported by: version-model, registries, global, orchestration.
-
-## CON-015 - How long do we wait, as whom, and how many at once?
-
-| | Timeout | User agent | Parallel |
-|---|---|---|---|
-| crates.io | 30s | hard-coded `0.1.0` | 5 |
-| sparse | 30s | no version | 1 |
-| npm | none | none | 10 |
-| PyPI | 30s | hard-coded `0.1.0` | 10 |
-| GitHub (`ccu -g`) | 10s | hard-coded `0.1.0` | 5 |
-
-**Owner:** one fetch layer.
+**Owner:** `core/src/fetch.rs`.
 
 Reported by: registries.
 

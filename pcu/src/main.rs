@@ -1,4 +1,5 @@
 use anyhow::Result;
+use check_updates_core::global::Verdict;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
@@ -284,9 +285,12 @@ async fn run_global_mode(args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    // 2. Query PyPI for latest versions
+    // These discovery sources identify the package manager. A uv, pipx, or
+    // pip manager record alone cannot establish the package's original index.
+    // Keep the existing PyPI name lookup for these records.
     let package_names: Vec<String> = packages
         .iter()
+        .filter(|package| package.installed_version.is_some())
         .map(|p| p.name.clone())
         .collect::<HashSet<_>>()
         .into_iter()
@@ -309,48 +313,17 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     let package_infos = result.packages;
     let fetch_failures = result.failures;
 
-    // 3. Build check results
-    let mut checks: Vec<GlobalCheck> = Vec::new();
-
-    for package in packages {
-        let Some(info) = package_infos.get(&package.name) else {
-            // The PyPI lookup failed for this package. It used to be dropped
-            // here, so it was absent from the table and from the JSON `checks`
-            // array, surviving only as free text in `errors`. Keep
-            // the row and mark it: `latest` is a placeholder, not a claim.
-            let installed = package.installed_version.clone();
-            checks.push(GlobalCheck {
-                package,
-                latest: installed,
-                has_update: false,
-                check_failed: true,
-            });
-            continue;
-        };
-
-        // `-m` in global mode retargets the row to the newest release sharing
-        // the installed major. `-f` is documented as "force update all to
-        // absolute latest", so it takes precedence - previously `-m` was
-        // tested first and `-g -mf` silently ignored `-f`.
-        let target = if args.minor && !args.force {
-            info.versions
-                .iter()
-                .filter(|v| v.major == package.installed_version.major)
-                .max()
-                .cloned()
-                .unwrap_or_else(|| package.installed_version.clone())
-        } else {
-            info.latest.clone()
-        };
-        let has_update = target > package.installed_version;
-
-        checks.push(GlobalCheck {
-            package,
-            latest: target,
-            has_update,
-            check_failed: false,
-        });
-    }
+    let checks: Vec<GlobalCheck> = packages
+        .into_iter()
+        .map(|package| {
+            let verdict = Verdict::registry(
+                package.installed_version.as_ref(),
+                package_infos.get(&package.name),
+                args.minor && !args.force,
+            );
+            GlobalCheck { package, verdict }
+        })
+        .collect();
 
     // 4. Display results (renderer shows "All packages up to date." per section if needed)
     if args.json {
@@ -397,26 +370,6 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     if !fetch_failures.is_empty() {
         println!();
         print_fetch_failures(&fetch_failures);
-    }
-
-    // The table only renders rows with an update, so packages whose lookup
-    // failed would otherwise leave no trace on the human path either.
-    let unchecked: Vec<&str> = checks
-        .iter()
-        .filter(|c| c.check_failed)
-        .map(|c| c.package.name.as_str())
-        .collect();
-    if !unchecked.is_empty() {
-        println!();
-        println!(
-            "{}",
-            format!(
-                "Could not check {} package(s): {}",
-                unchecked.len(),
-                unchecked.join(", ")
-            )
-            .dimmed()
-        );
     }
 
     print_tool_errors(&tool_errors);

@@ -1,128 +1,16 @@
 use anyhow::Result;
-use check_updates_core::{PackageInfo, Version};
+use check_updates_core::PackageInfo;
+use check_updates_core::fetch::{
+    FetchClient, Registry, Release, classify_status, classify_transport, package_info,
+};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
-/// Why a registry fetch failed.
-///
-/// Every failure used to collapse into one opaque string that
-/// `main.rs` printed under "Crates not found on crates.io:". A rate-limited
-/// or offline run therefore told the user their crates do not exist. Callers
-/// classify with [`FetchErrorKind`] instead of reading the message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FetchErrorKind {
-    /// The registry answered 404: the crate genuinely is not there.
-    NotFound,
-    /// 429, or 403 with a rate-limit body: back off and retry later.
-    RateLimited,
-    /// 5xx: the registry is broken, the crate may well exist.
-    ServerError,
-    /// Any other non-success status.
-    HttpStatus,
-    /// The request timed out.
-    Timeout,
-    /// Connection / DNS / TLS failure: no answer at all.
-    Network,
-    /// A response arrived but was not the JSON we expect.
-    Parse,
-    /// The registry answered, but not one version string was usable.
-    NoUsableVersions,
-    /// Versions exist but all are prereleases and `--pre-release` is off.
-    NoStableVersions,
-    /// The worker task panicked or was cancelled.
-    TaskFailed,
-}
-
-impl FetchErrorKind {
-    /// True only for the one kind that means "this crate does not exist".
-    /// Everything else is a failure to check, not a verdict on the crate.
-    pub fn is_missing(self) -> bool {
-        matches!(self, Self::NotFound)
-    }
-
-    /// Stable machine-readable tag for the `--json` envelope.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NotFound => "not_found",
-            Self::RateLimited => "rate_limited",
-            Self::ServerError => "server_error",
-            Self::HttpStatus => "http_status",
-            Self::Timeout => "timeout",
-            Self::Network => "network",
-            Self::Parse => "parse",
-            Self::NoUsableVersions => "no_usable_versions",
-            Self::NoStableVersions => "no_stable_versions",
-            Self::TaskFailed => "task_failed",
-        }
-    }
-}
-
-/// A classified fetch failure that always carries the package it belongs to.
-#[derive(Debug, Clone)]
-pub struct FetchError {
-    pub package: String,
-    /// The non-default registry the lookup went to; `None` for crates.io.
-    pub registry: Option<String>,
-    pub kind: FetchErrorKind,
-    pub detail: String,
-}
-
-impl FetchError {
-    pub fn new(
-        package: impl Into<String>,
-        kind: FetchErrorKind,
-        detail: impl Into<String>,
-    ) -> Self {
-        Self {
-            package: package.into(),
-            registry: None,
-            kind,
-            detail: detail.into(),
-        }
-    }
-
-    /// Attribute the failure to a non-default registry.
-    #[must_use]
-    pub fn in_registry(mut self, registry: &str) -> Self {
-        self.registry = Some(registry.to_string());
-        self
-    }
-}
-
-impl std::fmt::Display for FetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.detail)
-    }
-}
-
-impl std::error::Error for FetchError {}
-
-/// Map a transport-level reqwest error onto a kind.
-fn classify_transport(err: &reqwest::Error) -> FetchErrorKind {
-    if err.is_timeout() {
-        FetchErrorKind::Timeout
-    } else if err.is_decode() {
-        FetchErrorKind::Parse
-    } else {
-        FetchErrorKind::Network
-    }
-}
-
-fn classify_status(status: reqwest::StatusCode) -> FetchErrorKind {
-    if status == reqwest::StatusCode::NOT_FOUND {
-        FetchErrorKind::NotFound
-    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        FetchErrorKind::RateLimited
-    } else if status.is_server_error() {
-        FetchErrorKind::ServerError
-    } else {
-        FetchErrorKind::HttpStatus
-    }
-}
+pub use check_updates_core::fetch::{FetchError, FetchErrorKind};
 
 #[derive(Debug, Deserialize)]
 struct CrateVersion {
@@ -134,7 +22,7 @@ struct CrateVersion {
 
 /// Client for querying crates.io API
 pub struct CratesIoClient {
-    client: reqwest::Client,
+    client: FetchClient,
     base_url: String,
     include_prerelease: bool,
 }
@@ -155,14 +43,7 @@ struct CrateInfo {
 impl CratesIoClient {
     pub fn new(include_prerelease: bool) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                // crates.io requires a user-agent with contact info
-                .user_agent(
-                    "cargo-check-updates/0.1.0 (https://github.com/folknor/cargo-check-updates)",
-                )
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: Registry::CratesIo.client(),
             base_url: "https://crates.io/api/v1/crates".to_string(),
             include_prerelease,
         }
@@ -184,17 +65,17 @@ impl CratesIoClient {
     pub async fn get_package(&self, name: &str) -> std::result::Result<PackageInfo, FetchError> {
         let url = format!("{}/{}", self.base_url, name);
 
-        let response = self.client.get(&url).send().await.map_err(|e| {
+        let response = self.client.get(name)?.get(&url).send().await.map_err(|e| {
             FetchError::new(
                 name,
                 classify_transport(&e),
-                format!("Failed to fetch crate '{name}': {e}"),
+                format!("Failed to fetch crate '{name}': {}", e.without_url()),
             )
         })?;
 
         let status = response.status();
         if !status.is_success() {
-            let kind = classify_status(status);
+            let kind = classify_status(status, &[StatusCode::NOT_FOUND]);
             let detail = match kind {
                 FetchErrorKind::NotFound => format!("Crate '{name}' not found on crates.io"),
                 FetchErrorKind::RateLimited => {
@@ -208,8 +89,11 @@ impl CratesIoClient {
         let crate_data: CrateResponse = response.json().await.map_err(|e| {
             FetchError::new(
                 name,
-                FetchErrorKind::Parse,
-                format!("Failed to parse JSON response for '{name}': {e}"),
+                classify_transport(&e),
+                format!(
+                    "Failed to read JSON response for '{name}': {}",
+                    e.without_url()
+                ),
             )
         })?;
 
@@ -223,91 +107,28 @@ impl CratesIoClient {
         name: &str,
         crate_data: CrateResponse,
     ) -> std::result::Result<PackageInfo, FetchError> {
-        // Parse all versions, skipping yanked ones. Track publish dates by
-        // the version's `original` string so the resolver can attach them
-        // to DependencyCheck.
-        let mut all_versions: Vec<Version> = Vec::new();
-        let mut published_at: HashMap<String, String> = HashMap::new();
-        let mut unparsed: Vec<String> = Vec::new();
-        for version in &crate_data.versions {
-            if version.yanked {
-                continue;
-            }
-
-            match Version::from_str(&version.num) {
-                Ok(v) => {
-                    if let Some(date) = &version.created_at {
-                        published_at.insert(v.original.clone(), date.clone());
-                    }
-                    all_versions.push(v);
-                }
-                // core::Version::from_str is strict since wave 1, so a
-                // registry string we cannot read is dropped here. Count it
-                // rather than swallowing it silently.
-                Err(_) => unparsed.push(version.num.clone()),
-            }
-        }
-        warn_unparsed(name, &unparsed);
-
-        if all_versions.is_empty() {
+        let response_name = crate_data.crate_info.name;
+        if !response_name
+            .replace('_', "-")
+            .eq_ignore_ascii_case(&name.replace('_', "-"))
+        {
             return Err(FetchError::new(
                 name,
-                FetchErrorKind::NoUsableVersions,
+                FetchErrorKind::Parse,
                 format!(
-                    "No usable versions for crate '{name}' ({} unreadable, {} yanked or absent)",
-                    unparsed.len(),
-                    crate_data.versions.len() - unparsed.len()
+                    "crates.io returned metadata for '{response_name}' when asked for '{name}'"
                 ),
             ));
         }
-
-        // Sort versions in ascending order
-        all_versions.sort();
-
-        // Filter versions based on prerelease setting
-        let filtered_versions: Vec<Version> = if self.include_prerelease {
-            all_versions.clone()
-        } else {
-            all_versions
-                .iter()
-                .filter(|v| !v.is_prerelease())
-                .cloned()
-                .collect()
-        };
-
-        if filtered_versions.is_empty() {
-            return Err(FetchError::new(
-                name,
-                FetchErrorKind::NoStableVersions,
-                format!(
-                    "No stable versions found for crate '{name}' (use --pre-release to include pre-releases)"
-                ),
-            ));
-        }
-
-        // `filtered_versions` is `all_versions` when prereleases are included,
-        // so its last element is the right target in both modes.
-        let latest = filtered_versions
-            .last()
-            .ok_or_else(|| {
-                FetchError::new(
-                    name,
-                    FetchErrorKind::NoUsableVersions,
-                    format!("No versions found for crate '{name}'"),
-                )
-            })?
-            .clone();
-
-        // Get latest stable version (always filter out prereleases)
-        let latest_stable = all_versions.iter().rfind(|v| !v.is_prerelease()).cloned();
-
-        Ok(PackageInfo {
-            name: crate_data.crate_info.name,
-            versions: filtered_versions,
-            latest,
-            latest_stable,
-            published_at,
-        })
+        let releases = crate_data
+            .versions
+            .iter()
+            .filter(|release| !release.yanked)
+            .map(|release| Release {
+                version: &release.num,
+                published_at: release.created_at.as_deref(),
+            });
+        package_info(name, response_name, releases, None, self.include_prerelease)
     }
 
     /// Fetch multiple packages concurrently
@@ -321,7 +142,7 @@ impl CratesIoClient {
 
         // Limit concurrent requests to avoid overwhelming the server
         // crates.io has rate limits, so be conservative
-        let semaphore = Arc::new(Semaphore::new(5));
+        let semaphore = Arc::new(Semaphore::new(Registry::CratesIo.concurrency()));
         // Completions arrive out of order under the semaphore, so
         // the spawn index is not a completion count. Count completions.
         let completed = Arc::new(AtomicUsize::new(0));
@@ -379,29 +200,6 @@ impl CratesIoClient {
         // more than an aborted run does.
         Ok(GetPackagesResult { packages, failures })
     }
-}
-
-/// Emit a one-line summary of registry version strings we could not read.
-fn warn_unparsed(name: &str, unparsed: &[String]) {
-    if unparsed.is_empty() {
-        return;
-    }
-    let shown: Vec<&str> = unparsed.iter().take(3).map(String::as_str).collect();
-    let more = unparsed.len().saturating_sub(shown.len());
-    let suffix = if more > 0 {
-        format!(" (and {more} more)")
-    } else {
-        String::new()
-    };
-    eprintln!(
-        "warning: {}: {} version{} from crates.io could not be parsed and {} skipped: {}{}",
-        name,
-        unparsed.len(),
-        if unparsed.len() == 1 { "" } else { "s" },
-        if unparsed.len() == 1 { "was" } else { "were" },
-        shown.join(", "),
-        suffix
-    );
 }
 
 /// Result of fetching multiple packages
@@ -529,19 +327,19 @@ mod tests {
     #[test]
     fn status_classification_separates_missing_from_transient() {
         assert_eq!(
-            classify_status(reqwest::StatusCode::NOT_FOUND),
+            classify_status(StatusCode::NOT_FOUND, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::NotFound
         );
         assert_eq!(
-            classify_status(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            classify_status(StatusCode::TOO_MANY_REQUESTS, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::RateLimited
         );
         assert_eq!(
-            classify_status(reqwest::StatusCode::BAD_GATEWAY),
+            classify_status(StatusCode::BAD_GATEWAY, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::ServerError
         );
         assert_eq!(
-            classify_status(reqwest::StatusCode::UNAUTHORIZED),
+            classify_status(StatusCode::UNAUTHORIZED, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::HttpStatus
         );
     }

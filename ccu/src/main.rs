@@ -1,7 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +10,7 @@ use ccu::cli::Args;
 use ccu::cratesio::{CratesIoClient, FetchError};
 use ccu::detector::ProjectDetector;
 use ccu::global::{
-    GlobalCheck, GlobalPackageDiscovery, GlobalSource, check_git_updates, check_path_updates,
+    GlobalCheck, GlobalPackageDiscovery, Origin, check_git_updates, check_path_updates,
     generate_upgrade_commands,
 };
 use ccu::output::GlobalTableRenderer;
@@ -22,21 +21,13 @@ use ccu::parsers::{
 };
 use ccu::registry::{CargoConfig, RegistryCheck, RegistryId, SparseClient};
 use ccu::updater::FileUpdater;
+use check_updates_core::global::Verdict;
 use check_updates_core::{
-    Dependency, DependencyCheck, DependencyResolver, Installed, TableRenderer, UpdateSeverity,
-    progress_bar,
+    Dependency, DependencyCheck, DependencyResolver, Installed, TableRenderer, progress_bar,
 };
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "ccu";
-
-/// Wraps a GlobalCheck so JSON output includes the computed severity.
-#[derive(Serialize)]
-struct GlobalCheckJson<'a> {
-    #[serde(flatten)]
-    inner: &'a GlobalCheck,
-    severity: Option<UpdateSeverity>,
-}
 
 /// One JSON object per failed registry lookup. `kind` is the stable tag from
 /// `FetchErrorKind::as_str`, so a consumer can tell `not_found` from
@@ -378,18 +369,11 @@ fn emit_json_project(
 }
 
 fn emit_json_global(checks: &[GlobalCheck], errors: &[FetchError]) -> Result<()> {
-    let with_severity: Vec<GlobalCheckJson<'_>> = checks
-        .iter()
-        .map(|c| GlobalCheckJson {
-            inner: c,
-            severity: c.update_severity(),
-        })
-        .collect();
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "mode": "global",
-        "checks": with_severity,
+        "checks": checks,
         "errors": errors_to_json(errors),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -429,12 +413,12 @@ async fn run_global_mode(args: &Args) -> Result<()> {
 
     let registry_names: Vec<String> = packages
         .iter()
-        .filter(|p| p.source == GlobalSource::Registry)
+        .filter(|p| matches!(p.origin, Origin::Registry) && p.installed_version.is_some())
         .map(|p| p.name.clone())
         .collect();
     let git_count = packages
         .iter()
-        .filter(|p| p.source == GlobalSource::Git)
+        .filter(|p| matches!(p.origin, Origin::Git { .. }))
         .count();
 
     // 2. Check path repos (local git fetch), query crates.io, and check git repos concurrently
@@ -478,93 +462,27 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     let package_infos = cratesio_result.packages;
     let fetch_failures = cratesio_result.failures;
 
-    // 3. Build checks
-    let mut checks: Vec<GlobalCheck> = Vec::new();
-
-    for pkg in &packages {
-        match pkg.source {
-            GlobalSource::Registry => {
-                if let Some(info) = package_infos.get(&pkg.name) {
-                    let has_update = info.latest > pkg.installed_version;
-                    checks.push(GlobalCheck {
-                        package: pkg.clone(),
-                        latest_version: Some(info.latest.clone()),
-                        latest_hash: None,
-                        commits_behind: None,
-                        has_dirty_changes: false,
-                        has_update,
-                        // crates.io answered for this name, so the comparison is real.
-                        check_failed: false,
-                    });
-                } else {
-                    // crates.io never answered. The git and path arms below
-                    // already keep a `check_failed` row for this case; a
-                    // registry crate used to vanish from the table and the
-                    // JSON `checks` array instead, which reads as "fine".
-                    checks.push(GlobalCheck {
-                        package: pkg.clone(),
-                        latest_version: None,
-                        latest_hash: None,
-                        commits_behind: None,
-                        has_dirty_changes: false,
-                        has_update: false,
-                        check_failed: true,
-                    });
-                }
-            }
-            GlobalSource::Git => {
-                if let Some(status) = git_statuses.get(&pkg.name) {
-                    let has_update = status.commits_behind > 0;
-                    checks.push(GlobalCheck {
-                        package: pkg.clone(),
-                        latest_version: None,
-                        latest_hash: Some(status.latest_hash.clone()),
-                        commits_behind: Some(status.commits_behind),
-                        has_dirty_changes: false,
-                        has_update,
-                        check_failed: status.unknown,
-                    });
-                } else {
-                    // No entry at all means the check never ran (missing url or
-                    // hash). Report "unknown", never "up to date".
-                    checks.push(GlobalCheck {
-                        package: pkg.clone(),
-                        latest_version: None,
-                        latest_hash: None,
-                        commits_behind: None,
-                        has_dirty_changes: false,
-                        has_update: false,
-                        check_failed: true,
-                    });
-                }
-            }
-            GlobalSource::Path => {
-                if let Some(status) = path_statuses.get(&pkg.name) {
-                    let has_update = status.commits_behind > 0;
-                    checks.push(GlobalCheck {
-                        package: pkg.clone(),
-                        latest_version: None,
-                        latest_hash: None,
-                        commits_behind: Some(status.commits_behind),
-                        has_dirty_changes: status.has_dirty_changes,
-                        has_update,
-                        check_failed: status.unknown,
-                    });
-                } else {
-                    // The local repo was never interrogated, so we know nothing.
-                    checks.push(GlobalCheck {
-                        package: pkg.clone(),
-                        latest_version: None,
-                        latest_hash: None,
-                        commits_behind: None,
-                        has_dirty_changes: false,
-                        has_update: false,
-                        check_failed: true,
-                    });
-                }
-            }
-        }
-    }
+    let checks: Vec<GlobalCheck> = packages
+        .into_iter()
+        .map(|package| {
+            let verdict = match &package.origin {
+                Origin::Registry => Verdict::registry(
+                    package.installed_version.as_ref(),
+                    package_infos.get(&package.name),
+                    false,
+                ),
+                Origin::Git { .. } => git_statuses
+                    .get(&package.name)
+                    .cloned()
+                    .unwrap_or_else(|| Verdict::unknown("git check did not complete")),
+                Origin::Path { .. } => path_statuses
+                    .get(&package.name)
+                    .cloned()
+                    .unwrap_or_else(|| Verdict::unknown("path check did not complete")),
+            };
+            GlobalCheck { package, verdict }
+        })
+        .collect();
 
     // 4. Render results
     if args.json {

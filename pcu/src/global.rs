@@ -1,7 +1,7 @@
 use anyhow::Result;
-use check_updates_core::{DependencyResolver, UpdateSeverity, Version};
+use check_updates_core::Version;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -9,19 +9,19 @@ use std::str::FromStr;
 
 /// Source of a globally installed package
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GlobalSource {
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum Origin {
     Uv,
     Pipx,
-    PipUser,
+    PipUser { python_version: String },
 }
 
-impl std::fmt::Display for GlobalSource {
+impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            GlobalSource::Uv => write!(f, "uv"),
-            GlobalSource::Pipx => write!(f, "pipx"),
-            GlobalSource::PipUser => write!(f, "pip"),
+            Origin::Uv => write!(f, "uv"),
+            Origin::Pipx => write!(f, "pipx"),
+            Origin::PipUser { .. } => write!(f, "pip"),
         }
     }
 }
@@ -30,45 +30,12 @@ impl std::fmt::Display for GlobalSource {
 #[derive(Debug, Clone, Serialize)]
 pub struct GlobalPackage {
     pub name: String,
-    pub installed_version: Version,
-    pub source: GlobalSource,
-    /// Python version (only set for pip --user packages)
-    pub python_version: Option<String>,
+    pub installed_version: Option<Version>,
+    #[serde(flatten)]
+    pub origin: Origin,
 }
 
-/// Result of checking a global package
-#[derive(Debug, Clone, Serialize)]
-pub struct GlobalCheck {
-    pub package: GlobalPackage,
-    pub latest: Version,
-    pub has_update: bool,
-    /// True when the registry lookup for this package failed, so `latest` is a
-    /// placeholder (the installed version) rather than a fact. Consumers of the
-    /// `--json` envelope must not read `has_update: false` on such a row as
-    /// "up to date"; they must check this flag first.
-    pub check_failed: bool,
-}
-
-impl GlobalCheck {
-    /// Get update severity for coloring
-    ///
-    /// Delegates to [`DependencyResolver::calculate_severity`], which holds the
-    /// one definition of this classification. The copy that used to live here
-    /// compared major, minor and patch independently, so every move that is
-    /// newer without changing the triple - leaving a pre-release, gaining a
-    /// post-release, a fourth release segment, a local segment - came back
-    /// `None` on a row whose `has_update` was already `true`, printing a blank
-    /// severity column for a real update.
-    pub fn update_severity(&self) -> Option<UpdateSeverity> {
-        if !self.has_update || self.check_failed {
-            return None;
-        }
-        DependencyResolver::calculate_severity(
-            Some(&self.package.installed_version),
-            Some(&self.latest),
-        )
-    }
-}
+pub type GlobalCheck = check_updates_core::global::GlobalCheck<GlobalPackage>;
 
 /// What a single discovery source produced
 ///
@@ -189,14 +156,11 @@ impl GlobalPackageDiscovery {
                 let name = parts[0].to_string();
                 let version_str = parts[1].trim_start_matches('v');
 
-                if let Ok(version) = Version::from_str(version_str) {
-                    packages.push(GlobalPackage {
-                        name,
-                        installed_version: version,
-                        source: GlobalSource::Uv,
-                        python_version: None,
-                    });
-                }
+                packages.push(GlobalPackage {
+                    name,
+                    installed_version: Version::from_str(version_str).ok(),
+                    origin: Origin::Uv,
+                });
             }
         }
 
@@ -240,18 +204,15 @@ impl GlobalPackageDiscovery {
 
         if let Some(venvs) = data.get("venvs").and_then(|v| v.as_object()) {
             for (name, venv_data) in venvs {
-                if let Some(version_str) = venv_data
+                let installed_version = venv_data
                     .pointer("/metadata/main_package/package_version")
-                    .and_then(|v| v.as_str())
-                    && let Ok(version) = Version::from_str(version_str)
-                {
-                    packages.push(GlobalPackage {
-                        name: name.clone(),
-                        installed_version: version,
-                        source: GlobalSource::Pipx,
-                        python_version: None,
-                    });
-                }
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|version| Version::from_str(version).ok());
+                packages.push(GlobalPackage {
+                    name: name.clone(),
+                    installed_version,
+                    origin: Origin::Pipx,
+                });
             }
         }
 
@@ -280,8 +241,7 @@ impl GlobalPackageDiscovery {
                     packages.push(GlobalPackage {
                         name,
                         installed_version: version,
-                        source: GlobalSource::Pipx,
-                        python_version: None,
+                        origin: Origin::Pipx,
                     });
                 }
             }
@@ -290,8 +250,12 @@ impl GlobalPackageDiscovery {
         Ok(packages)
     }
 
-    /// Get version of a pipx package by reading its dist-info
-    fn get_pipx_package_version(&self, venv_path: &Path, package_name: &str) -> Option<Version> {
+    /// Outer None means there was no matching installation metadata.
+    fn get_pipx_package_version(
+        &self,
+        venv_path: &Path,
+        package_name: &str,
+    ) -> Option<Option<Version>> {
         // Look in the venv's site-packages for the dist-info
         let site_packages = venv_path.join("lib");
 
@@ -413,8 +377,9 @@ impl GlobalPackageDiscovery {
                     packages.push(GlobalPackage {
                         name: pkg_name,
                         installed_version: version,
-                        source: GlobalSource::PipUser,
-                        python_version: Some(python_version.to_string()),
+                        origin: Origin::PipUser {
+                            python_version: python_version.to_string(),
+                        },
                     });
                 }
             }
@@ -425,7 +390,7 @@ impl GlobalPackageDiscovery {
 
     /// Parse a dist-info directory name to extract package name and version
     /// Format: "package_name-1.2.3.dist-info"
-    fn parse_dist_info_name(&self, name: &str) -> Option<(String, Version)> {
+    fn parse_dist_info_name(&self, name: &str) -> Option<(String, Option<Version>)> {
         let without_suffix = name.strip_suffix(".dist-info")?;
 
         // Find the last hyphen that separates name from version
@@ -449,22 +414,9 @@ impl GlobalPackageDiscovery {
         let pkg_name = &without_suffix[..idx];
         let version_str = &without_suffix[idx + 1..];
 
-        let version = Version::from_str(version_str).ok()?;
+        let version = Version::from_str(version_str).ok();
         Some((pkg_name.to_string(), version))
     }
-}
-
-/// Group checks by source for upgrade command generation
-pub fn group_by_source(checks: &[GlobalCheck]) -> HashMap<GlobalSource, Vec<&GlobalCheck>> {
-    checks
-        .iter()
-        .filter(|c| c.has_update)
-        .fold(HashMap::new(), |mut acc, check| {
-            acc.entry(check.package.source.clone())
-                .or_insert_with(Vec::new)
-                .push(check);
-            acc
-        })
 }
 
 /// Check if a Python version is available on the system
@@ -497,48 +449,41 @@ pub enum UpgradeCommand {
 
 /// Generate upgrade commands for each source
 pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> {
-    let updates_by_source = group_by_source(checks);
     let mut commands = Vec::new();
+    let mut uv = false;
+    let mut pipx = false;
+    let mut by_python: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 
-    if updates_by_source.contains_key(&GlobalSource::Uv) {
-        commands.push(UpgradeCommand::Command("uv tool upgrade --all".to_string()));
+    for check in checks.iter().filter(|check| check.verdict.can_upgrade()) {
+        match &check.package.origin {
+            Origin::Uv => uv = true,
+            Origin::Pipx => pipx = true,
+            Origin::PipUser { python_version } => by_python
+                .entry(python_version)
+                .or_default()
+                .push(check.package.name.as_str()),
+        }
     }
 
-    if updates_by_source.contains_key(&GlobalSource::Pipx) {
+    if uv {
+        commands.push(UpgradeCommand::Command("uv tool upgrade --all".to_string()));
+    }
+    if pipx {
         commands.push(UpgradeCommand::Command("pipx upgrade-all".to_string()));
     }
 
-    if let Some(pip_updates) = updates_by_source.get(&GlobalSource::PipUser) {
-        // Group pip packages by Python version
-        let mut by_python: std::collections::BTreeMap<String, Vec<&str>> =
-            std::collections::BTreeMap::new();
-
-        for check in pip_updates {
-            let py_version = check
-                .package
-                .python_version
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string());
-            by_python
-                .entry(py_version)
-                .or_default()
-                .push(check.package.name.as_str());
-        }
-
-        // Generate a command for each Python version
-        for (py_version, package_names) in by_python {
-            if is_python_available(&py_version) {
-                commands.push(UpgradeCommand::Command(format!(
-                    "python{} -m pip install --user --upgrade {}",
-                    py_version,
-                    package_names.join(" ")
-                )));
-            } else {
-                let path = get_pip_user_path(&py_version);
-                commands.push(UpgradeCommand::Comment(format!(
-                    "Python {py_version} is no longer installed. Consider removing {path} if nothing uses it."
-                )));
-            }
+    // Generate a command for each Python version
+    for (py_version, package_names) in by_python {
+        if is_python_available(py_version) {
+            commands.push(UpgradeCommand::Command(format!(
+                "python{py_version} -m pip install --user --upgrade {}",
+                package_names.join(" ")
+            )));
+        } else {
+            let path = get_pip_user_path(py_version);
+            commands.push(UpgradeCommand::Comment(format!(
+                "Python {py_version} is no longer installed. Consider removing {path} if nothing uses it."
+            )));
         }
     }
 
@@ -549,6 +494,7 @@ pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use check_updates_core::global::Verdict;
 
     #[test]
     fn test_parse_uv_tool_list() {
@@ -561,10 +507,16 @@ ty v0.0.5
         let packages = discovery.parse_uv_tool_list(output).unwrap();
         assert_eq!(packages.len(), 2);
         assert_eq!(packages[0].name, "ruff");
-        assert_eq!(packages[0].installed_version.to_string(), "0.14.10");
-        assert_eq!(packages[0].source, GlobalSource::Uv);
+        assert_eq!(
+            packages[0].installed_version.as_ref().unwrap().to_string(),
+            "0.14.10"
+        );
+        assert_eq!(packages[0].origin, Origin::Uv);
         assert_eq!(packages[1].name, "ty");
-        assert_eq!(packages[1].installed_version.to_string(), "0.0.5");
+        assert_eq!(
+            packages[1].installed_version.as_ref().unwrap().to_string(),
+            "0.0.5"
+        );
     }
 
     #[test]
@@ -574,7 +526,10 @@ ty v0.0.5
         let packages = discovery.parse_uv_tool_list(output).unwrap();
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].name, "black");
-        assert_eq!(packages[0].installed_version.to_string(), "24.10.0");
+        assert_eq!(
+            packages[0].installed_version.as_ref().unwrap().to_string(),
+            "24.10.0"
+        );
     }
 
     #[test]
@@ -600,10 +555,12 @@ ty v0.0.5
         }"#;
         let packages = discovery.parse_pipx_json(json).unwrap();
         assert_eq!(packages.len(), 2);
-        // Note: HashMap iteration order is not guaranteed, so we check by finding
         let black = packages.iter().find(|p| p.name == "black").unwrap();
-        assert_eq!(black.installed_version.to_string(), "24.10.0");
-        assert_eq!(black.source, GlobalSource::Pipx);
+        assert_eq!(
+            black.installed_version.as_ref().unwrap().to_string(),
+            "24.10.0"
+        );
+        assert_eq!(black.origin, Origin::Pipx);
     }
 
     #[test]
@@ -615,105 +572,40 @@ ty v0.0.5
         assert!(result.is_some());
         let (name, version) = result.unwrap();
         assert_eq!(name, "requests");
-        assert_eq!(version.to_string(), "2.28.0");
+        assert_eq!(version.unwrap().to_string(), "2.28.0");
 
         // Package with hyphen in name
         let result = discovery.parse_dist_info_name("typing-extensions-4.12.2.dist-info");
         assert!(result.is_some());
         let (name, version) = result.unwrap();
         assert_eq!(name, "typing-extensions");
-        assert_eq!(version.to_string(), "4.12.2");
+        assert_eq!(version.unwrap().to_string(), "4.12.2");
 
         // Package with underscore
         let result = discovery.parse_dist_info_name("my_package-1.0.0.dist-info");
         assert!(result.is_some());
         let (name, version) = result.unwrap();
         assert_eq!(name, "my_package");
-        assert_eq!(version.to_string(), "1.0.0");
+        assert_eq!(version.unwrap().to_string(), "1.0.0");
     }
 
     #[test]
     fn test_global_source_display() {
-        assert_eq!(GlobalSource::Uv.to_string(), "uv");
-        assert_eq!(GlobalSource::Pipx.to_string(), "pipx");
-        assert_eq!(GlobalSource::PipUser.to_string(), "pip");
-    }
-
-    #[test]
-    fn test_update_severity() {
-        let pkg = GlobalPackage {
-            name: "test".to_string(),
-            installed_version: Version::from_str("1.0.0").unwrap(),
-            source: GlobalSource::Uv,
-            python_version: None,
-        };
-
-        // Major update
-        let check = GlobalCheck {
-            package: pkg.clone(),
-            latest: Version::from_str("2.0.0").unwrap(),
-            has_update: true,
-            check_failed: false,
-        };
-        assert_eq!(check.update_severity(), Some(UpdateSeverity::Major));
-
-        // Minor update
-        let check = GlobalCheck {
-            package: pkg.clone(),
-            latest: Version::from_str("1.1.0").unwrap(),
-            has_update: true,
-            check_failed: false,
-        };
-        assert_eq!(check.update_severity(), Some(UpdateSeverity::Minor));
-
-        // Patch update
-        let check = GlobalCheck {
-            package: pkg.clone(),
-            latest: Version::from_str("1.0.1").unwrap(),
-            has_update: true,
-            check_failed: false,
-        };
-        assert_eq!(check.update_severity(), Some(UpdateSeverity::Patch));
-
-        // No update
-        let check = GlobalCheck {
-            package: pkg,
-            latest: Version::from_str("1.0.0").unwrap(),
-            has_update: false,
-            check_failed: false,
-        };
-        assert_eq!(check.update_severity(), None);
-    }
-
-    // A move that is newer without changing major/minor/patch is still an
-    // update, and a row whose `has_update` is true must never print a blank
-    // severity. The independent-field comparison returned `None` for all four.
-    #[test]
-    fn updates_that_do_not_change_the_triple_are_classified() {
-        let severity = |installed: &str, latest: &str| {
-            GlobalCheck {
-                package: GlobalPackage {
-                    name: "test".to_string(),
-                    installed_version: Version::from_str(installed).unwrap(),
-                    source: GlobalSource::Uv,
-                    python_version: None,
-                },
-                latest: Version::from_str(latest).unwrap(),
-                has_update: true,
-                check_failed: false,
-            }
-            .update_severity()
-        };
-
-        assert_eq!(severity("1.2.0-rc1", "1.2.0"), Some(UpdateSeverity::Patch));
+        assert_eq!(Origin::Uv.to_string(), "uv");
+        assert_eq!(Origin::Pipx.to_string(), "pipx");
         assert_eq!(
-            severity("1.2.0", "1.2.0.post1"),
-            Some(UpdateSeverity::Patch)
+            Origin::PipUser {
+                python_version: "3.11".to_string()
+            }
+            .to_string(),
+            "pip"
         );
-        assert_eq!(severity("1.2.3", "1.2.3.4"), Some(UpdateSeverity::Patch));
-        assert_eq!(severity("2024.1", "1!0.1"), Some(UpdateSeverity::Major));
-        // Lower minor, higher patch is not an update at all.
-        assert_eq!(severity("1.2.3", "1.1.9"), None);
+    }
+
+    fn test_verdict(installed: &str, latest: &str) -> Verdict {
+        let installed = installed.parse().unwrap();
+        let latest = latest.parse().unwrap();
+        Verdict::compare(&installed, &latest, &latest)
     }
 
     #[test]
@@ -722,46 +614,38 @@ ty v0.0.5
             GlobalCheck {
                 package: GlobalPackage {
                     name: "ruff".to_string(),
-                    installed_version: Version::from_str("0.14.9").unwrap(),
-                    source: GlobalSource::Uv,
-                    python_version: None,
+                    installed_version: Some(Version::from_str("0.14.9").unwrap()),
+                    origin: Origin::Uv,
                 },
-                latest: Version::from_str("0.14.10").unwrap(),
-                has_update: true,
-                check_failed: false,
+                verdict: test_verdict("0.14.9", "0.14.10"),
             },
             GlobalCheck {
                 package: GlobalPackage {
                     name: "black".to_string(),
-                    installed_version: Version::from_str("24.1.0").unwrap(),
-                    source: GlobalSource::Pipx,
-                    python_version: None,
+                    installed_version: Some(Version::from_str("24.1.0").unwrap()),
+                    origin: Origin::Pipx,
                 },
-                latest: Version::from_str("24.10.0").unwrap(),
-                has_update: true,
-                check_failed: false,
+                verdict: test_verdict("24.1.0", "24.10.0"),
             },
             GlobalCheck {
                 package: GlobalPackage {
                     name: "requests".to_string(),
-                    installed_version: Version::from_str("2.28.0").unwrap(),
-                    source: GlobalSource::PipUser,
-                    python_version: Some("3.11".to_string()),
+                    installed_version: Some(Version::from_str("2.28.0").unwrap()),
+                    origin: Origin::PipUser {
+                        python_version: "3.11".to_string(),
+                    },
                 },
-                latest: Version::from_str("2.32.3").unwrap(),
-                has_update: true,
-                check_failed: false,
+                verdict: test_verdict("2.28.0", "2.32.3"),
             },
             GlobalCheck {
                 package: GlobalPackage {
                     name: "flask".to_string(),
-                    installed_version: Version::from_str("2.3.3").unwrap(),
-                    source: GlobalSource::PipUser,
-                    python_version: Some("3.11".to_string()),
+                    installed_version: Some(Version::from_str("2.3.3").unwrap()),
+                    origin: Origin::PipUser {
+                        python_version: "3.11".to_string(),
+                    },
                 },
-                latest: Version::from_str("3.0.0").unwrap(),
-                has_update: true,
-                check_failed: false,
+                verdict: test_verdict("2.3.3", "3.0.0"),
             },
         ];
 

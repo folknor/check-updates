@@ -1,4 +1,6 @@
+pub mod fetch;
 pub mod fs;
+pub mod global;
 pub mod output;
 pub mod progress;
 pub mod resolver;

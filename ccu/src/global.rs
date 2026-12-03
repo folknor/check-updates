@@ -1,5 +1,6 @@
 use anyhow::Result;
-use check_updates_core::{DependencyResolver, UpdateSeverity, Version};
+use check_updates_core::Version;
+use check_updates_core::global::Verdict;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,22 +8,25 @@ use std::str::FromStr;
 
 /// Source of a globally installed cargo crate
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GlobalSource {
+#[serde(tag = "source", rename_all = "lowercase")]
+pub enum Origin {
     /// Installed from crates.io (or another registry)
     Registry,
     /// Installed from a git repository
-    Git,
+    Git {
+        git_url: String,
+        git_hash: Option<String>,
+    },
     /// Installed from a local path (cargo install --path)
-    Path,
+    Path { local_path: PathBuf },
 }
 
-impl std::fmt::Display for GlobalSource {
+impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            GlobalSource::Registry => write!(f, "crates.io"),
-            GlobalSource::Git => write!(f, "git"),
-            GlobalSource::Path => write!(f, "path"),
+            Origin::Registry => write!(f, "crates.io"),
+            Origin::Git { .. } => write!(f, "git"),
+            Origin::Path { .. } => write!(f, "path"),
         }
     }
 }
@@ -31,60 +35,13 @@ impl std::fmt::Display for GlobalSource {
 #[derive(Debug, Clone, Serialize)]
 pub struct GlobalPackage {
     pub name: String,
-    pub installed_version: Version,
-    pub source: GlobalSource,
+    pub installed_version: Option<Version>,
+    #[serde(flatten)]
+    pub origin: Origin,
     pub binaries: Vec<String>,
-    /// For git installs: the repo URL
-    pub git_url: Option<String>,
-    /// For git installs: the installed commit hash
-    pub git_hash: Option<String>,
-    /// For path installs: the local filesystem path
-    pub local_path: Option<PathBuf>,
 }
 
-/// Result of checking a global package for updates
-#[derive(Debug, Clone, Serialize)]
-pub struct GlobalCheck {
-    pub package: GlobalPackage,
-    /// For registry crates: the latest version on crates.io
-    pub latest_version: Option<Version>,
-    /// For git crates: the latest commit hash on the default branch
-    pub latest_hash: Option<String>,
-    /// For git/path crates: how many commits behind
-    pub commits_behind: Option<u64>,
-    /// For path crates: whether there are uncommitted local changes
-    pub has_dirty_changes: bool,
-    /// Whether an update is available
-    pub has_update: bool,
-    /// Whether the check could not be completed, so `has_update: false` means
-    /// "unknown" rather than "up to date".
-    ///
-    /// Set for git installs whose remote is not GitHub (we only speak the
-    /// GitHub compare API), for GitHub requests that fail or are rate limited,
-    /// and for path installs whose local git commands failed.
-    pub check_failed: bool,
-}
-
-impl GlobalCheck {
-    /// Get update severity for coloring (registry crates only).
-    ///
-    /// Delegates to [`DependencyResolver::calculate_severity`] so global mode
-    /// classifies a move exactly the way project mode does. The comparison must
-    /// not be re-derived from the major/minor/patch fields here: a move that is
-    /// newer without changing the triple (leaving a pre-release, gaining a
-    /// post-release, a fourth release segment) would then return `None` while
-    /// `has_update` is `true`, and the row would claim an update with no
-    /// severity.
-    pub fn update_severity(&self) -> Option<UpdateSeverity> {
-        if !self.has_update || self.check_failed {
-            return None;
-        }
-        DependencyResolver::calculate_severity(
-            Some(&self.package.installed_version),
-            self.latest_version.as_ref(),
-        )
-    }
-}
+pub type GlobalCheck = check_updates_core::global::GlobalCheck<GlobalPackage>;
 
 /// Discovers globally installed cargo crates from ~/.cargo/.crates.toml
 #[derive(Default)]
@@ -152,7 +109,7 @@ impl GlobalPackageDiscovery {
         // Split: "name version (source)"
         let paren_start = key.find('(')?;
         let paren_end = key.rfind(')')?;
-        let source_str = &key[paren_start + 1..paren_end];
+        let source_str = key.get(paren_start + 1..paren_end)?;
         let name_version = key[..paren_start].trim();
 
         // Split name and version
@@ -160,62 +117,33 @@ impl GlobalPackageDiscovery {
         let name = &name_version[..space_idx];
         let version_str = &name_version[space_idx + 1..];
 
-        let version = Version::from_str(version_str).ok()?;
+        let installed_version = Version::from_str(version_str).ok();
 
-        if source_str.starts_with("registry+") {
-            Some(GlobalPackage {
-                name: name.to_string(),
-                installed_version: version,
-                source: GlobalSource::Registry,
-                binaries,
-                git_url: None,
-                git_hash: None,
-                local_path: None,
-            })
+        let origin = if source_str.starts_with("registry+") {
+            Origin::Registry
         } else if let Some(git_part) = source_str.strip_prefix("git+") {
-            // Parse: "git+https://github.com/user/repo#commithash"
-            let (url, hash) = if let Some(hash_idx) = git_part.find('#') {
-                (
-                    git_part[..hash_idx].to_string(),
-                    Some(git_part[hash_idx + 1..].to_string()),
-                )
-            } else {
-                (git_part.to_string(), None)
+            let (git_url, git_hash) = match git_part.split_once('#') {
+                Some((url, hash)) => (url.to_string(), Some(hash.to_string())),
+                None => (git_part.to_string(), None),
             };
-
-            Some(GlobalPackage {
-                name: name.to_string(),
-                installed_version: version,
-                source: GlobalSource::Git,
-                binaries,
-                git_url: Some(url),
-                git_hash: hash,
-                local_path: None,
-            })
-        } else if let Some(path_str) = source_str
-            .strip_prefix("path+file://")
-            .or_else(|| source_str.strip_prefix("path+"))
-        {
-            // Parse: "path+file:///home/user/project" or "path+/home/user/project"
-            let path = PathBuf::from(path_str);
-
-            // Only include if the path still exists and is a git repo
-            if path.join(".git").exists() {
-                Some(GlobalPackage {
-                    name: name.to_string(),
-                    installed_version: version,
-                    source: GlobalSource::Path,
-                    binaries,
-                    git_url: None,
-                    git_hash: None,
-                    local_path: Some(path),
-                })
-            } else {
-                None
-            }
+            Origin::Git { git_url, git_hash }
         } else {
-            None
-        }
+            let path = source_str
+                .strip_prefix("path+file://")
+                .or_else(|| source_str.strip_prefix("path+"))?;
+            let local_path = PathBuf::from(path);
+            if !local_path.join(".git").exists() {
+                return None;
+            }
+            Origin::Path { local_path }
+        };
+
+        Some(GlobalPackage {
+            name: name.to_string(),
+            installed_version,
+            origin,
+            binaries,
+        })
     }
 }
 
@@ -224,18 +152,13 @@ const GIT_CHECK_CONCURRENCY: usize = 5;
 
 /// Check git repositories for newer commits
 ///
-/// Every git-sourced package gets an entry in the returned map. Packages whose
-/// remote we cannot interrogate (non-GitHub host, network failure, rate limit)
-/// get a `GitStatus` with `unknown: true` rather than being silently omitted:
-/// omission used to render as "up to date".
-///
 /// Requests run concurrently under a semaphore instead of in a sequential
 /// `for` loop of awaits. `progress` is invoked once per completed
 /// package with a monotonically increasing count.
 pub async fn check_git_updates<F>(
     packages: &[GlobalPackage],
     progress: F,
-) -> HashMap<String, GitStatus>
+) -> HashMap<String, Verdict>
 where
     F: Fn(usize) + Send + Sync + 'static,
 {
@@ -255,15 +178,11 @@ where
     let mut tasks = tokio::task::JoinSet::new();
 
     for pkg in packages {
-        if pkg.source != GlobalSource::Git {
-            continue;
-        }
-        let Some(url) = pkg.git_url.clone() else {
+        let Origin::Git { git_url, git_hash } = &pkg.origin else {
             continue;
         };
-        let Some(installed_hash) = pkg.git_hash.clone() else {
-            continue;
-        };
+        let url = git_url.clone();
+        let installed_hash = git_hash.clone();
 
         let name = pkg.name.clone();
         let client = client.clone();
@@ -274,14 +193,18 @@ where
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await;
 
-            let status = match parse_github_url(&url) {
-                Some((owner, repo)) => check_github_repo(&client, &owner, &repo, &installed_hash)
-                    .await
-                    .unwrap_or_else(|| GitStatus::unknown(&installed_hash)),
-                // Not a GitHub remote: gitlab, codeberg, sourcehut, self-hosted
-                // gitea. We have no API for these, so say so instead of
-                // claiming the install is current.
-                None => GitStatus::unknown(&installed_hash),
+            let status = match (installed_hash, parse_github_url(&url)) {
+                (None, _) => Verdict::NotChecked {
+                    reason: "installed commit unavailable",
+                },
+                (_, None) => Verdict::NotChecked {
+                    reason: "unsupported git remote",
+                },
+                (Some(hash), Some((owner, repo))) => {
+                    check_github_repo(&client, &owner, &repo, &hash)
+                        .await
+                        .unwrap_or_else(|| Verdict::unknown("GitHub comparison failed"))
+                }
             };
 
             // Arc<F> is not itself callable; deref to F.
@@ -298,29 +221,6 @@ where
     }
 
     results
-}
-
-/// Status of a git-installed crate
-#[derive(Debug, Clone)]
-pub struct GitStatus {
-    /// Latest commit hash on the default branch
-    pub latest_hash: String,
-    /// How many commits the installed version is behind
-    pub commits_behind: u64,
-    /// True when the remote could not be consulted at all. `commits_behind: 0`
-    /// then means "we do not know", not "current".
-    pub unknown: bool,
-}
-
-impl GitStatus {
-    /// An indeterminate result: we could not reach or understand the remote.
-    fn unknown(installed_hash: &str) -> Self {
-        Self {
-            latest_hash: installed_hash.to_string(),
-            commits_behind: 0,
-            unknown: true,
-        }
-    }
 }
 
 /// Extract owner/repo from a GitHub URL
@@ -369,7 +269,7 @@ async fn check_github_repo(
     owner: &str,
     repo: &str,
     installed_hash: &str,
-) -> Option<GitStatus> {
+) -> Option<Verdict> {
     // Use the compare API: compare installed_hash...HEAD
     let url =
         format!("https://api.github.com/repos/{owner}/{repo}/compare/{installed_hash}...HEAD");
@@ -400,43 +300,11 @@ async fn check_github_repo(
             .and_then(|arr| arr.last())
             .and_then(|c| c.get("sha"))
             .and_then(|s| s.as_str())
-            .unwrap_or("unknown")
-            .to_string();
+            .map(str::to_string);
 
-        Some(GitStatus {
-            latest_hash,
-            commits_behind: ahead_by,
-            unknown: false,
-        })
+        Some(Verdict::source(ahead_by, latest_hash, false))
     } else {
-        Some(GitStatus {
-            latest_hash: installed_hash.to_string(),
-            commits_behind: 0,
-            unknown: false,
-        })
-    }
-}
-
-/// Status of a path-installed crate's local git repo
-#[derive(Debug, Clone)]
-pub struct PathStatus {
-    /// How many commits behind the remote tracking branch
-    pub commits_behind: u64,
-    /// Whether there are uncommitted changes
-    pub has_dirty_changes: bool,
-    /// True when the local git commands failed, so `commits_behind: 0` means
-    /// "we do not know", not "current".
-    pub unknown: bool,
-}
-
-impl PathStatus {
-    /// An indeterminate result: the repo could not be interrogated.
-    fn unknown() -> Self {
-        Self {
-            commits_behind: 0,
-            has_dirty_changes: false,
-            unknown: true,
-        }
+        Some(Verdict::source(0, Some(installed_hash.to_string()), false))
     }
 }
 
@@ -446,20 +314,18 @@ impl PathStatus {
 /// of them run concurrently, so `git fetch` no longer blocks the async runtime
 /// thread serially for every path install. Every path package gets an
 /// entry; failures are reported as `unknown` rather than omitted.
-pub async fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, PathStatus> {
+pub async fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, Verdict> {
     let mut tasks = tokio::task::JoinSet::new();
 
     for pkg in packages {
-        if pkg.source != GlobalSource::Path {
-            continue;
-        }
-        let Some(path) = pkg.local_path.clone() else {
+        let Origin::Path { local_path } = &pkg.origin else {
             continue;
         };
+        let path = local_path.clone();
         let name = pkg.name.clone();
 
         tasks.spawn_blocking(move || {
-            let status = check_local_git_repo(&path).unwrap_or_else(PathStatus::unknown);
+            let status = check_local_git_repo(&path);
             (name, status)
         });
     }
@@ -500,118 +366,87 @@ fn git_fetch_command() -> std::process::Command {
     cmd
 }
 
-/// Check a local git repo for how far behind it is from its remote
-fn check_local_git_repo(path: &std::path::Path) -> Option<PathStatus> {
+/// Check a local git repo for how far behind it is from its remote.
+fn check_local_git_repo(path: &std::path::Path) -> Verdict {
     use std::process::Command;
 
-    // Require a valid HEAD before inspecting or fetching this repository.
-    let head_output = Command::new("git")
+    let head = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(path)
-        .output()
-        .ok()?;
-    if !head_output.status.success() {
-        return None;
+        .output();
+    if !head.is_ok_and(|output| output.status.success()) {
+        return Verdict::unknown("could not read local HEAD");
     }
 
-    // Check for dirty working tree
-    let status_output = Command::new("git")
+    let status = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(path)
-        .output()
-        .ok()?;
-    let has_dirty_changes = status_output.status.success()
-        && !String::from_utf8_lossy(&status_output.stdout)
-            .trim()
-            .is_empty();
+        .output();
+    let Ok(status) = status else {
+        return Verdict::unknown("git status could not run");
+    };
+    let Some(dirty) = worktree_dirty(&status) else {
+        return Verdict::unknown("git status failed");
+    };
 
-    // Fetch from remote (quick, silent, non-interactive, bounded)
     let _ = git_fetch_command().current_dir(path).output();
 
-    // Count commits behind: git rev-list HEAD..@{upstream}
-    let behind_output = Command::new("git")
+    let commits_behind = Command::new("git")
         .args(["rev-list", "--count", "HEAD..@{upstream}"])
         .current_dir(path)
         .output()
-        .ok();
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok());
 
-    // A failure here is not "zero commits behind". `rev-list HEAD..@{upstream}`
-    // exits non-zero when the branch has no upstream configured, and the count
-    // is stale-or-wrong when the preceding fetch could not reach the remote. In
-    // either case we did not determine the distance, so the row is `unknown`
-    // and the dirty working tree status is still reported.
-    let commits_behind = behind_output.filter(|o| o.status.success()).and_then(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .parse::<u64>()
-            .ok()
-    });
+    match commits_behind {
+        Some(count) => Verdict::source(count, None, dirty),
+        None => Verdict::Unknown {
+            reason: "could not count commits behind upstream",
+            dirty: Some(dirty),
+        },
+    }
+}
 
-    let unknown = commits_behind.is_none();
-
-    Some(PathStatus {
-        commits_behind: commits_behind.unwrap_or(0),
-        has_dirty_changes,
-        unknown,
-    })
+fn worktree_dirty(status: &std::process::Output) -> Option<bool> {
+    status.status.success().then_some(!status.stdout.is_empty())
 }
 
 /// Generate upgrade commands for outdated global crates
 ///
-/// Path installs are special-cased for a dirty working tree:
-/// `git pull` refuses to run with uncommitted changes, and a repo that is only
-/// dirty (0 commits behind) has `has_update: false` yet still renders as
-/// "dirty" in the table, so it used to get no command at all.
+/// Dirty path installs may need a rebuild or advice before pulling.
 pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<String> {
     let mut commands = Vec::new();
 
-    for check in checks {
-        // A failed check is not an update; we do not know either way.
-        if check.check_failed {
-            continue;
-        }
-
-        let dirty_path_rebuild =
-            check.package.source == GlobalSource::Path && check.has_dirty_changes;
-        if !check.has_update && !dirty_path_rebuild {
-            continue;
-        }
-
-        match check.package.source {
-            GlobalSource::Registry => {
+    for check in checks.iter().filter(|check| check.verdict.can_upgrade()) {
+        match (&check.package.origin, &check.verdict) {
+            (Origin::Registry, Verdict::Outdated { .. }) => {
                 commands.push(format!("cargo install {}", check.package.name));
             }
-            GlobalSource::Git => {
-                if let Some(ref url) = check.package.git_url {
-                    commands.push(format!("cargo install --git {url}"));
-                }
+            (Origin::Git { git_url, .. }, Verdict::SourceDrift { .. }) => {
+                commands.push(format!("cargo install --git {git_url}"));
             }
-            GlobalSource::Path => {
-                if let Some(ref path) = check.package.local_path {
-                    let path = path.display();
-                    let behind = check.commits_behind.unwrap_or(0);
-                    let command = match (check.has_dirty_changes, behind) {
-                        // Clean and behind: the original command works.
-                        (false, _) => {
-                            format!("cd {path} && git pull && cargo install --path .")
-                        }
-                        // Dirty but current: nothing to pull, but the working
-                        // tree holds changes that are not in the installed
-                        // binary. Rebuilding from the dirty tree is exactly
-                        // what is wanted here.
-                        (true, 0) => {
-                            format!("cd {path} && cargo install --path .  # uncommitted changes")
-                        }
-                        // Dirty and behind: `git pull` would refuse. Do not
-                        // emit a command that cannot run, and do not stash on
-                        // the user's behalf - just say what has to happen.
-                        (true, n) => format!(
-                            "cd {path}  # {n} commit(s) behind with uncommitted changes: commit or stash, then: git pull && cargo install --path ."
-                        ),
-                    };
-                    commands.push(command);
-                }
+            (
+                Origin::Path { local_path },
+                Verdict::SourceDrift {
+                    commits_behind,
+                    dirty,
+                    ..
+                },
+            ) => {
+                let path = local_path.display();
+                let command = match (*dirty, *commits_behind) {
+                    (false, _) => format!("cd {path} && git pull && cargo install --path ."),
+                    (true, 0) => {
+                        format!("cd {path} && cargo install --path .  # uncommitted changes")
+                    }
+                    (true, n) => format!(
+                        "cd {path}  # {n} commit(s) behind with uncommitted changes: commit or stash, then: git pull && cargo install --path ."
+                    ),
+                };
+                commands.push(command);
             }
+            _ => {}
         }
     }
 
@@ -631,10 +466,11 @@ mod tests {
             .parse_crate_key(key, vec!["bat".to_string()])
             .unwrap();
         assert_eq!(pkg.name, "bat");
-        assert_eq!(pkg.installed_version.to_string(), "0.26.1");
-        assert_eq!(pkg.source, GlobalSource::Registry);
-        assert!(pkg.git_url.is_none());
-        assert!(pkg.git_hash.is_none());
+        assert_eq!(
+            pkg.installed_version.as_ref().unwrap().to_string(),
+            "0.26.1"
+        );
+        assert_eq!(pkg.origin, Origin::Registry);
     }
 
     #[test]
@@ -645,14 +481,16 @@ mod tests {
             .parse_crate_key(key, vec!["rtk".to_string()])
             .unwrap();
         assert_eq!(pkg.name, "rtk");
-        assert_eq!(pkg.installed_version.to_string(), "0.35.0");
-        assert_eq!(pkg.source, GlobalSource::Git);
         assert_eq!(
-            pkg.git_url.as_deref(),
-            Some("https://github.com/rtk-ai/rtk")
+            pkg.installed_version.as_ref().unwrap().to_string(),
+            "0.35.0"
         );
+        let Origin::Git { git_url, git_hash } = pkg.origin else {
+            panic!("expected git origin");
+        };
+        assert_eq!(git_url, "https://github.com/rtk-ai/rtk");
         assert_eq!(
-            pkg.git_hash.as_deref(),
+            git_hash.as_deref(),
             Some("8a7106c8f2996ebc75b38a71c5f342f17811ce39")
         );
     }
@@ -676,8 +514,12 @@ mod tests {
         let pkg = discovery.parse_crate_key(&key, vec!["testrepo".to_string()]);
         assert!(pkg.is_some());
         let pkg = pkg.unwrap();
-        assert_eq!(pkg.source, GlobalSource::Path);
-        assert_eq!(pkg.local_path.unwrap(), parent);
+        assert_eq!(
+            pkg.origin,
+            Origin::Path {
+                local_path: parent.to_path_buf()
+            }
+        );
     }
 
     #[test]
@@ -693,10 +535,10 @@ mod tests {
         assert_eq!(packages.len(), 2);
 
         let registry = packages.iter().find(|p| p.name == "bat").unwrap();
-        assert_eq!(registry.source, GlobalSource::Registry);
+        assert_eq!(registry.origin, Origin::Registry);
 
         let git = packages.iter().find(|p| p.name == "rtk").unwrap();
-        assert_eq!(git.source, GlobalSource::Git);
+        assert!(matches!(git.origin, Origin::Git { .. }));
     }
 
     #[test]
@@ -730,29 +572,23 @@ mod tests {
         assert!(parse_github_url("https://github.com/owner/repo/tree/main").is_none());
     }
 
-    fn path_check(path: &str, behind: Option<u64>, dirty: bool, has_update: bool) -> GlobalCheck {
+    fn path_check(verdict: Verdict) -> GlobalCheck {
         GlobalCheck {
             package: GlobalPackage {
                 name: "local".to_string(),
-                installed_version: Version::from_str("0.1.0").unwrap(),
-                source: GlobalSource::Path,
+                installed_version: Some("0.1.0".parse().unwrap()),
+                origin: Origin::Path {
+                    local_path: PathBuf::from("/p"),
+                },
                 binaries: vec!["local".to_string()],
-                git_url: None,
-                git_hash: None,
-                local_path: Some(PathBuf::from(path)),
             },
-            latest_version: None,
-            latest_hash: None,
-            commits_behind: behind,
-            has_dirty_changes: dirty,
-            has_update,
-            check_failed: false,
+            verdict,
         }
     }
 
     #[test]
     fn test_upgrade_command_clean_path_repo_pulls() {
-        let commands = generate_upgrade_commands(&[path_check("/p", Some(3), false, true)]);
+        let commands = generate_upgrade_commands(&[path_check(Verdict::source(3, None, false))]);
         assert_eq!(
             commands,
             vec!["cd /p && git pull && cargo install --path ."]
@@ -761,9 +597,7 @@ mod tests {
 
     #[test]
     fn test_upgrade_command_dirty_but_current_path_repo_rebuilds() {
-        // has_update is false (0 commits behind) but the table still shows it
-        // as dirty, so it must still get a command.
-        let commands = generate_upgrade_commands(&[path_check("/p", Some(0), true, false)]);
+        let commands = generate_upgrade_commands(&[path_check(Verdict::source(0, None, true))]);
         assert_eq!(commands.len(), 1);
         assert!(commands[0].starts_with("cd /p && cargo install --path ."));
         assert!(!commands[0].contains("git pull"));
@@ -771,7 +605,7 @@ mod tests {
 
     #[test]
     fn test_upgrade_command_dirty_and_behind_path_repo_does_not_pull() {
-        let commands = generate_upgrade_commands(&[path_check("/p", Some(3), true, true)]);
+        let commands = generate_upgrade_commands(&[path_check(Verdict::source(3, None, true))]);
         assert_eq!(commands.len(), 1);
         assert!(commands[0].contains("commit or stash"));
         assert!(!commands[0].starts_with("cd /p && git pull"));
@@ -779,124 +613,77 @@ mod tests {
 
     #[test]
     fn test_upgrade_commands_skip_failed_checks() {
-        let mut check = path_check("/p", None, false, false);
-        check.check_failed = true;
+        let check = path_check(Verdict::unknown("git status failed"));
+        assert!(check.verdict.needs_attention());
         assert!(generate_upgrade_commands(&[check]).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_failed_check_has_no_severity() {
-        let check = GlobalCheck {
-            package: GlobalPackage {
-                name: "x".to_string(),
-                installed_version: Version::from_str("1.0.0").unwrap(),
-                source: GlobalSource::Git,
-                binaries: vec![],
-                git_url: Some("https://gitlab.com/o/r".to_string()),
-                git_hash: Some("abc".to_string()),
-                local_path: None,
-            },
-            latest_version: Some(Version::from_str("2.0.0").unwrap()),
-            latest_hash: None,
-            commits_behind: None,
-            has_dirty_changes: false,
-            has_update: true,
-            check_failed: true,
+    fn failed_git_status_cannot_report_a_clean_worktree() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        let mut output = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"fatal: could not read index".to_vec(),
         };
-        assert_eq!(check.update_severity(), None);
+        assert_eq!(worktree_dirty(&output), None);
+        output.status = ExitStatus::from_raw(0);
+        assert_eq!(worktree_dirty(&output), Some(false));
+        output.stdout = b" M Cargo.toml\n".to_vec();
+        assert_eq!(worktree_dirty(&output), Some(true));
+    }
+
+    #[test]
+    fn unknown_worktree_serializes_without_clean_or_current_claims() {
+        let check = path_check(Verdict::unknown("git status failed"));
+        let json = serde_json::to_value(check).unwrap();
+
+        assert_eq!(json["package"]["source"], "path");
+        assert_eq!(json["package"]["local_path"], "/p");
+        assert_eq!(json["verdict"]["status"], "unknown");
+        assert_eq!(json["verdict"]["reason"], "git status failed");
+        assert!(json["has_dirty_changes"].is_null());
+        assert!(json["commits_behind"].is_null());
+        assert_eq!(json["check_failed"], true);
     }
 
     #[test]
     fn test_generate_upgrade_commands() {
-        let checks = vec![
+        let installed = "0.26.1".parse().unwrap();
+        let latest = "0.27.0".parse().unwrap();
+        let checks = [
             GlobalCheck {
+                verdict: Verdict::compare(&installed, &latest, &latest),
                 package: GlobalPackage {
                     name: "bat".to_string(),
-                    installed_version: Version::from_str("0.26.1").unwrap(),
-                    source: GlobalSource::Registry,
+                    installed_version: Some(installed),
+                    origin: Origin::Registry,
                     binaries: vec!["bat".to_string()],
-                    git_url: None,
-                    git_hash: None,
-                    local_path: None,
                 },
-                latest_version: Some(Version::from_str("0.27.0").unwrap()),
-                latest_hash: None,
-                commits_behind: None,
-                has_dirty_changes: false,
-                has_update: true,
-                check_failed: false,
             },
             GlobalCheck {
                 package: GlobalPackage {
                     name: "rtk".to_string(),
-                    installed_version: Version::from_str("0.35.0").unwrap(),
-                    source: GlobalSource::Git,
+                    installed_version: Some("0.35.0".parse().unwrap()),
+                    origin: Origin::Git {
+                        git_url: "https://github.com/rtk-ai/rtk".to_string(),
+                        git_hash: Some("abc123".to_string()),
+                    },
                     binaries: vec!["rtk".to_string()],
-                    git_url: Some("https://github.com/rtk-ai/rtk".to_string()),
-                    git_hash: Some("abc123".to_string()),
-                    local_path: None,
                 },
-                latest_version: None,
-                latest_hash: Some("def456".to_string()),
-                commits_behind: Some(5),
-                has_dirty_changes: false,
-                has_update: true,
-                check_failed: false,
+                verdict: Verdict::source(5, Some("def456".to_string()), false),
             },
         ];
 
-        let commands = generate_upgrade_commands(&checks);
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0], "cargo install bat");
         assert_eq!(
-            commands[1],
-            "cargo install --git https://github.com/rtk-ai/rtk"
+            generate_upgrade_commands(&checks),
+            [
+                "cargo install bat",
+                "cargo install --git https://github.com/rtk-ai/rtk"
+            ]
         );
-    }
-
-    #[test]
-    fn test_update_severity() {
-        let pkg = GlobalPackage {
-            name: "test".to_string(),
-            installed_version: Version::from_str("1.0.0").unwrap(),
-            source: GlobalSource::Registry,
-            binaries: vec![],
-            git_url: None,
-            git_hash: None,
-            local_path: None,
-        };
-
-        let check = GlobalCheck {
-            package: pkg.clone(),
-            latest_version: Some(Version::from_str("2.0.0").unwrap()),
-            latest_hash: None,
-            commits_behind: None,
-            has_dirty_changes: false,
-            has_update: true,
-            check_failed: false,
-        };
-        assert_eq!(check.update_severity(), Some(UpdateSeverity::Major));
-
-        let check = GlobalCheck {
-            package: pkg.clone(),
-            latest_version: Some(Version::from_str("1.1.0").unwrap()),
-            latest_hash: None,
-            commits_behind: None,
-            has_dirty_changes: false,
-            has_update: true,
-            check_failed: false,
-        };
-        assert_eq!(check.update_severity(), Some(UpdateSeverity::Minor));
-
-        let check = GlobalCheck {
-            package: pkg,
-            latest_version: Some(Version::from_str("1.0.1").unwrap()),
-            latest_hash: None,
-            commits_behind: None,
-            has_dirty_changes: false,
-            has_update: true,
-            check_failed: false,
-        };
-        assert_eq!(check.update_severity(), Some(UpdateSeverity::Patch));
     }
 }

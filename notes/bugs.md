@@ -374,14 +374,6 @@ That also removes the `ignore` dependency.
 
 Reported by: manifests, installed.
 
-## BUG-034 - ncu misses npm's workspace negation and brace patterns
-
-`!pattern` in `package.json` workspaces is honoured by npm; ncu treats it as negation only for
-pnpm and otherwise looks for a directory starting with `!`. `packages/{a,b}` is valid for npm,
-but the `glob` crate has no braces, so it silently matches nothing.
-
-Reported by: manifests.
-
 ## BUG-036 - Pipenv projects are half supported
 
 `Pipfile.lock` has a parser and a directory with a `Pipfile` counts as a project for the lock
@@ -410,14 +402,6 @@ Reported by: manifests, registries, orchestration.
 
 The pcu detector warns on stderr and skips the file, so `--json` emits empty `checks` and empty
 `errors`. The parser's policy a moment later is to abort the run.
-
-Reported by: manifests.
-
-## BUG-039 - ncu accepts some dist-tags as ranges
-
-`is_registry_range` rejects `latest` but accepts `latest-9`, `v17-lts` and `next-14`, because
-they contain a digit and only permitted characters. They become checked rows with an
-"unmodellable constraint".
 
 Reported by: manifests.
 
@@ -485,26 +469,12 @@ half. Owner: the detector, returning the governing lock with each manifest.
 
 Reported by: installed.
 
-## BUG-044 - pcu cannot read a hashed `requirements.lock`
-
-`parse_pinned_requirements` has its own line loop that does not join continuations or strip
-hashes, unlike `RequirementsParser`. `requests==2.31.0 \` yields the version `2.31.0 \`, which does
-not parse, so every entry becomes declared. Owner: one logical-line reader next to `pep508`.
-
-Reported by: installed.
-
 ## BUG-045 - One malformed lock record aborts a pcu run
 
 `find_and_parse(...)?` fails the whole run. ccu and ncu report every installed version as unknown
 and continue.
 
 Reported by: installed, orchestration.
-
-## BUG-046 - pcu accepts `conda-lock.yaml` but never finds it
-
-`parse` and `can_parse` accept the name; `LOCK_FILES` lists only `.yml`.
-
-Reported by: installed.
 
 ## BUG-047 - ncu calls a pnpm peer declaration stale when a dev dependency names the same package
 
@@ -595,14 +565,6 @@ unknown.
 
 Reported by: installed, registries.
 
-## BUG-056 - ccu's crates.io client hides an unreadable newest release
-
-It warns on stderr, skips the version and reports an older one as latest. The sparse client, in the same
-crate, fails the lookup because "an unreadable newest release must not leave an older one reported as
-latest". npm and PyPI also skip; **[external]** PyPI has legacy versions for which that may be right.
-
-Reported by: version-model, registries, orchestration.
-
 ## BUG-057 - ncu can recommend a deprecated release
 
 `deprecated` is discarded with `HashMap<String, serde_json::Value>`. Since the `latest` tag is no longer a
@@ -637,20 +599,6 @@ core.
 
 Reported by: version-model, registries.
 
-## BUG-061 - A failed HTTP client builder falls back to a client with no timeout
-
-All registry clients set a timeout but fall back to a bare `reqwest::Client` if the builder fails, so one
-stalled connection can then hang the run.
-
-Reported by: registries, global.
-
-## BUG-062 - A timeout while reading a response body is reported as malformed data
-
-The three API clients hard-code `Parse` for any `response.json()` error. The `is_decode` branch in
-`classify_transport` was written for this but only runs on `send()` errors.
-
-Reported by: registries.
-
 ## BUG-063 - Some registry statuses are misdescribed
 
 - ccu documents `RateLimited` as covering a 403 with a rate-limit body; no code inspects a 403.
@@ -684,12 +632,6 @@ order.
 
 Reported by: registries, global, write-back, orchestration.
 
-## BUG-067 - User agents hard-code version 0.1.0
-
-crates.io, PyPI and GitHub requests; the crates.io one also names a different repository URL.
-
-Reported by: registries, global.
-
 # Version rules
 
 ## BUG-068 - "Same major" ignores the epoch
@@ -702,19 +644,15 @@ Reported by: version-model, global, orchestration.
 ## BUG-069 - PEP 440 pre-release spellings sort wrongly
 
 `c`, `pre` and `preview` are spellings of `rc`, but `marker_rank` puts them below it, so `1.0pre2 < 1.0rc1`.
+Blocked on STR-002: merging the ranks in the shared `Version` would also merge Cargo and npm tags such as
+`-pre1` and `-rc1`.
 
 Reported by: version-model.
 
 ## BUG-070 - PEP 440 ordered comparisons consider local and post segments
 
 `<=` and `>` should ignore a candidate's local segment, as `==` already does, and `>1.0` should not match
-`1.0.post1`.
-
-Reported by: version-model.
-
-## BUG-071 - Precision is clamped at three segments
-
-`~=1.4.5.0` and `==1.2.3.4.*` match too widely.
+`1.0.post1`. Blocked on STR-002: the shared `VersionSpec` variants serve Cargo and npm too.
 
 Reported by: version-model.
 
@@ -884,10 +822,6 @@ Reported by: registries, global.
 
 The check compares the checkout with its upstream, not the installed binary with the checkout. After `git pull` with no
 reinstall the row says up to date. Cargo records no commit for path installs, so this is unknown.
-
-Reported by: global.
-
-## BUG-091 - `ccu -g` reads a failed `git status` as a clean tree
 
 Reported by: global.
 

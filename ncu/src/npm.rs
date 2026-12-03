@@ -1,117 +1,17 @@
-use check_updates_core::{PackageInfo, Version};
+use check_updates_core::PackageInfo;
+use check_updates_core::fetch::{
+    FetchClient, Registry, Release, classify_status, classify_transport, package_info,
+};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
+pub use check_updates_core::fetch::{FetchError, FetchErrorKind};
+
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
-
-/// Why a registry fetch failed.
-///
-/// Every failure used to collapse into one opaque string, so a
-/// rate-limited or offline run was indistinguishable from "this package does
-/// not exist". Callers classify with [`FetchErrorKind`] rather than matching
-/// on message text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FetchErrorKind {
-    /// The registry answered 404: the package genuinely is not there.
-    NotFound,
-    /// 429: back off and retry later.
-    RateLimited,
-    /// 5xx: the registry is broken, the package may well exist.
-    ServerError,
-    /// Any other non-success status.
-    HttpStatus,
-    /// The request timed out.
-    Timeout,
-    /// Connection / DNS / TLS failure: no answer at all.
-    Network,
-    /// A response arrived but was not the JSON we expect.
-    Parse,
-    /// The registry answered, but not one version string was usable.
-    NoUsableVersions,
-    /// Versions exist but all are prereleases and `--pre-release` is off.
-    NoStableVersions,
-    /// The worker task panicked or was cancelled.
-    TaskFailed,
-}
-
-impl FetchErrorKind {
-    /// True only for the one kind that means "this package does not exist".
-    pub fn is_missing(self) -> bool {
-        matches!(self, Self::NotFound)
-    }
-
-    /// Stable machine-readable tag for the `--json` envelope.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NotFound => "not_found",
-            Self::RateLimited => "rate_limited",
-            Self::ServerError => "server_error",
-            Self::HttpStatus => "http_status",
-            Self::Timeout => "timeout",
-            Self::Network => "network",
-            Self::Parse => "parse",
-            Self::NoUsableVersions => "no_usable_versions",
-            Self::NoStableVersions => "no_stable_versions",
-            Self::TaskFailed => "task_failed",
-        }
-    }
-}
-
-/// A classified fetch failure that always carries the package it belongs to.
-#[derive(Debug, Clone)]
-pub struct FetchError {
-    pub package: String,
-    pub kind: FetchErrorKind,
-    pub detail: String,
-}
-
-impl FetchError {
-    pub fn new(
-        package: impl Into<String>,
-        kind: FetchErrorKind,
-        detail: impl Into<String>,
-    ) -> Self {
-        Self {
-            package: package.into(),
-            kind,
-            detail: detail.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for FetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.detail)
-    }
-}
-
-impl std::error::Error for FetchError {}
-
-fn classify_transport(err: &reqwest::Error) -> FetchErrorKind {
-    if err.is_timeout() {
-        FetchErrorKind::Timeout
-    } else if err.is_decode() {
-        FetchErrorKind::Parse
-    } else {
-        FetchErrorKind::Network
-    }
-}
-
-fn classify_status(status: reqwest::StatusCode) -> FetchErrorKind {
-    if status == reqwest::StatusCode::NOT_FOUND {
-        FetchErrorKind::NotFound
-    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        FetchErrorKind::RateLimited
-    } else if status.is_server_error() {
-        FetchErrorKind::ServerError
-    } else {
-        FetchErrorKind::HttpStatus
-    }
-}
 
 /// Percent-encode a package name for use as a single registry path segment.
 ///
@@ -122,30 +22,6 @@ fn classify_status(status: reqwest::StatusCode) -> FetchErrorKind {
 /// a package name is already path-safe.
 fn encode_package_name(name: &str) -> String {
     name.replace('/', "%2F")
-}
-
-/// Emit a one-line summary of registry version strings we could not read.
-fn warn_unparsed(name: &str, unparsed: &[String]) {
-    if unparsed.is_empty() {
-        return;
-    }
-    let mut shown: Vec<&str> = unparsed.iter().take(3).map(String::as_str).collect();
-    shown.sort_unstable();
-    let more = unparsed.len().saturating_sub(shown.len());
-    let suffix = if more > 0 {
-        format!(" (and {more} more)")
-    } else {
-        String::new()
-    };
-    eprintln!(
-        "warning: {}: {} version{} from the npm registry could not be parsed and {} skipped: {}{}",
-        name,
-        unparsed.len(),
-        if unparsed.len() == 1 { "" } else { "s" },
-        if unparsed.len() == 1 { "was" } else { "were" },
-        shown.join(", "),
-        suffix
-    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,17 +38,14 @@ struct NpmPackageResponse {
 
 #[derive(Clone)]
 pub struct NpmClient {
-    client: reqwest::Client,
+    client: FetchClient,
     include_prerelease: bool,
 }
 
 impl NpmClient {
     pub fn new(include_prerelease: bool) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: Registry::Npm.client(),
             include_prerelease,
         }
     }
@@ -193,6 +66,7 @@ impl NpmClient {
 
         let response = self
             .client
+            .get(name)?
             .get(&url)
             .header("Accept", "application/json")
             .send()
@@ -201,13 +75,13 @@ impl NpmClient {
                 FetchError::new(
                     name,
                     classify_transport(&e),
-                    format!("Failed to fetch package '{name}': {e}"),
+                    format!("Failed to fetch package '{name}': {}", e.without_url()),
                 )
             })?;
 
         let status = response.status();
         if !status.is_success() {
-            let kind = classify_status(status);
+            let kind = classify_status(status, &[StatusCode::NOT_FOUND]);
             let detail = match kind {
                 FetchErrorKind::NotFound => format!("Package '{name}' not found on npm"),
                 FetchErrorKind::RateLimited => {
@@ -221,8 +95,11 @@ impl NpmClient {
         let data: NpmPackageResponse = response.json().await.map_err(|e| {
             FetchError::new(
                 name,
-                FetchErrorKind::Parse,
-                format!("Failed to parse npm response for '{name}': {e}"),
+                classify_transport(&e),
+                format!(
+                    "Failed to read npm response for '{name}': {}",
+                    e.without_url()
+                ),
             )
         })?;
 
@@ -235,113 +112,29 @@ impl NpmClient {
         name: &str,
         data: NpmPackageResponse,
     ) -> std::result::Result<PackageInfo, FetchError> {
-        // Parse every published version first, then filter. `core::Version`
-        // is strict since wave 1, so unreadable strings are dropped - count
-        // them instead of swallowing them.
-        let mut unparsed: Vec<String> = Vec::new();
-        let mut all_versions: Vec<Version> = Vec::new();
-        for key in data.versions.keys() {
-            match Version::from_str(key) {
-                Ok(v) => all_versions.push(v),
-                Err(_) => unparsed.push(key.clone()),
-            }
-        }
-        warn_unparsed(name, &unparsed);
-        all_versions.sort();
-
-        // A package where nothing parsed used to produce
-        // `latest = 0.0.0`, which compares below every installed version and
-        // renders as "All dependencies are up to date!" - a total failure
-        // presented as a clean result. Fail loudly, as ccu does.
-        if all_versions.is_empty() {
+        if data.name != name {
             return Err(FetchError::new(
                 name,
-                FetchErrorKind::NoUsableVersions,
+                FetchErrorKind::Parse,
                 format!(
-                    "No usable versions for package '{name}' ({} unreadable of {} published)",
-                    unparsed.len(),
-                    data.versions.len()
+                    "npm returned metadata for '{}' when asked for '{name}'",
+                    data.name
                 ),
             ));
         }
-
-        let versions: Vec<Version> = if self.include_prerelease {
-            all_versions.clone()
-        } else {
-            all_versions
-                .iter()
-                .filter(|v| !v.is_prerelease())
-                .cloned()
-                .collect()
-        };
-
-        if versions.is_empty() {
-            return Err(FetchError::new(
-                name,
-                FetchErrorKind::NoStableVersions,
-                format!(
-                    "No stable versions found for package '{name}' (use --pre-release to include pre-releases)"
-                ),
-            ));
-        }
-
-        // `latest` must obey the prerelease policy, so a `dist-tags.latest`
-        // pointing at a prerelease is not used without `-p` - otherwise
-        // `--force` writes a prerelease the user asked to exclude.
-        let tagged_latest = data
-            .dist_tags
-            .get("latest")
-            .and_then(|v| Version::from_str(v).ok())
-            .filter(|v| self.include_prerelease || !v.is_prerelease());
-
-        let newest = versions
-            .last()
-            .ok_or_else(|| {
-                FetchError::new(
-                    name,
-                    FetchErrorKind::NoUsableVersions,
-                    format!("No versions found for package '{name}'"),
-                )
-            })?
-            .clone();
-
-        // The `latest` tag never caps the reported version, in either mode.
-        //
-        // `dist-tags.latest` is whatever was published most recently without an
-        // explicit `--tag`. It is not "the highest version": a maintainer who
-        // backports 1.5.1 after shipping 2.0.0 moves the tag backwards, and it
-        // stays there.
-        //
-        // In that state neither npm tool mentions 2.0.0. `npm update` resolves
-        // inside the declared range, so it stops at 1.5.1; `npm outdated`
-        // prints the tag in its Latest column, so it also says 1.5.1. Capping
-        // here would reproduce that blind spot in the one tool whose job is to
-        // cover it.
-        //
-        // The tag is not discarded - it still decides `latest` whenever it is
-        // the highest admissible version. Reporting the higher release is a
-        // reporting decision only: severity classifies the jump and
-        // `will_update` keeps it behind `--force`.
-        let latest = tagged_latest.map_or(newest.clone(), |tag| tag.max(newest));
-
-        let latest_stable = versions.iter().rfind(|v| !v.is_prerelease()).cloned();
-
-        // Map publish dates from the npm `time` field. Skip the
-        // "created"/"modified" meta-entries since they're not version keys.
-        let mut published_at: HashMap<String, String> = HashMap::new();
-        for v in &versions {
-            if let Some(date) = data.time.get(&v.original) {
-                published_at.insert(v.original.clone(), date.clone());
-            }
-        }
-
-        Ok(PackageInfo {
-            name: data.name,
-            versions,
-            latest,
-            latest_stable,
-            published_at,
-        })
+        let releases = data.versions.keys().map(|version| Release {
+            version,
+            published_at: data.time.get(version).map(String::as_str),
+        });
+        // The latest tag can add a candidate, but never caps the release list.
+        // See reference/resolution-principles.md.
+        package_info(
+            name,
+            data.name,
+            releases,
+            data.dist_tags.get("latest").map(String::as_str),
+            self.include_prerelease,
+        )
     }
 
     /// Get multiple packages concurrently with progress callback and rate limiting
@@ -352,7 +145,7 @@ impl NpmClient {
     ) -> Vec<(String, std::result::Result<PackageInfo, FetchError>)> {
         let total = names.len();
         let progress_callback = Arc::new(progress_callback);
-        let semaphore = Arc::new(Semaphore::new(10));
+        let semaphore = Arc::new(Semaphore::new(Registry::Npm.concurrency()));
         // Completions arrive out of order under the semaphore, so
         // report a real completion count, not a spawn index.
         let completed = Arc::new(AtomicUsize::new(0));
@@ -431,7 +224,10 @@ mod tests {
         "name": "demo",
         "dist-tags": { "latest": "2.0.0-rc.1" },
         "versions": { "1.4.0": {}, "1.5.0": {}, "2.0.0-rc.1": {} },
-        "time": { "1.5.0": "2024-03-01T00:00:00Z" }
+        "time": {
+            "1.5.0": "2024-03-01T00:00:00Z",
+            "2.0.0-rc.1": "2024-04-01T00:00:00Z"
+        }
     }"#;
 
     #[test]
@@ -540,6 +336,10 @@ mod tests {
             info.published_at.get("1.5.0").map(String::as_str),
             Some("2024-03-01T00:00:00Z")
         );
+        assert_eq!(
+            info.published_at.get("2.0.0-rc.1").map(String::as_str),
+            Some("2024-04-01T00:00:00Z")
+        );
     }
 
     #[test]
@@ -553,15 +353,15 @@ mod tests {
     #[test]
     fn status_classification_separates_missing_from_transient() {
         assert_eq!(
-            classify_status(reqwest::StatusCode::NOT_FOUND),
+            classify_status(StatusCode::NOT_FOUND, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::NotFound
         );
         assert_eq!(
-            classify_status(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            classify_status(StatusCode::TOO_MANY_REQUESTS, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::RateLimited
         );
         assert_eq!(
-            classify_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+            classify_status(StatusCode::INTERNAL_SERVER_ERROR, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::ServerError
         );
     }

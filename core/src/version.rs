@@ -413,6 +413,9 @@ fn marker_rank(word: &str) -> Option<u8> {
         "dev" => 0,
         "alpha" | "a" => 1,
         "beta" | "b" => 2,
+        // PEP 440 aliases these to rc. The same markers also occur in
+        // distinct SemVer identifiers such as 1.2.3-pre1 and 1.2.3-rc1.
+        // Shared ordering cannot merge them without ecosystem context.
         "pre" | "preview" | "c" => 3,
         "rc" => 4,
         "post" | "rev" | "r" => 5,
@@ -735,6 +738,47 @@ fn declared_precision(v: &Version) -> usize {
     }
 }
 
+fn matches_release_prefix(version: &Version, base: &Version, precision: usize) -> bool {
+    version.epoch == base.epoch
+        && (0..precision).all(|i| {
+            version.release.get(i).copied().unwrap_or(0)
+                == base.release.get(i).copied().unwrap_or(0)
+        })
+}
+
+/// Re-render a long release tuple, optionally retaining the original suffix.
+fn with_long_precision(v: &Version, precision: usize, keep_suffix: bool) -> Version {
+    let mut release = v.release.clone();
+    release.resize(precision, 0);
+    let release_text = release
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    let epoch = if v.epoch == 0 {
+        String::new()
+    } else {
+        format!("{}!", v.epoch)
+    };
+    let mut rendered = if keep_suffix {
+        v.clone()
+    } else {
+        Version {
+            epoch: v.epoch,
+            ..Version::new(v.major, v.minor, v.patch)
+        }
+    };
+    let body = split_epoch(&v.original).map_or(v.original.as_str(), |(_, body)| body);
+    let suffix = if keep_suffix {
+        split_release(body).1
+    } else {
+        ""
+    };
+    rendered.original = format!("{epoch}{release_text}{suffix}");
+    rendered.release = release;
+    rendered
+}
+
 /// Re-render `v` at `precision` release segments.
 ///
 /// Truncating drops any pre-release and local segment, since `1.2.3-rc1`
@@ -899,6 +943,10 @@ impl VersionSpec {
             // the same about build metadata, so this holds for all three
             // ecosystems. `!=` is defined as the inverse of `==` and follows.
             VersionSpec::Pinned(v) => matches_specifier_version(version, v),
+            // These variants carry no ecosystem context. For example,
+            // <=1.0.0 and >1.0.0 use the same representation for Python,
+            // Cargo, and npm. Applying Python's local and post-release
+            // matching rules here would also change the other callers.
             VersionSpec::Minimum(v) => version >= v,
             VersionSpec::Maximum(v) => version <= v,
             VersionSpec::GreaterThan(v) => version > v,
@@ -936,15 +984,10 @@ impl VersionSpec {
                 }
             }
             VersionSpec::Compatible(v) => {
-                // PEP 440: ~=X.Y means >=X.Y, <(X+1).0.0 (lock major only)
-                //          ~=X.Y.Z means >=X.Y.Z, <X.(Y+1).0 (lock major+minor)
-                if version < v {
-                    return false;
-                }
-                match declared_precision(v) {
-                    1 | 2 => version.major == v.major,
-                    _ => version.major == v.major && version.minor == v.minor,
-                }
+                // A compatible release combines a lower bound with a
+                // prefix that omits the final declared release segment.
+                let prefix_len = v.release.len().saturating_sub(1).max(1);
+                version >= v && matches_release_prefix(version, v, prefix_len)
             }
             VersionSpec::Wildcard { prefix, base, .. } => {
                 // Compare parsed numeric fields, never the raw `original` text:
@@ -955,11 +998,12 @@ impl VersionSpec {
                 match prefix.split('.').count() {
                     0 | 1 => version.major == base.major,
                     2 => version.major == base.major && version.minor == base.minor,
-                    _ => {
+                    3 => {
                         version.major == base.major
                             && version.minor == base.minor
                             && version.patch == base.patch
                     }
+                    precision => matches_release_prefix(version, base, precision),
                 }
             }
             VersionSpec::NotEqual(v) => !matches_specifier_version(version, v),
@@ -1092,14 +1136,24 @@ impl VersionSpec {
                 VersionSpec::Tilde(with_precision(new_version, declared_precision(old)))
             }
             VersionSpec::Compatible(old) => {
-                VersionSpec::Compatible(with_precision(new_version, declared_precision(old)))
+                let precision = old.release.len();
+                let version = if precision > 3 {
+                    with_long_precision(new_version, precision, true)
+                } else {
+                    with_precision(new_version, declared_precision(old))
+                };
+                VersionSpec::Compatible(version)
             }
             VersionSpec::Wildcard { prefix, .. } => {
                 // Preserve the original wildcard precision exactly:
                 // "1.*" -> "2.*", "1.2.*" -> "1.3.*", "1.24.0.*" -> "1.26.0.*".
                 // Capping at two segments widened the user's declared precision.
-                let segments = prefix.split('.').count().clamp(1, 3);
-                let base = with_precision(new_version, segments);
+                let precision = prefix.split('.').count();
+                let base = if precision > 3 {
+                    with_long_precision(new_version, precision, false)
+                } else {
+                    with_precision(new_version, precision)
+                };
                 VersionSpec::Wildcard {
                     prefix: base.original.clone(),
                     base,
@@ -1468,6 +1522,43 @@ mod tests {
 
         let narrow = VersionSpec::parse("~=1.4.2").unwrap();
         assert!(!narrow.satisfies(&Version::from_str("1.9.0").unwrap()));
+    }
+
+    #[test]
+    fn long_release_prefixes_match_at_declared_precision() {
+        let cases = [
+            ("~=1.4.5.0", "1.4.5.1", true),
+            ("~=1.4.5.0", "1.4.6", false),
+            ("~=1.4.5.2", "1.4.5.1", false),
+            ("~=1.4.5.0.0", "1.4.5.1", false),
+            ("==1.2.3.4.*", "1.2.3.4.5", true),
+            ("==1.2.3.4.*", "1.2.3.5", false),
+            ("==1.2.3.0.*", "1.2.3", true),
+            ("==1!1.2.3.4.*", "2!1.2.3.4", false),
+        ];
+        for (spec, candidate, matches) in cases {
+            assert_eq!(
+                VersionSpec::parse(spec)
+                    .unwrap()
+                    .satisfies(&Version::from_str(candidate).unwrap()),
+                matches,
+                "{spec} against {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrites_preserve_long_release_precision() {
+        let candidate = Version::from_str("2!3.4.5rc1").unwrap();
+        let cases = [
+            ("~=1.2.3.4", "~=2!3.4.5.0rc1"),
+            ("==1.2.3.4.5.*", "==2!3.4.5.0.0.*"),
+        ];
+        for (spec, expected) in cases {
+            let rewritten = VersionSpec::parse(spec).unwrap().with_version(&candidate);
+            assert_eq!(rewritten.to_string(), expected);
+            assert_eq!(VersionSpec::parse(expected).unwrap(), rewritten);
+        }
     }
 
     // A compound spec that happens to contain a `*` is a range first.

@@ -224,18 +224,8 @@ fn explain_unchecked(spec: &str) -> (UncheckedClass, &'static str) {
     }
     if let Some(alias) = s.strip_prefix("npm:") {
         // `npm:react@next` is a valid alias to a dist-tag, not a typo.
-        let tag = alias
-            .char_indices()
-            .skip(1)
-            .filter(|(_, c)| *c == '@')
-            .last()
-            .map(|(i, _)| &alias[i + 1..]);
-        if tag.is_some_and(|t| {
-            !t.is_empty()
-                && !t.chars().any(|c| c.is_ascii_digit())
-                && t.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        }) {
+        let (name, selector) = split_alias(alias);
+        if is_package_name(name) && is_tag_candidate(selector.trim()) {
             return (
                 UncheckedClass::UnsupportedSource,
                 "npm: alias to a dist-tag; there is no range to compare",
@@ -244,7 +234,9 @@ fn explain_unchecked(spec: &str) -> (UncheckedClass, &'static str) {
         return (UncheckedClass::InvalidDeclaration, "malformed npm: alias");
     }
     if starts(&[
-        "git",
+        "git:",
+        "git+",
+        "git@",
         "github:",
         "gitlab:",
         "bitbucket:",
@@ -262,11 +254,7 @@ fn explain_unchecked(spec: &str) -> (UncheckedClass, &'static str) {
             "GitHub shorthand; newer commits or tags are not checked",
         );
     }
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !s.chars().any(|c| c.is_ascii_digit())
-    {
+    if is_tag_candidate(s) {
         return (
             UncheckedClass::UnsupportedSource,
             "dist-tag; there is no range to compare",
@@ -296,31 +284,16 @@ pub struct RegistrySpecifier<'a> {
 /// (`user/repo`), dist-tags (`latest`, `next`), tarball paths and `npm:`
 /// aliases; npm's specifier grammar is open-ended, so it would have kept
 /// forgetting new ones. The allow-list inverts the failure mode: an unknown
-/// specifier is silently skipped rather than turned into a bogus registry
-/// query (a 404 in the error list, or worse a real unrelated package).
+/// specifier is reported as unchecked before any registry query.
 ///
-/// Accepted: an optional `npm:<name>@` alias prefix followed by text made only
-/// of semver-range characters and containing at least one digit, plus the
-/// "any version" spellings `*` and `""`. That admits `^1.2.3`, `~1.2`, `1.x`,
-/// `>=1 <2`, `^17 || ^18`, `1.2.3-beta.1`. It rejects anything containing `:`,
-/// `/` or `#`, and anything digit-free.
+/// Bare selectors that could be dist-tags must match npm's loose range syntax.
+/// Compound ranges still use a character filter so core can report ranges it
+/// cannot model, such as `^17 || ^18`.
 pub fn classify_specifier(version_str: &str) -> Option<RegistrySpecifier<'_>> {
     let s = version_str.trim();
 
     if let Some(rest) = s.strip_prefix("npm:") {
-        // `npm:@scope/pkg@^1.0.0` - the separating `@` is the last one, and a
-        // leading `@` belongs to the scope.
-        let split = rest
-            .char_indices()
-            .skip(1)
-            .filter(|(_, c)| *c == '@')
-            .map(|(i, _)| i)
-            .last();
-        let (name, range) = match split {
-            Some(i) => (&rest[..i], &rest[i + 1..]),
-            // `"lodash4": "npm:lodash"` - an alias with no range at all.
-            None => (rest, "*"),
-        };
+        let (name, range) = split_alias(rest);
         if !is_package_name(name) || !is_registry_range(range) {
             return None;
         }
@@ -337,6 +310,13 @@ pub fn classify_specifier(version_str: &str) -> Option<RegistrySpecifier<'_>> {
         })
     } else {
         None
+    }
+}
+
+fn split_alias(alias: &str) -> (&str, &str) {
+    match alias.rsplit_once('@') {
+        Some((name, selector)) if !name.is_empty() => (name, selector),
+        _ => (alias, "*"),
     }
 }
 
@@ -363,12 +343,29 @@ fn is_name_char(c: char) -> bool {
 
 fn is_registry_range(range: &str) -> bool {
     let range = range.trim();
-    if range.is_empty() || range == "*" || range == "x" || range == "X" {
+    if range.is_empty() {
         return true;
     }
+    if is_tag_candidate(range) {
+        // npm and pnpm try loose SemVer before treating a bare selector as a
+        // tag. An x-range can omit minor and patch, but a prerelease suffix
+        // needs all three components. Loose mode allows an omitted hyphen.
+        // Compound forms are handled below.
+        static BARE_RANGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"(?x)\A ~? v* (?:[0-9]+|[xX*])
+                    (?: \.(?:[0-9]+|[xX*])
+                        (?: \.(?:[0-9]+|[xX*])
+                            (?: -?[0-9A-Za-z-]+ (?:\.[0-9A-Za-z-]+)* )?
+                        )?
+                    )?
+                  \z",
+            )
+            .expect("bare npm range regex is valid")
+        });
+        return BARE_RANGE.is_match(range);
+    }
     if !range.chars().any(|c| c.is_ascii_digit()) {
-        // Dist-tags (`latest`, `next`) resolve on the registry but carry no
-        // range we could compare or rewrite, so they are not ours to report.
         return false;
     }
     range.chars().all(|c| {
@@ -378,6 +375,17 @@ fn is_registry_range(range: &str) -> bool {
                 '.' | '-' | '+' | '^' | '~' | '<' | '>' | '=' | '*' | '|' | ',' | ' '
             )
     })
+}
+
+fn is_tag_candidate(spec: &str) -> bool {
+    // npm permits the characters left alone by encodeURIComponent for tags,
+    // after it has checked for file specs such as bare tarball names.
+    !spec.is_empty()
+        && !spec.ends_with(".tgz")
+        && !spec.ends_with(".tar.gz")
+        && spec
+            .chars()
+            .all(|c| is_name_char(c) || matches!(c, '!' | '~' | '*' | '\'' | '(' | ')'))
 }
 
 /// package.json dependency tables ncu reads and writes, in file-conventional order.
@@ -562,8 +570,36 @@ mod tests {
     }
 
     #[test]
+    fn dist_tags_with_digits_are_reported_as_unsupported() {
+        for spec in ["latest-9", "v17-lts", "next-14", "17-lts", "next_14"] {
+            assert!(classify_specifier(spec).is_none(), "{spec}");
+            let alias = format!("npm:@scope/pkg@{spec}");
+            assert!(classify_specifier(&alias).is_none(), "{alias}");
+            for selector in [spec, &alias] {
+                let (class, reason) = explain_unchecked(selector);
+                assert_eq!(class, UncheckedClass::UnsupportedSource);
+                assert!(reason.contains("dist-tag"), "{selector}: {reason}");
+            }
+        }
+    }
+
+    #[test]
     fn plain_ranges_are_accepted_without_an_upstream_override() {
-        for spec in ["^1.2.3", "~1.2", "1.x", ">=1.0.0 <2.0.0", "^17 || ^18", "*"] {
+        for spec in [
+            "^1.2.3",
+            "~1.2",
+            "1.x",
+            ">=1.0.0 <2.0.0",
+            "^17 || ^18",
+            "1.2 - 2.3",
+            "v17",
+            "v17.0.0-lts",
+            "1.2.3beta",
+            "1.2.3-beta.1+build",
+            "x.x",
+            "*",
+            "",
+        ] {
             let parsed = classify_specifier(spec).unwrap_or_else(|| panic!("{spec}"));
             assert!(parsed.upstream.is_none());
             assert_eq!(parsed.range, spec);

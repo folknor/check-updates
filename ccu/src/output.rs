@@ -1,5 +1,5 @@
-use crate::global::{GlobalCheck, GlobalSource};
-use check_updates_core::UpdateSeverity;
+use crate::global::{GlobalCheck, Origin};
+use check_updates_core::output::render_global_versions;
 use colored::Colorize;
 
 // Re-export TableRenderer from core for convenience
@@ -24,15 +24,15 @@ impl GlobalTableRenderer {
     pub fn render(&self, checks: &[GlobalCheck]) {
         let registry_checks: Vec<&GlobalCheck> = checks
             .iter()
-            .filter(|c| c.package.source == GlobalSource::Registry)
+            .filter(|c| matches!(c.package.origin, Origin::Registry))
             .collect();
         let git_checks: Vec<&GlobalCheck> = checks
             .iter()
-            .filter(|c| c.package.source == GlobalSource::Git)
+            .filter(|c| matches!(c.package.origin, Origin::Git { .. }))
             .collect();
         let path_checks: Vec<&GlobalCheck> = checks
             .iter()
-            .filter(|c| c.package.source == GlobalSource::Path)
+            .filter(|c| matches!(c.package.origin, Origin::Path { .. }))
             .collect();
 
         let mut first_group = true;
@@ -59,103 +59,12 @@ impl GlobalTableRenderer {
     }
 
     fn render_registry_group(&self, header: &str, checks: &[&GlobalCheck]) {
-        let updates: Vec<&&GlobalCheck> = checks.iter().filter(|c| c.has_update).collect();
-
-        println!("{header}");
-
-        if updates.is_empty() {
-            println!("  All packages up to date.");
-        } else {
-            self.render_registry_rows(&updates);
-        }
-    }
-
-    fn render_registry_rows(&self, checks: &[&&GlobalCheck]) {
-        // Widths are counted in `char`s to match the `{:<w$}` padding below,
-        // which goes through `Formatter::pad` and measures `chars().count()`.
-        // See `check_updates_core::output` for the full reasoning, including
-        // why display width (`unicode-width`) is deliberately not used.
-        let max_name = checks
-            .iter()
-            .map(|c| c.package.name.chars().count())
-            .max()
-            .unwrap_or(0);
-        let max_installed = checks
-            .iter()
-            .map(|c| c.package.installed_version.to_string().chars().count())
-            .max()
-            .unwrap_or(0);
-        // Measured over exactly what the row printer emits, empty fallback
-        // included, rather than over the `Some` values only. `has_update` is a
-        // plain bool that nothing ties to `latest_version` being `Some`, so a
-        // row with no latest version is not ruled out by the types; it renders
-        // as an empty cell either way, but the width must come from the same
-        // expression as the cell or the column can stop lining up.
-        let max_latest = checks
-            .iter()
-            .map(|c| {
-                c.latest_version
-                    .as_ref()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default()
-                    .chars()
-                    .count()
-            })
-            .max()
-            .unwrap_or(0);
-
-        let mut sorted = checks.to_vec();
-        sorted.sort_by_key(|a| a.package.name.to_lowercase());
-
-        for check in sorted {
-            let latest_str = check
-                .latest_version
-                .as_ref()
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default();
-
-            let severity_str = match check.update_severity() {
-                Some(UpdateSeverity::Major) => {
-                    if self.show_colors {
-                        "MAJOR".red().to_string()
-                    } else {
-                        "MAJOR".to_string()
-                    }
-                }
-                Some(UpdateSeverity::Minor) => {
-                    if self.show_colors {
-                        "minor".yellow().to_string()
-                    } else {
-                        "minor".to_string()
-                    }
-                }
-                Some(UpdateSeverity::Patch) => {
-                    if self.show_colors {
-                        "patch".green().to_string()
-                    } else {
-                        "patch".to_string()
-                    }
-                }
-                None => String::new(),
-            };
-
-            // Trimmed on the right: the severity is the last column and is
-            // empty when `update_severity()` returns `None`, which would leave
-            // the row ending in the latest-version padding plus the separator.
-            // Everything that carries meaning is to the left, so trimming
-            // cannot disturb the alignment.
-            let row = format!(
-                "  {:<name_w$}  {:>inst_w$} → {:<to_w$}  {}",
-                check.package.name,
-                check.package.installed_version.to_string(),
-                latest_str,
-                severity_str,
-                name_w = max_name,
-                inst_w = max_installed,
-                to_w = max_latest,
-            );
-            println!("{}", row.trim_end());
-        }
+        render_global_versions(
+            header,
+            checks.iter().copied(),
+            |package| (&package.name, package.installed_version.as_ref()),
+            self.show_colors,
+        );
     }
 
     /// Render a group that shows commits behind (used for both git and path sources)
@@ -164,7 +73,7 @@ impl GlobalTableRenderer {
         // let "All packages up to date." cover a package we could not check.
         let updates: Vec<&&GlobalCheck> = checks
             .iter()
-            .filter(|c| c.has_update || c.has_dirty_changes || c.check_failed)
+            .filter(|c| c.verdict.needs_attention())
             .collect();
 
         println!("{header}");
@@ -177,8 +86,7 @@ impl GlobalTableRenderer {
     }
 
     fn render_commits_rows(&self, checks: &[&&GlobalCheck], show_hash: bool) {
-        // Counted in `char`s to match `{:<w$}` padding - see
-        // `render_registry_rows` above.
+        // Counted in chars to match the formatting width.
         let max_name = checks
             .iter()
             .map(|c| c.package.name.chars().count())
@@ -191,18 +99,17 @@ impl GlobalTableRenderer {
         for check in sorted {
             let mut status_parts: Vec<String> = Vec::new();
 
-            if check.check_failed {
-                let unknown = "could not check";
+            if let Some(reason) = check.verdict.reason() {
+                let unknown = format!("could not check: {reason}");
                 if self.show_colors {
                     status_parts.push(unknown.dimmed().to_string());
                 } else {
-                    status_parts.push(unknown.to_string());
+                    status_parts.push(unknown);
                 }
             }
 
-            if let Some(n) = check.commits_behind
+            if let Some(n) = check.verdict.commits_behind()
                 && n > 0
-                && !check.check_failed
             {
                 let behind_str = if n == 1 {
                     "1 commit behind".to_string()
@@ -216,7 +123,7 @@ impl GlobalTableRenderer {
                 }
             }
 
-            if check.has_dirty_changes {
+            if check.verdict.dirty() == Some(true) {
                 let dirty = "dirty";
                 if self.show_colors {
                     status_parts.push(dirty.red().to_string());
@@ -228,16 +135,12 @@ impl GlobalTableRenderer {
             let status = status_parts.join(", ");
 
             if show_hash {
-                let hash_str = check
-                    .package
-                    .git_hash
-                    .as_deref()
-                    // Truncate to 7 characters on a char boundary: slicing
-                    // `&h[..7]` would panic if byte 7 fell inside a codepoint.
-                    // Git hashes are hex, but the value is read out of
-                    // `.crates.toml`, which we do not control.
-                    .map(|h| h.char_indices().nth(7).map_or(h, |(i, _)| &h[..i]))
-                    .unwrap_or(MISSING_HASH);
+                let hash_str = match &check.package.origin {
+                    Origin::Git { git_hash, .. } => git_hash.as_deref(),
+                    _ => None,
+                }
+                .map(|hash| hash.char_indices().nth(7).map_or(hash, |(i, _)| &hash[..i]))
+                .unwrap_or(MISSING_HASH);
 
                 // Padded like every other column. The truncation above caps the
                 // hash at 7 chars and the placeholder is 7 chars, so this is a
@@ -254,10 +157,6 @@ impl GlobalTableRenderer {
                 );
                 println!("{}", row.trim_end());
             } else {
-                // Trimmed for the same reason as elsewhere: `status` is the
-                // last column and can be empty, for instance when a package is
-                // flagged as having an update but the commit count came back
-                // absent.
                 let row = format!(
                     "  {:<name_w$}  {}",
                     check.package.name,

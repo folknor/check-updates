@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use toml::Value;
 
 /// Detected Cargo.toml file
@@ -22,24 +22,39 @@ impl ProjectDetector {
 
     /// Detect all Cargo.toml files in the project (root + workspace members)
     pub fn detect(&self) -> Result<Vec<DetectedFile>> {
-        let mut detected = Vec::new();
-
-        // Check for Cargo.toml in project root
         let cargo_toml = self.project_path.join("Cargo.toml");
         if !cargo_toml.exists() {
-            return Ok(detected);
+            return Ok(Vec::new());
         }
+        let parsed = Self::read_manifest(&cargo_toml)?;
+        self.detect_from_manifest(&cargo_toml, &parsed)
+    }
 
-        detected.push(DetectedFile {
-            path: cargo_toml.clone(),
-        });
+    /// Discover manifests and resolve the workspace root from the same local manifest.
+    pub fn detect_with_workspace_root(&self) -> Result<(Vec<DetectedFile>, PathBuf)> {
+        let cargo_toml = self.project_path.join("Cargo.toml");
+        if !cargo_toml.exists() {
+            return Ok((Vec::new(), self.resolve_workspace_root(None)));
+        }
+        let parsed = Self::read_manifest(&cargo_toml)?;
+        let detected = self.detect_from_manifest(&cargo_toml, &parsed)?;
+        Ok((detected, self.resolve_workspace_root(Some(&parsed))))
+    }
 
-        // Parse root Cargo.toml to find workspace members
-        let content = fs::read_to_string(&cargo_toml)
-            .with_context(|| format!("Failed to read {}", cargo_toml.display()))?;
+    fn read_manifest(path: &Path) -> Result<Value> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        toml::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
+    }
 
-        let parsed: Value = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", cargo_toml.display()))?;
+    fn detect_from_manifest(
+        &self,
+        cargo_toml: &Path,
+        parsed: &Value,
+    ) -> Result<Vec<DetectedFile>> {
+        let mut detected = vec![DetectedFile {
+            path: cargo_toml.to_path_buf(),
+        }];
 
         // Look for [workspace] section
         if let Some(workspace) = parsed.get("workspace").and_then(|v| v.as_table()) {
@@ -202,14 +217,7 @@ impl ProjectDetector {
         rel.strip_prefix(pat).is_ok()
     }
 
-    /// True when `manifest` parses as TOML and carries a `[workspace]` table.
-    fn declares_workspace(manifest: &std::path::Path) -> bool {
-        let Ok(content) = fs::read_to_string(manifest) else {
-            return false;
-        };
-        let Ok(parsed) = toml::from_str::<Value>(&content) else {
-            return false;
-        };
+    fn declares_workspace(parsed: &Value) -> bool {
         parsed.get("workspace").and_then(|v| v.as_table()).is_some()
     }
 
@@ -227,37 +235,49 @@ impl ProjectDetector {
     ///    this directory as a member,
     /// 3. `project_path` itself, when nothing above applies.
     pub fn workspace_root(&self) -> PathBuf {
-        let start =
-            fs::canonicalize(&self.project_path).unwrap_or_else(|_| self.project_path.clone());
-        let manifest = start.join("Cargo.toml");
+        let parsed = Self::read_manifest(&self.project_path.join("Cargo.toml")).ok();
+        self.resolve_workspace_root(parsed.as_ref())
+    }
 
-        // The directory we were pointed at is itself a workspace root.
-        if Self::declares_workspace(&manifest) {
+    fn resolve_workspace_root(&self, parsed: Option<&Value>) -> PathBuf {
+        if parsed.is_some_and(Self::declares_workspace) {
             return self.project_path.clone();
         }
 
+        let start =
+            fs::canonicalize(&self.project_path).unwrap_or_else(|_| self.project_path.clone());
+
         // Explicit `package.workspace` pointer wins over the upward walk.
-        if let Ok(content) = fs::read_to_string(&manifest)
-            && let Ok(parsed) = toml::from_str::<Value>(&content)
-            && let Some(rel) = parsed
-                .get("package")
-                .and_then(|p| p.get("workspace"))
-                .and_then(|v| v.as_str())
-        {
+        let explicit_root = parsed
+            .and_then(|manifest| manifest.get("package"))
+            .and_then(|p| p.get("workspace"))
+            .and_then(Value::as_str);
+        let rejected_root = if let Some(rel) = explicit_root {
             let candidate = start.join(rel);
             let candidate = fs::canonicalize(&candidate).unwrap_or(candidate);
-            if Self::declares_workspace(&candidate.join("Cargo.toml")) {
+            if candidate != start
+                && Self::read_manifest(&candidate.join("Cargo.toml"))
+                    .is_ok_and(|manifest| Self::declares_workspace(&manifest))
+            {
                 return candidate;
             }
-        }
+            Some(candidate)
+        } else {
+            None
+        };
 
         // Walk upward for the nearest workspace root that claims us.
         for ancestor in start.ancestors().skip(1) {
-            let candidate = ancestor.join("Cargo.toml");
-            if !Self::declares_workspace(&candidate) {
+            if Some(ancestor) == rejected_root.as_deref() {
                 continue;
             }
-            if Self::workspace_claims(ancestor, &start) {
+            let candidate = ancestor.join("Cargo.toml");
+            let Ok(parsed) = Self::read_manifest(&candidate) else {
+                continue;
+            };
+            if Self::declares_workspace(&parsed)
+                && Self::workspace_claims(ancestor, &start, &parsed)
+            {
                 return ancestor.to_path_buf();
             }
         }
@@ -268,9 +288,10 @@ impl ProjectDetector {
     /// True when the workspace rooted at `root` lists `member_dir` as a member and does
     /// not exclude it. A bare `[workspace]` with no `members` field auto-discovers, so any
     /// non-excluded descendant counts.
-    fn workspace_claims(root: &std::path::Path, member_dir: &std::path::Path) -> bool {
+    fn workspace_claims(root: &Path, member_dir: &Path, parsed: &Value) -> bool {
         let root_detector = Self::new(root.to_path_buf());
-        let Ok(detected) = root_detector.detect() else {
+        let Ok(detected) = root_detector.detect_from_manifest(&root.join("Cargo.toml"), parsed)
+        else {
             return false;
         };
         let target = member_dir.join("Cargo.toml");
@@ -452,6 +473,10 @@ mod tests {
 
         // Detection itself stays scoped to the member the user pointed at.
         assert_eq!(detector.detect()?.len(), 1);
+        let (detected, workspace_root) = detector.detect_with_workspace_root()?;
+        assert_eq!(workspace_root, root);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].path, member.join("Cargo.toml"));
         Ok(())
     }
 

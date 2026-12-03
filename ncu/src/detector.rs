@@ -38,7 +38,7 @@ pub struct DetectedFile {
 #[derive(Debug, Clone, Default)]
 struct Membership {
     include: Vec<String>,
-    /// pnpm `!pattern` exclusions.
+    /// Active workspace exclusions after reading the manager's pattern list.
     exclude: Vec<String>,
 }
 
@@ -432,8 +432,8 @@ fn membership_at(
         let mut membership = Membership::default();
         for pattern in patterns.iter().filter_map(|p| p.as_str()) {
             match pattern.strip_prefix('!') {
-                Some(negated) => membership.exclude.push(normalize_pattern(negated)),
-                None => membership.include.push(normalize_pattern(pattern)),
+                Some(negated) => membership.exclude.extend(expanded_patterns(negated)),
+                None => membership.include.extend(expanded_patterns(pattern)),
             }
         }
         return Ok(Some(membership));
@@ -457,14 +457,58 @@ fn membership_at(
     else {
         return Ok(None);
     };
-    Ok(Some(Membership {
-        include: list
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(normalize_pattern)
-            .collect(),
-        exclude: Vec::new(),
-    }))
+    let patterns = list.iter().filter_map(serde_json::Value::as_str);
+    let membership = if locks
+        .first()
+        .is_none_or(|(_, kind)| *kind == LockfileType::Npm)
+    {
+        npm_membership(patterns)
+    } else {
+        Membership {
+            include: patterns.map(normalize_pattern).collect(),
+            exclude: Vec::new(),
+        }
+    };
+    Ok(Some(membership))
+}
+
+fn npm_membership<'a>(patterns: impl Iterator<Item = &'a str>) -> Membership {
+    let mut membership = Membership::default();
+    for raw in patterns {
+        let pattern = raw.trim_start_matches('!');
+        let negated = (raw.len() - pattern.len()) % 2 == 1;
+        let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+        let pattern = normalize_pattern(pattern.trim_start_matches('/'));
+        if negated {
+            membership.exclude.push(pattern);
+        } else {
+            // npm's map-workspaces matches the later positive pattern text
+            // against earlier exclusions, removing any that it matches.
+            membership.exclude.retain(|excluded| {
+                !expanded_patterns(excluded).any(|glob| pattern_matches(&glob, &pattern))
+            });
+            membership.include.push(pattern);
+        }
+    }
+    let exclude: Vec<_> = membership
+        .exclude
+        .iter()
+        .flat_map(|p| expanded_patterns(p))
+        .collect();
+    let include = membership
+        .include
+        .into_iter()
+        .filter(|p| !exclude.iter().any(|glob| pattern_matches(glob, p)))
+        .flat_map(|p| expanded_patterns(&p))
+        .collect();
+    Membership { include, exclude }
+}
+
+/// Expand only the manifest pattern, before a project path is attached.
+fn expanded_patterns(pattern: &str) -> impl Iterator<Item = String> + use<> {
+    brace_expansion::expand(pattern)
+        .into_iter()
+        .map(|pattern| normalize_pattern(&pattern))
 }
 
 /// Whether `membership`, declared at `root`, makes `project` a member.
@@ -491,7 +535,13 @@ fn pattern_matches(pattern: &str, relative: &str) -> bool {
         require_literal_separator: true,
         ..glob::MatchOptions::new()
     };
-    glob::Pattern::new(pattern).is_ok_and(|p| p.matches_with(relative, options))
+    let trailing_globstar = pattern == "**" || pattern.ends_with("/**");
+    glob::Pattern::new(pattern).is_ok_and(|p| {
+        // glob's recursive wildcard consumes complete path components,
+        // including their separators. Here the subject names a directory.
+        p.matches_with(relative, options)
+            || (trailing_globstar && p.matches_with(&format!("{relative}/"), options))
+    })
 }
 
 /// `./packages/*/` and `packages/*` are the same pattern.
@@ -876,6 +926,63 @@ mod tests {
     }
 
     #[test]
+    fn npm_braces_and_negation_control_discovery_and_lock_ownership() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        write_package_json(
+            root,
+            r#"{"name":"root","workspaces":["packages/{a,b,c}","!packages/{b,d}","!!extras/{keep,also}"]}"#,
+        )?;
+        let lockfile = root.join("package-lock.json");
+        fs::write(&lockfile, "{}")?;
+        for path in ["packages/a", "packages/b", "packages/c", "extras/keep"] {
+            write_package_json(&root.join(path), "{}")?;
+        }
+
+        let workspace = ProjectDetector::new(root.to_path_buf()).workspace()?;
+        let paths: Vec<_> = workspace
+            .manifests
+            .iter()
+            .map(|manifest| manifest.file.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                root.join("package.json"),
+                root.join("packages/a/package.json"),
+                root.join("packages/c/package.json"),
+                root.join("extras/keep/package.json"),
+            ]
+        );
+
+        let included = ProjectDetector::new(root.join("packages/c")).workspace()?;
+        assert!(matches!(
+            &included.manifests[0].lockfile,
+            LockfileState::Found { path, .. } if path == &lockfile
+        ));
+        let excluded = ProjectDetector::new(root.join("packages/b")).workspace()?;
+        assert!(matches!(
+            excluded.manifests[0].lockfile,
+            LockfileState::None
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn later_npm_positive_pattern_cancels_a_matching_exclusion() {
+        let membership =
+            npm_membership(["packages/**", "!packages/b/**", "packages/b/a"].into_iter());
+        let root = Path::new("root");
+        assert!(claims(&membership, root, &root.join("packages/b/a")));
+        assert!(claims(&membership, root, &root.join("packages/b/other")));
+
+        let membership = npm_membership(["packages/**", "!packages/b/**"].into_iter());
+        assert!(!claims(&membership, root, &root.join("packages/b")));
+        assert!(!claims(&membership, root, &root.join("packages/b/a")));
+        assert!(claims(&membership, root, &root.join("packages/a")));
+    }
+
+    #[test]
     fn yarn_object_workspaces_are_expanded() -> Result<()> {
         let tmp = TempDir::new()?;
         let root = tmp.path();
@@ -1157,6 +1264,10 @@ mod tests {
     fn pnpm_workspace_yaml_declares_members_with_negations() -> Result<()> {
         let tmp = TempDir::new()?;
         pnpm_workspace(tmp.path())?;
+        fs::write(
+            tmp.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/{core,skip}'\n  - '!packages/{skip,other}'\n  - packages/skip\n",
+        )?;
 
         let detected = ProjectDetector::new(tmp.path().to_path_buf())
             .workspace()?

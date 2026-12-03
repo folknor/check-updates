@@ -17,12 +17,15 @@
 //! requires a replacement to be equivalent, ccu queries the original index,
 //! and Cargo.lock records the original source identity.
 
+use check_updates_core::fetch::{
+    FetchClient, FetchError, FetchErrorKind, Registry, Release, classify_status,
+    classify_transport, package_info,
+};
 use check_updates_core::{PackageInfo, Version};
+use reqwest::StatusCode;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-
-use crate::cratesio::{FetchError, FetchErrorKind};
 
 /// A resolved sparse registry: the index URL as configured (used for
 /// fetching) and the canonical identity it is compared by.
@@ -316,7 +319,7 @@ fn parse_index_file(
 ) -> Result<PackageInfo, FetchError> {
     let fail = |detail: String| FetchError::new(name, FetchErrorKind::Parse, detail);
     let mut releases: HashMap<String, bool> = HashMap::new();
-    let mut versions: Vec<Version> = Vec::new();
+    let mut candidates = Vec::new();
 
     for line in body.lines().filter(|l| !l.trim().is_empty()) {
         let record: IndexRecord = serde_json::from_str(line)
@@ -359,57 +362,36 @@ fn parse_index_file(
                 releases.insert(release, record.yanked);
             }
         }
-        let version = Version::from_str(&record.vers).map_err(|_| {
-            fail(format!(
-                "index version {:?} for '{name}' could not be read",
-                record.vers
-            ))
-        })?;
-        if !record.yanked {
-            versions.push(version);
+        if record.yanked {
+            // Even a yanked record must be readable to establish index integrity.
+            Version::from_str(&record.vers).map_err(|_| {
+                fail(format!(
+                    "index version {:?} for '{name}' could not be read",
+                    record.vers
+                ))
+            })?;
+        } else {
+            candidates.push(record.vers);
         }
     }
 
-    versions.sort();
-    let latest_stable = versions.iter().rfind(|v| !v.is_prerelease()).cloned();
-    let usable: Vec<Version> = if include_prerelease {
-        versions
-    } else {
-        versions
-            .into_iter()
-            .filter(|v| !v.is_prerelease())
-            .collect()
-    };
-    let Some(latest) = usable.last().cloned() else {
-        return Err(FetchError::new(
-            name,
-            FetchErrorKind::NoUsableVersions,
-            format!("no usable releases of '{name}' in the registry index"),
-        ));
-    };
-    Ok(PackageInfo {
-        name: name.to_string(),
-        versions: usable,
-        latest,
-        latest_stable,
-        published_at: HashMap::new(),
-    })
+    let candidates = candidates.iter().map(|version| Release {
+        version,
+        published_at: None,
+    });
+    package_info(name, name.to_string(), candidates, None, include_prerelease)
 }
 
 /// Reads crates from sparse registry indexes.
 pub struct SparseClient {
-    client: reqwest::Client,
+    client: FetchClient,
     include_prerelease: bool,
 }
 
 impl SparseClient {
     pub fn new(include_prerelease: bool) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .user_agent("cargo-check-updates (https://github.com/folknor/check-updates)")
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: Registry::Sparse.client(),
             include_prerelease,
         }
     }
@@ -427,66 +409,58 @@ impl SparseClient {
             names.iter().map(|n| (n.clone(), check.clone())).collect()
         };
 
+        let fail = |kind, detail: &str| Self::fail_all(names, registry_name, kind, detail);
+        let client = match self.client.get("config.json") {
+            Ok(client) => client,
+            Err(error) => return fail(error.kind, &error.detail),
+        };
         let config_url = format!("{}/config.json", registry.base());
-        let response = match self.client.get(&config_url).send().await {
+        let response = match client.get(&config_url).send().await {
             Ok(response) => response,
-            Err(e) => {
-                let e = safe_error(e);
-                return names
-                    .iter()
-                    .map(|n| {
-                        (
-                            n.clone(),
-                            RegistryCheck::Failed(FetchError::new(
-                                n.as_str(),
-                                FetchErrorKind::Network,
-                                format!(
-                                    "registry {registry_name}: config.json request failed: {e}"
-                                ),
-                            )),
-                        )
-                    })
-                    .collect();
+            Err(error) => {
+                return fail(
+                    classify_transport(&error),
+                    &format!("config.json request failed: {}", safe_error(error)),
+                );
             }
         };
         let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return all(RegistryCheck::NotChecked(format!(
                 "registry {registry_name} requires authentication, which ccu does not use"
             )));
         }
-        // A registry config must be an object with a string `dl`; anything
-        // else is not evidence the registry is anonymous.
-        let config: Result<serde_json::Value, String> = if status.is_success() {
-            response
-                .json::<serde_json::Value>()
-                .await
-                .map_err(safe_error)
-                .and_then(|c| {
-                    if c.is_object() && c.get("dl").is_some_and(serde_json::Value::is_string) {
-                        Ok(c)
-                    } else {
-                        Err("not a registry configuration object".to_string())
-                    }
-                })
-        } else {
-            Err(format!("status {status}"))
-        };
-        let auth_required = match config.as_ref().map(|c| c.get("auth-required")) {
-            Ok(None) => false,
-            Ok(Some(serde_json::Value::Bool(b))) => *b,
-            Ok(Some(_)) => {
-                return self.fail_all(
-                    names,
-                    registry_name,
-                    "config.json auth-required is not a boolean",
+        if !status.is_success() {
+            // A missing config is a registry failure, irrespective of package existence.
+            return fail(
+                classify_status(status, &[]),
+                &format!("config.json returned {status}"),
+            );
+        }
+
+        let config = match response.json::<serde_json::Value>().await {
+            Ok(config) => config,
+            Err(error) => {
+                return fail(
+                    classify_transport(&error),
+                    &format!("config.json could not be read: {}", safe_error(error)),
                 );
             }
-            Err(e) => {
-                return self.fail_all(
-                    names,
-                    registry_name,
-                    &format!("config.json could not be read ({e})"),
+        };
+        // A registry config must be an object with a string `dl`.
+        if !config.get("dl").is_some_and(serde_json::Value::is_string) {
+            return fail(
+                FetchErrorKind::Parse,
+                "config.json is not a registry configuration object",
+            );
+        }
+        let auth_required = match config.get("auth-required") {
+            None => false,
+            Some(serde_json::Value::Bool(value)) => *value,
+            Some(_) => {
+                return fail(
+                    FetchErrorKind::Parse,
+                    "config.json auth-required is not a boolean",
                 );
             }
         };
@@ -496,6 +470,7 @@ impl SparseClient {
             )));
         }
 
+        // This loop implements the sparse policy of one crate request at a time.
         let mut results = HashMap::new();
         for name in names {
             let check = self.check_one(registry_name, registry, name).await;
@@ -505,9 +480,9 @@ impl SparseClient {
     }
 
     fn fail_all(
-        &self,
         names: &[String],
         registry_name: &str,
+        kind: FetchErrorKind,
         detail: &str,
     ) -> HashMap<String, RegistryCheck> {
         names
@@ -517,7 +492,7 @@ impl SparseClient {
                     n.clone(),
                     RegistryCheck::Failed(FetchError::new(
                         n.as_str(),
-                        FetchErrorKind::HttpStatus,
+                        kind,
                         format!("registry {registry_name}: {detail}"),
                     )),
                 )
@@ -537,16 +512,16 @@ impl SparseClient {
             ));
         };
         let url = format!("{}/{path}", registry.base());
-        let response = match self.client.get(&url).send().await {
+        let client = match self.client.get(name) {
+            Ok(client) => client,
+            Err(error) => return RegistryCheck::Failed(error),
+        };
+        let response = match client.get(&url).send().await {
             Ok(r) => r,
             Err(e) => {
                 return RegistryCheck::Failed(FetchError::new(
                     name,
-                    if e.is_timeout() {
-                        FetchErrorKind::Timeout
-                    } else {
-                        FetchErrorKind::Network
-                    },
+                    classify_transport(&e),
                     format!(
                         "registry {registry_name}: index request for '{name}' failed: {}",
                         safe_error(e)
@@ -555,19 +530,13 @@ impl SparseClient {
             }
         };
         let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return RegistryCheck::NotChecked(format!(
                 "registry {registry_name} requires authentication, which ccu does not use"
             ));
         }
         if !status.is_success() {
-            let kind = if status == reqwest::StatusCode::NOT_FOUND {
-                FetchErrorKind::NotFound
-            } else if status.is_server_error() {
-                FetchErrorKind::ServerError
-            } else {
-                FetchErrorKind::HttpStatus
-            };
+            let kind = classify_status(status, &[StatusCode::NOT_FOUND]);
             return RegistryCheck::Failed(FetchError::new(
                 name,
                 kind,
@@ -584,7 +553,7 @@ impl SparseClient {
             },
             Err(e) => RegistryCheck::Failed(FetchError::new(
                 name,
-                FetchErrorKind::Network,
+                classify_transport(&e),
                 format!("registry {registry_name}: '{name}': {}", safe_error(e)),
             )),
         }
@@ -615,6 +584,16 @@ mod tests {
         let info = parse_index_file("foo", body, false).unwrap();
         assert_eq!(info.latest.to_string(), "1.0.5");
         assert_eq!(info.versions.len(), 2);
+    }
+
+    #[test]
+    fn prerelease_only_index_explains_how_to_enable_prereleases() {
+        let body = r#"{"name":"foo","vers":"1.0.0-rc.1","yanked":false}"#;
+        let error = parse_index_file("foo", body, false).expect_err("prereleases are disabled");
+        assert_eq!(error.kind, FetchErrorKind::NoStableVersions);
+        assert!(error.detail.contains("--pre-release"));
+        let info = parse_index_file("foo", body, true).expect("prereleases are enabled");
+        assert_eq!(info.latest.original, "1.0.0-rc.1");
     }
 
     // An unreadable record fails the whole lookup: it might be the newest.

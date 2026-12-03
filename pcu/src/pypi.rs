@@ -1,144 +1,22 @@
 use anyhow::Result;
-use check_updates_core::{PackageInfo, Version};
+use check_updates_core::PackageInfo;
+use check_updates_core::fetch::{
+    FetchClient, Registry, Release, classify_status, classify_transport, package_info,
+};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
-/// Why a registry fetch failed.
-///
-/// Every failure used to collapse into one opaque string that
-/// `main.rs` printed under "Packages not found on PyPI:". A rate-limited or
-/// offline run therefore told the user their packages do not exist. Callers
-/// classify with [`FetchErrorKind`] instead of reading the message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FetchErrorKind {
-    /// The index answered 404: the package genuinely is not there.
-    NotFound,
-    /// 429: back off and retry later.
-    RateLimited,
-    /// 5xx: the index is broken, the package may well exist.
-    ServerError,
-    /// Any other non-success status.
-    HttpStatus,
-    /// The request timed out.
-    Timeout,
-    /// Connection / DNS / TLS failure: no answer at all.
-    Network,
-    /// A response arrived but was not the JSON we expect.
-    Parse,
-    /// The index answered, but not one version string was usable.
-    NoUsableVersions,
-    /// Versions exist but all are prereleases and `--pre-release` is off.
-    NoStableVersions,
-    /// The worker task panicked or was cancelled.
-    TaskFailed,
-}
+pub use check_updates_core::fetch::{FetchError, FetchErrorKind};
 
-impl FetchErrorKind {
-    /// True only for the one kind that means "this package does not exist".
-    pub fn is_missing(self) -> bool {
-        matches!(self, Self::NotFound)
-    }
-
-    /// Stable machine-readable tag for the `--json` envelope.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NotFound => "not_found",
-            Self::RateLimited => "rate_limited",
-            Self::ServerError => "server_error",
-            Self::HttpStatus => "http_status",
-            Self::Timeout => "timeout",
-            Self::Network => "network",
-            Self::Parse => "parse",
-            Self::NoUsableVersions => "no_usable_versions",
-            Self::NoStableVersions => "no_stable_versions",
-            Self::TaskFailed => "task_failed",
-        }
-    }
-}
-
-/// A classified fetch failure that always carries the package it belongs to.
-#[derive(Debug, Clone)]
-pub struct FetchError {
-    pub package: String,
-    pub kind: FetchErrorKind,
-    pub detail: String,
-}
-
-impl FetchError {
-    pub fn new(
-        package: impl Into<String>,
-        kind: FetchErrorKind,
-        detail: impl Into<String>,
-    ) -> Self {
-        Self {
-            package: package.into(),
-            kind,
-            detail: detail.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for FetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.detail)
-    }
-}
-
-impl std::error::Error for FetchError {}
-
-fn classify_transport(err: &reqwest::Error) -> FetchErrorKind {
-    if err.is_timeout() {
-        FetchErrorKind::Timeout
-    } else if err.is_decode() {
-        FetchErrorKind::Parse
-    } else {
-        FetchErrorKind::Network
-    }
-}
-
-fn classify_status(status: reqwest::StatusCode) -> FetchErrorKind {
-    if status == reqwest::StatusCode::NOT_FOUND {
-        FetchErrorKind::NotFound
-    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        FetchErrorKind::RateLimited
-    } else if status.is_server_error() {
-        FetchErrorKind::ServerError
-    } else {
-        FetchErrorKind::HttpStatus
-    }
-}
-
-/// Emit a one-line summary of index version strings we could not read.
-fn warn_unparsed(name: &str, unparsed: &[String]) {
-    if unparsed.is_empty() {
-        return;
-    }
-    let mut shown: Vec<&str> = unparsed.iter().take(3).map(String::as_str).collect();
-    shown.sort_unstable();
-    let more = unparsed.len().saturating_sub(shown.len());
-    let suffix = if more > 0 {
-        format!(" (and {more} more)")
-    } else {
-        String::new()
-    };
-    eprintln!(
-        "warning: {}: {} version{} from PyPI could not be parsed and {} skipped: {}{}",
-        name,
-        unparsed.len(),
-        if unparsed.len() == 1 { "" } else { "s" },
-        if unparsed.len() == 1 { "was" } else { "were" },
-        shown.join(", "),
-        suffix
-    );
-}
+use crate::parsers::pep508::normalize_name;
 
 /// Client for querying PyPI API
 pub struct PyPiClient {
-    client: reqwest::Client,
+    client: FetchClient,
     base_url: String,
     include_prerelease: bool,
 }
@@ -167,11 +45,7 @@ struct PyPiRelease {
 impl PyPiClient {
     pub fn new(include_prerelease: bool) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .user_agent("python-check-updates/0.1.0")
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: Registry::PyPi.client(),
             base_url: "https://pypi.org/pypi".to_string(),
             include_prerelease,
         }
@@ -194,17 +68,17 @@ impl PyPiClient {
     pub async fn get_package(&self, name: &str) -> std::result::Result<PackageInfo, FetchError> {
         let url = format!("{}/{}/json", self.base_url, name);
 
-        let response = self.client.get(&url).send().await.map_err(|e| {
+        let response = self.client.get(name)?.get(&url).send().await.map_err(|e| {
             FetchError::new(
                 name,
                 classify_transport(&e),
-                format!("Failed to fetch package '{name}': {e}"),
+                format!("Failed to fetch package '{name}': {}", e.without_url()),
             )
         })?;
 
         let status = response.status();
         if !status.is_success() {
-            let kind = classify_status(status);
+            let kind = classify_status(status, &[StatusCode::NOT_FOUND]);
             let detail = match kind {
                 FetchErrorKind::NotFound => format!("Package '{name}' not found on PyPI"),
                 FetchErrorKind::RateLimited => {
@@ -218,8 +92,11 @@ impl PyPiClient {
         let pypi_data: PyPiResponse = response.json().await.map_err(|e| {
             FetchError::new(
                 name,
-                FetchErrorKind::Parse,
-                format!("Failed to parse JSON response for '{name}': {e}"),
+                classify_transport(&e),
+                format!(
+                    "Failed to read JSON response for '{name}': {}",
+                    e.without_url()
+                ),
             )
         })?;
 
@@ -232,102 +109,27 @@ impl PyPiClient {
         name: &str,
         pypi_data: PyPiResponse,
     ) -> std::result::Result<PackageInfo, FetchError> {
-        // Parse all versions from releases. PyPI tracks an upload time per
-        // file (wheel/sdist) within a release; take the earliest as the
-        // version's release date.
-        let mut all_versions: Vec<Version> = Vec::new();
-        let mut published_at: HashMap<String, String> = HashMap::new();
-        let mut unparsed: Vec<String> = Vec::new();
-        for (version_str, releases) in &pypi_data.releases {
-            // Skip yanked releases (empty release list or all yanked)
-            if releases.is_empty() {
-                continue;
-            }
-
-            // Check if all releases are yanked
-            let all_yanked = releases.iter().all(|r| r.yanked.unwrap_or(false));
-            if all_yanked {
-                continue;
-            }
-
-            // Try to parse the version. core::Version::from_str is strict
-            // since wave 1, so anything we cannot read is dropped - counted
-            // here rather than swallowed.
-            match Version::from_str(version_str) {
-                Ok(version) => {
-                    let earliest = releases
-                        .iter()
-                        .filter_map(|r| r.upload_time_iso_8601.as_deref())
-                        .min();
-                    if let Some(date) = earliest {
-                        published_at.insert(version.original.clone(), date.to_string());
-                    }
-                    all_versions.push(version);
-                }
-                Err(_) => unparsed.push(version_str.clone()),
-            }
-        }
-        warn_unparsed(name, &unparsed);
-
-        if all_versions.is_empty() {
+        let response_name = pypi_data.info.name;
+        if normalize_name(&response_name) != normalize_name(name) {
             return Err(FetchError::new(
                 name,
-                FetchErrorKind::NoUsableVersions,
-                format!(
-                    "No usable versions for package '{name}' ({} unreadable of {} releases)",
-                    unparsed.len(),
-                    pypi_data.releases.len()
-                ),
+                FetchErrorKind::Parse,
+                format!("PyPI returned metadata for '{response_name}' when asked for '{name}'"),
             ));
         }
-
-        // Sort versions in ascending order
-        all_versions.sort();
-
-        // Filter versions based on prerelease setting
-        let filtered_versions: Vec<Version> = if self.include_prerelease {
-            all_versions.clone()
-        } else {
-            all_versions
-                .iter()
-                .filter(|v| !v.is_prerelease())
-                .cloned()
-                .collect()
-        };
-
-        if filtered_versions.is_empty() {
-            return Err(FetchError::new(
-                name,
-                FetchErrorKind::NoStableVersions,
-                format!(
-                    "No stable versions found for package '{name}' (use --pre-release to include pre-releases)"
-                ),
-            ));
-        }
-
-        // `filtered_versions` is `all_versions` when prereleases are included,
-        // so its last element is the right target in both modes.
-        let latest = filtered_versions
-            .last()
-            .ok_or_else(|| {
-                FetchError::new(
-                    name,
-                    FetchErrorKind::NoUsableVersions,
-                    format!("No versions found for package '{name}'"),
-                )
-            })?
-            .clone();
-
-        // Get latest stable version (always filter out prereleases)
-        let latest_stable = all_versions.iter().rfind(|v| !v.is_prerelease()).cloned();
-
-        Ok(PackageInfo {
-            name: pypi_data.info.name,
-            versions: filtered_versions,
-            latest,
-            latest_stable,
-            published_at,
-        })
+        let releases = pypi_data.releases.iter().filter_map(|(version, files)| {
+            if files.iter().all(|file| file.yanked.unwrap_or(false)) {
+                return None;
+            }
+            Some(Release {
+                version,
+                published_at: files
+                    .iter()
+                    .filter_map(|file| file.upload_time_iso_8601.as_deref())
+                    .min(),
+            })
+        });
+        package_info(name, response_name, releases, None, self.include_prerelease)
     }
 
     /// Fetch multiple packages concurrently
@@ -340,7 +142,7 @@ impl PyPiClient {
         let progress_callback = Arc::new(progress_callback);
 
         // Limit concurrent requests to avoid overwhelming the server
-        let semaphore = Arc::new(Semaphore::new(10));
+        let semaphore = Arc::new(Semaphore::new(Registry::PyPi.concurrency()));
         // Completions arrive out of order under the semaphore, so
         // the spawn index is not a completion count. Count completions.
         let completed = Arc::new(AtomicUsize::new(0));
@@ -479,6 +281,23 @@ mod tests {
     }
 
     #[test]
+    fn package_identity_uses_pypi_name_normalization() {
+        let client = PyPiClient::new(false);
+        let json = r#"{
+            "info": { "name": "Demo.Project" },
+            "releases": { "1.0.0": [ { "yanked": false } ] }
+        }"#;
+        let info = client
+            .build_package_info("demo_project", parse_fixture(json))
+            .expect("equivalent names");
+        assert_eq!(info.name, "Demo.Project");
+        let error = client
+            .build_package_info("another-project", parse_fixture(json))
+            .expect_err("unrelated package");
+        assert_eq!(error.kind, FetchErrorKind::Parse);
+    }
+
+    #[test]
     fn fixture_yanked_release_is_dropped() {
         let client = PyPiClient::new(false);
         let info = client
@@ -504,15 +323,15 @@ mod tests {
     #[test]
     fn status_classification_separates_missing_from_transient() {
         assert_eq!(
-            classify_status(reqwest::StatusCode::NOT_FOUND),
+            classify_status(StatusCode::NOT_FOUND, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::NotFound
         );
         assert_eq!(
-            classify_status(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            classify_status(StatusCode::TOO_MANY_REQUESTS, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::RateLimited
         );
         assert_eq!(
-            classify_status(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+            classify_status(StatusCode::SERVICE_UNAVAILABLE, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::ServerError
         );
     }

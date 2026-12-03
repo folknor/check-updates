@@ -1,4 +1,5 @@
 use super::pep508;
+use super::requirement_lines::{logical_lines, strip_comment, strip_hashes};
 use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -17,16 +18,6 @@ impl Default for RequirementsParser {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// One logical requirement line: physical line-continuations (`\` at end of
-/// line) joined into a single string, tagged with the 1-indexed line number the
-/// logical line *started* on.
-struct LogicalLine {
-    line_number: usize,
-    text: String,
-    /// The first physical line, verbatim, for display and JSON.
-    raw: String,
 }
 
 impl RequirementsParser {
@@ -134,73 +125,6 @@ impl RequirementsParser {
 
         Ok(())
     }
-}
-
-/// Join physical lines ending in `\` into logical lines.
-fn logical_lines(content: &str) -> Vec<LogicalLine> {
-    let mut out = Vec::new();
-    let mut buf = String::new();
-    let mut start = 0usize;
-    let mut raw = String::new();
-
-    for (idx, physical) in content.lines().enumerate() {
-        if buf.is_empty() {
-            start = idx + 1;
-            raw = physical.to_string();
-        }
-
-        let trimmed = physical.trim_end();
-        if let Some(head) = trimmed.strip_suffix('\\') {
-            buf.push_str(head);
-            buf.push(' ');
-            continue;
-        }
-
-        buf.push_str(trimmed);
-        out.push(LogicalLine {
-            line_number: start,
-            text: std::mem::take(&mut buf),
-            raw: std::mem::take(&mut raw),
-        });
-    }
-
-    if !buf.is_empty() {
-        out.push(LogicalLine {
-            line_number: start,
-            text: buf,
-            raw,
-        });
-    }
-
-    out
-}
-
-/// Strip an inline comment.
-///
-/// PEP 508 requires whitespace before a `#` for it to start a comment, and pip
-/// follows the same rule. Cutting at the first `#` anywhere truncates the
-/// `#egg=` and `#sha256=` fragments that are a legitimate part of a URL.
-fn strip_comment(line: &str) -> &str {
-    if line.trim_start().starts_with('#') {
-        return "";
-    }
-
-    let bytes = line.as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
-        if *b == b'#' && i > 0 && (bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
-            return &line[..i];
-        }
-    }
-
-    line
-}
-
-/// Remove `--hash=...` tokens from a joined requirement line.
-fn strip_hashes(line: &str) -> String {
-    line.split_whitespace()
-        .filter(|token| !token.starts_with("--hash"))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// The file named by a `-r` / `--requirement` / `-c` / `--constraint`

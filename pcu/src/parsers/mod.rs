@@ -2,6 +2,7 @@ pub mod conda;
 pub mod lockfiles;
 pub mod pep508;
 pub mod pyproject;
+mod requirement_lines;
 pub mod requirements;
 
 pub use conda::CondaParser;

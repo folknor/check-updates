@@ -123,6 +123,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "brace-expansion"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0466e75f55342d0801e7f097cb4b37e6154f54e97e5deea03a63110b98bfa6e"
+
+[[package]]
 name = "bstr"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -187,6 +193,7 @@ version = "0.5.0"
 dependencies = [
  "colored",
  "indicatif",
+ "reqwest",
  "serde",
  "tempfile",
  "thiserror",
@@ -941,10 +948,12 @@ name = "node-check-updates"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "brace-expansion",
  "check-updates-core",
  "clap",
  "colored",
  "glob",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

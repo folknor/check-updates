@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
+use check_updates_core::global::Verdict;
 use check_updates_core::{
-    Dependency, DependencyCheck, DependencyResolver, Installed, UpdateSeverity, progress_bar,
+    Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
 use clap::Parser;
 use colored::Colorize;
@@ -18,14 +19,6 @@ use ncu::updater::FileUpdater;
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "ncu";
-
-/// Wraps a GlobalCheck so JSON output includes the computed severity.
-#[derive(Serialize)]
-struct GlobalCheckJson<'a> {
-    #[serde(flatten)]
-    inner: &'a GlobalCheck,
-    severity: Option<UpdateSeverity>,
-}
 
 /// One JSON object per failed registry lookup. `kind` is the stable tag from
 /// `FetchErrorKind::as_str`, so a consumer can tell `not_found` from
@@ -305,18 +298,11 @@ fn emit_json_project(
 }
 
 fn emit_json_global(checks: &[GlobalCheck], errors: &[FetchError]) -> Result<()> {
-    let with_severity: Vec<GlobalCheckJson<'_>> = checks
-        .iter()
-        .map(|c| GlobalCheckJson {
-            inner: c,
-            severity: c.update_severity(),
-        })
-        .collect();
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "mode": "global",
-        "checks": with_severity,
+        "checks": checks,
         "errors": errors_to_json(errors),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -358,6 +344,7 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     let client = NpmClient::new(args.pre_release);
     let package_names: Vec<String> = packages
         .iter()
+        .filter(|package| package.installed_version.is_some())
         .map(|p| p.name.clone())
         .collect::<HashSet<_>>()
         .into_iter()
@@ -385,45 +372,17 @@ async fn run_global_mode(args: &Args) -> Result<()> {
         }
     }
 
-    // 3. Build check results
-    let mut checks: Vec<GlobalCheck> = Vec::new();
-
-    for package in packages {
-        if let Some(info) = package_infos.get(&package.name) {
-            // `-m` in global mode retargets the row to the newest release
-            // sharing the installed major. `-f` is documented as "force update
-            // all to absolute latest", so it takes precedence - previously
-            // `-m` was tested first and `-g -mf` silently ignored `-f`.
-            let target = if args.minor && !args.force {
-                info.versions
-                    .iter()
-                    .filter(|v| v.major == package.installed_version.major)
-                    .max()
-                    .cloned()
-                    .unwrap_or_else(|| package.installed_version.clone())
-            } else {
-                info.latest.clone()
-            };
-            let has_update = target > package.installed_version;
-
-            checks.push(GlobalCheck {
-                package,
-                latest_version: Some(target),
-                has_update,
-                check_failed: false,
-            });
-        } else {
-            // The registry never answered. Keep a row, as ccu does, so the
-            // JSON `checks` array lists every installed package and a missing
-            // entry can never be read as "up to date".
-            checks.push(GlobalCheck {
-                package,
-                latest_version: None,
-                has_update: false,
-                check_failed: true,
-            });
-        }
-    }
+    let checks: Vec<GlobalCheck> = packages
+        .into_iter()
+        .map(|package| {
+            let verdict = Verdict::registry(
+                package.installed_version.as_ref(),
+                package_infos.get(&package.name),
+                args.minor && !args.force,
+            );
+            GlobalCheck { package, verdict }
+        })
+        .collect();
 
     // 4. Display results
     if args.json {

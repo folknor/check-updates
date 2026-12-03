@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **JSON:** every check carries `installed_status` (`locked`, `declared` or `unknown`) and, when unknown, `installed_unknown_reason`. `ncu --json` adds a top-level `warnings` array.
 
 ### Changed
+- Registry requests from `ccu`, `pcu`, and `ncu` identify the tool and its current version in the user agent.
 - `ncu` uses the same progress bar as `ccu` and `pcu`, so it now shows elapsed time and ETA.
 - `ncu` reads each dependency's installed version from its own workspace member's entry in the lock file, never from a copy installed for another member or range. When the lock file cannot prove a dependency's installed version, the row shows `?`, is compared against latest, is marked `[not updatable: installed unknown]`, and a warning says why.
 - `ncu` warns when no lock file governs the project, and when a lock file could not be read, instead of silently using the declared ranges.
@@ -20,6 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `ncu` reports numeric npm dist-tags such as `next-14` as unsupported declarations, including when used in aliases.
+- `ncu` honors npm workspace exclusions and expands brace patterns in npm and pnpm workspace declarations.
+- Global package checks show unavailable installed versions and failed lookups as unchecked. Global JSON includes the verdict and reason, and uses null for unavailable versions or source data.
+- `ccu -g` reports a failed `git status` as unknown and suppresses upgrade commands for that install.
+- Registry response timeouts are reported as timeouts, including while reading the body.
+- Registry HTTP client initialization failures are reported per package instead of retrying with an unconfigured client.
+- `ccu` classifies sparse registry rate limits, server errors, and invalid configuration responses consistently with API failures.
+- Registry checks report when unreadable release metadata prevents determining the latest version or the response identifies a different package.
+- `ccu` explains how to enable prereleases when a sparse index has only prereleases.
+- `ncu` shows publish dates for installed prereleases even when prerelease updates are disabled.
+- `pcu` reads installed versions from `requirements.lock` entries with hash options and line continuations.
+- `pcu` discovers `conda-lock.yaml` as well as `conda-lock.yml`.
+- Python compatible release and wildcard constraints with four or more release segments preserve their full precision when matching and rewriting versions.
 - `ncu` rejects file paths with a nonzero exit status when a project directory is required.
 - `ncu` uses a 30-second timeout for npm registry requests.
 - `ncu` reads pnpm workspace members from `pnpm-workspace.yaml` (with `!` exclusions), so a pnpm workspace root checks its members instead of only the root manifest.

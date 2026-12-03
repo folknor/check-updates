@@ -83,6 +83,11 @@ recurring failure in this codebase has been the quiet `unwrap_or`, `ok()?`,
 `_ => Ok(Vec::new())` and `if let Ok(..)` that turn "we do not know" into "there
 is nothing".
 
+An unreadable eligible registry release leaves the highest version unproven.
+The check fails with a diagnostic, even when other releases are readable.
+Publication dates for readable prereleases remain available for installed
+versions when prerelease updates are disabled.
+
 ## What this does not license
 
 Being opportunistic is about *reporting*, not about writing. These tools edit
