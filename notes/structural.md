@@ -104,11 +104,12 @@ Reported by: installed, manifests, orchestration.
 ## STR-010 - Make a registry answer a type that holds its own invariants
 
 `PackageInfo.versions` is documented as sorted and is in practice filtered and non-empty; nothing enforces it. `latest` is a second copy of
-the last element. `latest_stable` and `name` are unused outside tests. `published_at` is keyed by raw spelling, so `1.0` in a lock and `1.0.0`
-at the registry miss each other.
+the last element. `latest_stable` and `name` are unused outside tests. Dates are now keyed by parsed version, and unreadable version strings
+are kept on `FetchError.unreadable_versions` but reach JSON only as a sample in `message`.
 
 **Move:** a non-empty, sorted `Releases` with private fields, each release carrying its version, date and withdrawal. `latest` becomes a query
-that needs a pre-release policy. Skipped version strings become part of the value, so they reach JSON.
+that needs a pre-release policy. This needs `core/src/global.rs` (which reads `.versions` and `.latest` and builds a fixture literally) and the
+three `main.rs` error serializers migrated with it.
 
 Reported by: version-model, registries.
 

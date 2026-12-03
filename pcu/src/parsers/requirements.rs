@@ -15,9 +15,16 @@ use std::path::{Path, PathBuf};
 const MAX_INCLUDE_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum IncludeKind {
+pub enum IncludeKind {
     Requirement,
     Constraint,
+}
+
+/// Parsed declarations and explicit include roles, keyed by canonical target.
+#[derive(Default)]
+pub struct ParsedRequirements {
+    pub dependencies: Vec<Dependency>,
+    pub includes: HashSet<(PathBuf, IncludeKind)>,
 }
 
 /// Parser for requirements.txt files
@@ -34,19 +41,36 @@ impl RequirementsParser {
         Self
     }
 
+    pub fn parse_with_includes(&self, path: &Path) -> Result<ParsedRequirements> {
+        let mut parsed = ParsedRequirements::default();
+        self.parse_into(
+            path,
+            IncludeKind::Requirement,
+            &mut HashSet::new(),
+            &mut parsed,
+            0,
+        )?;
+        Ok(parsed)
+    }
+
     /// Follow includes and append declarations read in requirement mode.
     fn parse_into(
         &self,
         path: &Path,
         kind: IncludeKind,
         visited: &mut HashSet<(PathBuf, IncludeKind)>,
-        out: &mut Vec<Dependency>,
+        parsed: &mut ParsedRequirements,
         depth: usize,
     ) -> Result<()> {
         // Canonicalize so `a.txt` and `./a.txt` are the same node, and so a
         // mutual include (`base.txt` -> `dev.txt` -> `base.txt`) terminates.
         // A file can be included in both modes, with different results.
         let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Root mode is implicit. An include records its role even if a
+        // previous visit already walked the target in that mode.
+        if depth > 0 {
+            parsed.includes.insert((key.clone(), kind));
+        }
         if !visited.insert((key, kind)) {
             return Ok(());
         }
@@ -68,7 +92,7 @@ impl RequirementsParser {
                 let base = path.parent().unwrap_or_else(|| Path::new("."));
                 let included = base.join(include);
                 if included.is_file() {
-                    self.parse_into(&included, nested_kind, visited, out, depth + 1)?;
+                    self.parse_into(&included, nested_kind, visited, parsed, depth + 1)?;
                 }
                 continue;
             }
@@ -137,7 +161,7 @@ impl RequirementsParser {
             // (`pkg==1.0; python_version<'3.8'` and `pkg==2.0` otherwise) are
             // distinct requirements on distinct lines. Both are kept so each
             // can be reported and rewritten where it actually lives.
-            out.push(Dependency {
+            parsed.dependencies.push(Dependency {
                 name: req.normalized_name(),
                 version_spec: req.version_spec(),
                 source_file: path.to_path_buf(),
@@ -183,10 +207,7 @@ fn include_target(line: &str) -> Option<(&str, IncludeKind)> {
 
 impl DependencyParser for RequirementsParser {
     fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
-        let mut visited = HashSet::new();
-        let mut out = Vec::new();
-        self.parse_into(path, IncludeKind::Requirement, &mut visited, &mut out, 0)?;
-        Ok(out)
+        Ok(self.parse_with_includes(path)?.dependencies)
     }
 
     fn can_parse(&self, path: &Path) -> bool {

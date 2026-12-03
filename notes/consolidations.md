@@ -57,23 +57,6 @@ admit its target.
 
 Reported by: version-model, write-back, orchestration.
 
-## CON-006 - Which lock file governs this manifest?
-
-| Tool | Where decided | Rule |
-|---|---|---|
-| ncu | detector | per manifest, searching upward |
-| ccu | `workspace_root`, then `main.rs` joins `Cargo.lock` itself | one per run, searching upward |
-| pcu | `LockfileParser::locate` | one per run, searching downward |
-
-ccu's detector also has `lockfile_path` and `has_lockfile`, which only tests call. In ncu, "is this a pnpm root"
-and "are there several managers' lock files" are each decided in both `membership_at` and `select_lockfile`.
-
-**Owner:** each tool's detector, returning one baseline per manifest (locked, declared floor, or unknown with a
-reason). ncu's `ManifestContext` is the nearest to it, but its `resolution_altered` only means anything when
-`lockfile` is `None`, which callers have to know.
-
-Reported by: installed, manifests.
-
 ## CON-007 - Which registry owns this package?
 
 | Site | Answer |

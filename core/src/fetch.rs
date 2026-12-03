@@ -1,8 +1,9 @@
 //! Shared HTTP policy and registry release selection.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::version::RequirementSyntax;
 use crate::{PackageInfo, Version};
 
 /// Why a registry fetch failed.
@@ -61,6 +62,9 @@ pub struct FetchError {
     pub registry: Option<String>,
     pub kind: FetchErrorKind,
     pub detail: String,
+    /// Unreadable eligible version strings retained by the common release parser.
+    /// CLI error envelopes currently expose the diagnostic through `detail`.
+    pub unreadable_versions: Vec<String>,
 }
 
 impl FetchError {
@@ -74,6 +78,7 @@ impl FetchError {
             registry: None,
             kind,
             detail: detail.into(),
+            unreadable_versions: Vec::new(),
         }
     }
 
@@ -144,7 +149,14 @@ impl Registry {
             Self::Npm => format!("node-check-updates/{version}"),
             Self::PyPi => format!("python-check-updates/{version}"),
         };
-        FetchClient::new(user_agent)
+        let mut headers = reqwest::header::HeaderMap::new();
+        if matches!(self, Self::Sparse) {
+            headers.insert(
+                "cargo-protocol",
+                reqwest::header::HeaderValue::from_static("version=1"),
+            );
+        }
+        FetchClient::new(user_agent, headers)
     }
 }
 
@@ -159,13 +171,14 @@ pub struct FetchClient(Result<reqwest::Client, String>);
 
 impl FetchClient {
     pub fn github() -> Self {
-        Self::new(cargo_user_agent())
+        Self::new(cargo_user_agent(), reqwest::header::HeaderMap::new())
     }
 
-    fn new(user_agent: String) -> Self {
+    fn new(user_agent: String, headers: reqwest::header::HeaderMap) -> Self {
         Self(
             reqwest::Client::builder()
                 .user_agent(user_agent)
+                .default_headers(headers)
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|error| error.without_url().to_string()),
@@ -195,46 +208,56 @@ pub struct Release<'a> {
 /// it cannot validate the schema of a specific registry.
 /// An unreadable eligible release makes the latest version unproven.
 pub fn package_info<'a>(
+    registry: Registry,
     name: &str,
     response_name: String,
     releases: impl IntoIterator<Item = Release<'a>>,
     include_prerelease: bool,
 ) -> Result<PackageInfo, FetchError> {
+    let syntax = match registry {
+        Registry::CratesIo | Registry::Sparse => RequirementSyntax::Cargo,
+        Registry::Npm => RequirementSyntax::Npm,
+        Registry::PyPi => RequirementSyntax::Python,
+    };
     let mut versions: Vec<Version> = Vec::new();
-    let mut published_at = HashMap::new();
+    let mut published_at = BTreeMap::new();
     let mut unreadable = Vec::new();
     for release in releases {
         match release.version.parse::<Version>() {
             Ok(version) => {
                 if let Some(date) = release.published_at {
-                    published_at.insert(version.original.clone(), date.to_string());
+                    published_at.insert(syntax.release_key(&version), date.to_string());
                 }
                 versions.push(version);
             }
             Err(_) => unreadable.push(release.version),
         }
     }
-    if versions.is_empty() {
-        return Err(FetchError::new(
-            name,
-            FetchErrorKind::NoUsableVersions,
-            format!(
-                "No usable versions for '{name}' ({} unreadable)",
-                unreadable.len()
-            ),
-        ));
-    }
-    if !unreadable.is_empty() {
+    if versions.is_empty() || !unreadable.is_empty() {
         unreadable.sort_unstable();
-        return Err(FetchError::new(
-            name,
-            FetchErrorKind::Parse,
-            format!(
-                "Latest version for '{name}' is unproven: {} unreadable release(s), including {:?}",
-                unreadable.len(),
-                &unreadable[..unreadable.len().min(3)]
-            ),
-        ));
+        let sample = &unreadable[..unreadable.len().min(3)];
+        let (kind, detail) = if versions.is_empty() {
+            let detail = if unreadable.is_empty() {
+                format!("No usable versions for '{name}' (0 unreadable)")
+            } else {
+                format!(
+                    "No usable versions for '{name}' ({} unreadable, including {sample:?})",
+                    unreadable.len()
+                )
+            };
+            (FetchErrorKind::NoUsableVersions, detail)
+        } else {
+            (
+                FetchErrorKind::Parse,
+                format!(
+                    "Latest version for '{name}' is unproven: {} unreadable release(s), including {sample:?}",
+                    unreadable.len(),
+                ),
+            )
+        };
+        let mut error = FetchError::new(name, kind, detail);
+        error.unreadable_versions = unreadable.into_iter().map(str::to_owned).collect();
+        return Err(error);
     }
     versions.sort();
     let latest_stable = versions
@@ -305,9 +328,10 @@ mod tests {
             version,
             published_at: None,
         });
-        let error = package_info("demo", "demo".to_string(), releases, false)
+        let error = package_info(Registry::Npm, "demo", "demo".to_string(), releases, false)
             .expect_err("latest is unproven");
         assert_eq!(error.kind, FetchErrorKind::Parse);
         assert!(error.detail.contains("not-a-version"));
+        assert_eq!(error.unreadable_versions, ["not-a-version"]);
     }
 }

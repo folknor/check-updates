@@ -20,14 +20,11 @@ finding arrived from.
 
 # Writing manifests
 
-## BUG-006 - ccu reports a permanent phantom update for build metadata
+## BUG-006 - `ccu -g` treats Cargo build metadata as a newer release
 
-`Version::cmp` orders by build metadata for every ecosystem, while
-`ccu/src/registry.rs` says it is not release identity for Cargo. With no
-`Cargo.lock`, `"0.17.0"` against a published `0.17.0+1.8.1` (or
-`serde_yaml = "0.9.34"` against `0.9.34+deprecated`) is an update. The updater
-strips the `+...` and writes identical bytes, so `-u` lists it as applied on every
-run.
+Project mode now ignores build metadata for Cargo target selection, but `ccu -g` compares through
+`Verdict::registry` in `core/src/global.rs`, which uses the shared ordering, so `0.9.34` against a published
+`0.9.34+deprecated` still reads as an update.
 
 Reported by: version-model, orchestration.
 
@@ -106,16 +103,6 @@ workspace even when the report covers one member.
 
 Reported by: installed, manifests, write-back, orchestration.
 
-## BUG-024 - pcu can treat a constraints file as a project root
-
-The requirements parser now omits declarations reached through `-c`. But a constraints file named
-`requirements*.txt` is still auto-discovered as an independent root. The parser tracks include roles
-internally but returns only dependencies; it must expose each canonical include target with its explicit
-role, so `pcu/src/main.rs` can drop a file reached only through `-c` from the roots while keeping one also
-reached through `-r`. A comment at root selection marks the spot.
-
-Reported by: manifests.
-
 ## BUG-025 - pcu follows includes out of the project and writes there
 
 `-r` and `-c` targets outside the project are parsed, and `-u` edits them. The hunter notes
@@ -129,13 +116,6 @@ Reported by: write-back.
 consumer of the package.
 
 Reported by: version-model.
-
-## BUG-029 - The atomic writer never syncs the directory after the rename
-
-`core/src/fs.rs` syncs the temporary file before the rename but not the parent directory after it,
-so a power loss can still lose the rename itself.
-
-Reported by: write-back.
 
 # Finding projects and declarations
 
@@ -229,15 +209,6 @@ This needs a PEP 440 evaluator for multi-clause specifiers. Stopgap: report a na
 existing lock as unknown.
 
 Reported by: installed, version-model, manifests, orchestration.
-
-## BUG-043 - In a Poetry project with a leftover `uv.lock`, pcu reads one lock and advises about the other
-
-`classify_pyproject` prefers the tool table, then `poetry.lock`. `LOCK_FILES` in
-`pcu/src/parsers/lockfiles.rs` prefers `uv.lock`. Installed versions come from `uv.lock` and the
-user is told to run `poetry lock`. `test_priority_poetry_over_others` checks only the detector's
-half. Owner: the detector, returning the governing lock with each manifest.
-
-Reported by: installed.
 
 ## BUG-045 - One malformed lock record aborts a pcu run
 
@@ -467,28 +438,6 @@ Reported by: global, orchestration.
 
 Reported by: version-model, registries, global, orchestration.
 
-## BUG-086 - `ncu -g` and `pcu -g` compare git, local and linked installs with the public registry
-
-Affects `uv tool install` from git or a path, `pipx install` from a URL, `pip install --user` from git, and `npm link`. The
-records say where each came from: PEP 610 `direct_url.json`, and **[external]** pipx's `package_or_url`, uv's tool receipt
-and npm's `resolved`.
-
-Reported by: global.
-
-## BUG-088 - `ccu -g` replaces the user's SSH command for `git fetch`
-
-Setting `GIT_SSH_COMMAND` replaces the user's own SSH command. A failed fetch now marks the row unknown, but this makes
-such failures more likely.
-
-Reported by: registries, global.
-
-## BUG-090 - `ccu -g` calls a path install current when it was never rebuilt
-
-The check compares the checkout with its upstream, not the installed binary with the checkout. After `git pull` with no
-reinstall the row says up to date. Cargo records no commit for path installs, so this is unknown.
-
-Reported by: global.
-
 ## BUG-094 - `ccu -g` can give one install another's status
 
 Git and path results are joined back by crate name. **[external]** Cargo can hold two installs of one name from different
@@ -529,22 +478,6 @@ The ncu and pcu blocks fall back to the installed version, reporting a registry 
 
 Reported by: global.
 
-## BUG-109 - `ccu -g` drops GitHub worker task failures
-
-A GitHub check task that panics or is cancelled is dropped at join time in `ccu/src/global.rs`, so its install gets no
-verdict and no error. The task needs to keep its package identity so the failure can be reported. Likewise
-`check_path_updates` calls `.unwrap_or_default()` on its `spawn_blocking` join, so a panic there drops every path
-install's verdict unreported.
-
-Reported by: a wave fixer, while wiring git failures into JSON.
-
-## BUG-110 - ccu omits the `Cargo-Protocol` header on sparse requests
-
-**[external]** Cargo sends `Cargo-Protocol: version=1` on sparse index requests; `ccu/src/registry.rs` does not. A registry
-that relies on the header may answer differently.
-
-Reported by: a wave fixer, while checking sparse 403 handling.
-
 ## BUG-111 - ncu certifies the declared floor despite a non-npm yarn `defaultProtocol`
 
 A readable `.yarnrc.yml` with a non-npm `defaultProtocol` blocks the yarn lock lookup, but with no lock the declared
@@ -552,9 +485,17 @@ floor is still granted, though resolution is redirected.
 
 Reported by: a wave fixer, while fixing unreadable-manifest handling in the ncu detector.
 
-## BUG-112 - A launcher with a missing interpreter reads as "not installed"
+## BUG-113 - `ccu -g` path-install reporting gaps
 
-Shared spawn-error handling in pcu global mode classifies a tool whose launcher script points at a missing interpreter
-(for example pipx with a dangling shebang) as absent rather than broken, so it is silently skipped.
+Discovery omits a path install whose git worktree cannot be resolved, leaving no row and no error. The JSON encoder labels
+every unknown path verdict `git_check_failed`, including "cannot tell whether the binary was rebuilt".
 
-Reported by: a wave fixer, while fixing pipx discovery.
+Reported by: a wave fixer, while fixing path-install checks.
+
+## BUG-114 - A not-checked global verdict serializes as `check_failed: true`
+
+`GlobalCheck` in `core/src/global.rs` writes `check_failed: true` in the legacy field for `Verdict::NotChecked`, while
+`verdict.status` says `not_checked`.
+
+Reported by: a wave fixer, while marking npm linked installs not checked.
+

@@ -20,15 +20,8 @@ pub enum VersionError {
 /// `local` - so one type still serves all three ecosystems, and the fields that
 /// only Python uses simply stay `None` for Cargo and npm input.
 ///
-/// One deliberate deviation remains, recorded here because it is the last place
-/// the three orderings genuinely disagree: `local` participates in comparison.
-/// PEP 440 orders local versions (`1.0+cu118` and `1.0+cpu` are different
-/// releases and must not compare equal), while semver excludes build metadata
-/// from precedence. Ordering it is the informing choice under
-/// `reference/resolution-principles.md` rule 1 - it can only ever make a
-/// version *visible* that equality would have collapsed, never hide one - so it
-/// is applied uniformly rather than gated on an ecosystem discriminant that
-/// `core` has no way to obtain today.
+/// The shared ordering includes the local segment for PEP 440. Cargo project
+/// resolution uses its own comparison, which ignores SemVer build metadata.
 #[derive(Debug, Clone)]
 pub struct Version {
     /// PEP 440 epoch (`1!2.0.0`). Zero for everything that does not spell one.
@@ -706,6 +699,24 @@ pub enum RequirementSyntax {
     Python,
 }
 
+impl RequirementSyntax {
+    // Global registry verdicts lack a syntax parameter and still use Version::Ord.
+    // That shared ordering must preserve distinct Python local releases.
+    pub(crate) fn compare(self, left: &Version, right: &Version) -> Ordering {
+        match self {
+            Self::Cargo => cmp_ignoring_local(left, right),
+            Self::Npm | Self::Python => left.cmp(right),
+        }
+    }
+
+    pub(crate) fn release_key(self, version: &Version) -> Version {
+        match self {
+            Self::Cargo => without_build(version),
+            Self::Npm | Self::Python => version.clone(),
+        }
+    }
+}
+
 /// A replacement requirement validated against its target before rendering.
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
@@ -1097,6 +1108,7 @@ impl VersionSpec {
     // single name and had no caller in or outside this crate. Reintroduce it
     // only with the inclusivity of the bound stated in the name.
 
+    // Parser tests in other crates use this rendering through the public API.
     /// Get the version string without operators (for Cargo.toml format)
     ///
     /// Returns just `"1.0.0"` instead of `"==1.0.0"`. Variants that have no
@@ -1121,6 +1133,7 @@ impl VersionSpec {
         }
     }
 
+    // Parser tests in other crates use this predicate through the public API.
     /// Returns true if this constraint has a form that can carry a new floor.
     pub fn is_rewritable(&self) -> bool {
         matches!(

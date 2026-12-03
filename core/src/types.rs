@@ -2,7 +2,7 @@ pub use crate::installed::Installed;
 use crate::manifest::{DeclarationId, RequirementLocation};
 use crate::version::{Version, VersionSpec, WritableSpec};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// The upstream package identity within an ecosystem.
@@ -95,21 +95,25 @@ pub fn has_pip_hash(line: &str) -> bool {
         .any(|token| token == "--hash" || token.starts_with("--hash="))
 }
 
-/// Package information from a registry (generic across ecosystems)
+/// Package information from a registry (generic across ecosystems).
+///
+/// Global verdicts consume the public version fields directly, and their
+/// fixtures construct this type by literal. Replacing these fields with a
+/// private release collection requires migrating those callers together.
 #[derive(Debug, Clone)]
 pub struct PackageInfo {
-    /// Package name
+    /// Registry response name, retained for compatibility with fixture literals.
     pub name: String,
     /// All available versions (sorted ascending)
     pub versions: Vec<Version>,
     /// Latest version (may include pre-releases based on settings)
     pub latest: Version,
-    /// Latest stable version (no pre-release)
+    /// Latest stable version, retained for compatibility with fixture literals.
     pub latest_stable: Option<Version>,
-    /// Publish date (ISO-8601 string) per version `original` string.
+    /// Publish date (ISO-8601 string) keyed by parsed release identity.
     /// Populated by registry clients; may be empty for any version the
     /// registry did not surface a date for.
-    pub published_at: HashMap<String, String>,
+    pub published_at: BTreeMap<Version, String>,
 }
 
 /// Severity of an update

@@ -4,47 +4,12 @@ use check_updates_core::{Version, VersionSpec};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
+use crate::detector::{LOCK_FILES, ProjectDetector};
 use crate::parsers::pep508;
 use crate::parsers::requirement_lines::{logical_lines, strip_comment, strip_hashes};
-
-/// Lock files pcu can read, in the order it prefers them when a project
-/// contains more than one.
-///
-/// `uv.lock`, `poetry.lock`, `pdm.lock` and `pylock.toml` are TOML with a
-/// package array; `Pipfile.lock` is JSON; `conda-lock.yml` and `conda-lock.yaml` are YAML;
-/// `requirements.lock` (rye, pip-compile) is a pinned requirements file.
-const LOCK_FILES: [&str; 8] = [
-    "uv.lock",
-    "poetry.lock",
-    "pdm.lock",
-    "pylock.toml",
-    "Pipfile.lock",
-    "requirements.lock",
-    "conda-lock.yml",
-    "conda-lock.yaml",
-];
-
-/// How deep below the project root `find_and_parse` looks for a lock file when
-/// the root itself has none. Two levels covers the common `src/`, `backend/`,
-/// `packages/<member>/` layouts without walking a whole virtualenv.
-const MAX_SEARCH_DEPTH: usize = 2;
-
-/// Directory names never worth descending into while looking for a lock file.
-const SKIP_DIRS: [&str; 10] = [
-    ".git",
-    ".venv",
-    "venv",
-    "env",
-    "node_modules",
-    "site-packages",
-    "__pycache__",
-    ".tox",
-    ".mypy_cache",
-    "target",
-];
 
 /// Parser for various lock files to get installed versions
 pub struct LockfileParser;
@@ -234,6 +199,11 @@ impl LockfileParser {
         }
     }
 
+    /// Read installed pins from the lock selected by the detector.
+    pub fn read(&self, path: &Path) -> Result<LockedVersions> {
+        self.parse(path).map(|versions| LockedVersions { versions })
+    }
+
     /// Try to find and parse a lock file for the given project.
     ///
     /// The project root is checked first, in preference order. If it has none,
@@ -251,7 +221,7 @@ impl LockfileParser {
     /// reported on stderr, because the user should know where the installed
     /// column came from.
     pub fn find_and_parse(&self, dir: &Path) -> Result<Option<LockedVersions>> {
-        match Self::locate(dir) {
+        match ProjectDetector::locate_lock(dir, &LOCK_FILES) {
             Some(path) => {
                 if path.parent() != Some(dir) {
                     eprintln!(
@@ -260,97 +230,10 @@ impl LockfileParser {
                         path.display()
                     );
                 }
-                self.parse(&path)
-                    .map(|versions| Some(LockedVersions { versions }))
+                self.read(&path).map(Some)
             }
             None => Ok(None),
         }
-    }
-
-    /// Files whose presence makes a directory its own Python project. This
-    /// must recognise at least everything `detector.rs` does, or a sibling
-    /// distribution declared only through one of the shapes missing here would
-    /// slip through the gate and lend its lock file to the root.
-    const MANIFESTS: [&'static str; 7] = [
-        "pyproject.toml",
-        "setup.py",
-        "setup.cfg",
-        "Pipfile",
-        "requirements.txt",
-        "environment.yml",
-        "environment.yaml",
-    ];
-
-    /// True when `dir` carries a manifest of its own. `requirements*.txt` is a
-    /// family, not one name, so it is matched by prefix like the detector does.
-    fn has_manifest(dir: &Path) -> bool {
-        if Self::MANIFESTS.iter().any(|m| dir.join(m).is_file()) {
-            return true;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("requirements") && name.ends_with(".txt") && entry.path().is_file()
-        })
-    }
-
-    /// The lock file `find_and_parse` will read, if any.
-    fn locate(dir: &Path) -> Option<PathBuf> {
-        for filename in LOCK_FILES {
-            let candidate = dir.join(filename);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        Self::locate_below(dir, MAX_SEARCH_DEPTH)
-    }
-
-    /// Breadth-first so a shallower lock file always beats a deeper one, and
-    /// preference order still decides between two at the same depth.
-    fn locate_below(dir: &Path, depth: usize) -> Option<PathBuf> {
-        if depth == 0 {
-            return None;
-        }
-        let mut subdirs = Vec::new();
-        let entries = fs::read_dir(dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || SKIP_DIRS.contains(&name) {
-                continue;
-            }
-            // A directory with its own manifest is a separate distribution.
-            // Its lock file answers a question about *its* dependencies, not
-            // the ones pcu is checking.
-            if Self::has_manifest(&path) {
-                continue;
-            }
-            subdirs.push(path);
-        }
-        subdirs.sort();
-
-        for subdir in &subdirs {
-            for filename in LOCK_FILES {
-                let candidate = subdir.join(filename);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        for subdir in &subdirs {
-            if let Some(found) = Self::locate_below(subdir, depth - 1) {
-                return Some(found);
-            }
-        }
-        None
     }
 
     /// Parse a TOML lock file with a package array: `uv.lock`, `poetry.lock`,
@@ -526,6 +409,7 @@ impl Default for LockfileParser {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
     use tempfile::NamedTempFile;
 
     fn write_lock(dir: &Path, name: &str, content: &str) -> PathBuf {

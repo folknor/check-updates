@@ -161,7 +161,13 @@ impl NpmClient {
                 published_at: data.time.get(version).and_then(Value::as_str),
             });
         // Only eligible entries in the versions map can supply update targets.
-        package_info(name, data.name, releases, self.include_prerelease)
+        package_info(
+            Registry::Npm,
+            name,
+            data.name,
+            releases,
+            self.include_prerelease,
+        )
     }
 
     /// Get multiple packages concurrently with progress callback and rate limiting
@@ -439,11 +445,15 @@ mod tests {
             .build_package_info("demo", fixture(PRERELEASE_LATEST))
             .expect("builds");
         assert_eq!(
-            info.published_at.get("1.5.0").map(String::as_str),
+            info.published_at
+                .get(&"1.5.0".parse().expect("valid version"))
+                .map(String::as_str),
             Some("2024-03-01T00:00:00Z")
         );
         assert_eq!(
-            info.published_at.get("2.0.0-rc.1").map(String::as_str),
+            info.published_at
+                .get(&"2.0.0-rc.1".parse().expect("valid version"))
+                .map(String::as_str),
             Some("2024-04-01T00:00:00Z")
         );
     }

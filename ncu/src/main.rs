@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use check_updates_core::global::Verdict;
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::write_requirements;
 use check_updates_core::{
@@ -342,7 +341,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let client = NpmClient::new(args.pre_release);
     let package_names: Vec<String> = packages
         .iter()
-        .filter(|package| package.installed_version.is_some())
+        .filter(|package| package.should_query_registry())
         .map(|p| p.name.clone())
         .collect::<HashSet<_>>()
         .into_iter()
@@ -373,8 +372,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let checks: Vec<GlobalCheck> = packages
         .into_iter()
         .map(|package| {
-            let verdict = Verdict::registry(
-                package.installed_version.as_ref(),
+            let verdict = package.registry_verdict(
                 package_infos.get(&package.name),
                 update_mode == UpdateMode::Minor,
             );
@@ -463,24 +461,18 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                     sources.len() - 1
                 }
             }
-            LockfileState::None => {
-                let redirection_check = match &context.resolution_altered {
-                    Some(reason) => Err(UnknownReason::Redirected(format!(
-                        "no lock file, and {reason}, so the declared range is not proof of what is installed"
-                    ))),
-                    None => {
-                        warnings.push(Warning::general(
-                            "no-lockfile",
-                            format!(
-                                "no lock file governs {}; using declared range floors where applicable",
-                                file.path.display()
-                            ),
-                        ));
-                        Ok(())
-                    }
-                };
+            LockfileState::Unlocked(redirection_check) => {
+                if redirection_check.is_ok() {
+                    warnings.push(Warning::general(
+                        "no-lockfile",
+                        format!(
+                            "no lock file governs {}; using declared range floors where applicable",
+                            file.path.display()
+                        ),
+                    ));
+                }
                 sources.push(LockSource::Baseline(Installed::without_lock(
-                    redirection_check,
+                    redirection_check.clone(),
                 )));
                 sources.len() - 1
             }

@@ -105,6 +105,14 @@ programs and `installed_unknown_reason` for people. The kind is one of
 `members_disagree`, or `unsupported_resolution`. A selected Python lock with no
 readable pin for a dependency yields `edge_missing` even when the lock is empty.
 
+The Python CLI selects a lock for each detected manifest using its package
+manager. For `pyproject.toml`, an explicit Poetry, PDM, or uv tool table
+takes precedence over lock discovery. Requirements roots use
+`requirements.lock`, and Conda environment manifests use `conda-lock.yml`
+or `conda-lock.yaml`. Requirements reached through includes inherit their
+root's lock and sync advice. If a standalone `pylock.toml` is present and
+the detector cannot tie it to the manifest, installed resolution is unknown.
+
 **4. Silence is a defect, not a default.** A parse failure, a skipped release,
 an unreadable lock entry or a subprocess that did not run are all reasons a
 newer version might exist and go unreported. They get a diagnostic. The
@@ -115,7 +123,10 @@ is nothing".
 An unreadable eligible registry release leaves the highest version unproven.
 The check fails with a diagnostic, even when other releases are readable.
 Publication dates for readable prereleases remain available for installed
-versions when prerelease updates are disabled.
+versions when prerelease updates are disabled. Date lookup uses parsed release
+identity, so equivalent version spellings share a date. Cargo project checks
+ignore SemVer build metadata when comparing releases or looking up dates.
+Python local versions retain their own ordering and dates.
 
 ## What this does not license
 

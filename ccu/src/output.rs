@@ -111,11 +111,12 @@ impl GlobalTableRenderer {
             if let Some(n) = check.verdict.commits_behind()
                 && n > 0
             {
-                let behind_str = if n == 1 {
-                    "1 commit behind".to_string()
-                } else {
-                    format!("{n} commits behind")
+                let subject = match check.package.origin {
+                    Origin::Path { .. } => "checkout ",
+                    _ => "",
                 };
+                let unit = if n == 1 { "commit" } else { "commits" };
+                let behind_str = format!("{subject}{n} {unit} behind");
                 if self.show_colors {
                     status_parts.push(behind_str.yellow().to_string());
                 } else {

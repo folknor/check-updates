@@ -1,5 +1,41 @@
+use check_updates_core::installed::UnknownReason;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Lock filenames accepted by generic library discovery, in preference order.
+///
+/// `uv.lock`, `poetry.lock`, `pdm.lock` and `pylock.toml` are TOML with a
+/// package array; `Pipfile.lock` is JSON; `conda-lock.yml` and `conda-lock.yaml` are YAML;
+/// `requirements.lock` (rye, pip-compile) is a pinned requirements file.
+pub(crate) const LOCK_FILES: [&str; 8] = [
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "pylock.toml",
+    "Pipfile.lock",
+    "requirements.lock",
+    "conda-lock.yml",
+    "conda-lock.yaml",
+];
+
+/// How deep below the project root `locate_lock` looks for a lock file when
+/// the root itself has none. Two levels covers the common `src/`, `backend/`,
+/// `packages/<member>/` layouts without walking a whole virtualenv.
+const MAX_SEARCH_DEPTH: usize = 2;
+
+/// Directory names never worth descending into while looking for a lock file.
+const SKIP_DIRS: [&str; 10] = [
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "site-packages",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    "target",
+];
 
 /// Detected package manager type
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -9,6 +45,18 @@ pub enum PackageManager {
     Poetry,
     Pdm,
     Conda,
+}
+
+impl PackageManager {
+    fn lock_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::Pip => &["requirements.lock"],
+            Self::Uv => &["uv.lock"],
+            Self::Poetry => &["poetry.lock"],
+            Self::Pdm => &["pdm.lock"],
+            Self::Conda => &["conda-lock.yml", "conda-lock.yaml"],
+        }
+    }
 }
 
 impl std::fmt::Display for PackageManager {
@@ -28,6 +76,15 @@ impl std::fmt::Display for PackageManager {
 pub struct DetectedFile {
     pub path: PathBuf,
     pub package_manager: PackageManager,
+    pub baseline: ManifestBaseline,
+}
+
+/// How a manifest establishes its installed dependency versions.
+#[derive(Debug, Clone)]
+pub enum ManifestBaseline {
+    Locked(PathBuf),
+    Unlocked(Result<(), UnknownReason>),
+    Unknown(UnknownReason),
 }
 
 /// Detects package managers and dependency files in a project
@@ -40,26 +97,43 @@ impl ProjectDetector {
         Self { project_path }
     }
 
+    fn manifest(
+        &self,
+        path: PathBuf,
+        package_manager: PackageManager,
+        lock: Option<PathBuf>,
+    ) -> DetectedFile {
+        let baseline = match lock {
+            Some(path) => ManifestBaseline::Locked(path),
+            None => match Self::locate_lock(&self.project_path, &["pylock.toml"]) {
+                Some(lock) => ManifestBaseline::Unknown(UnknownReason::UnclearOwnership(format!(
+                    "cannot establish whether {} governs {}",
+                    lock.display(),
+                    path.display(),
+                ))),
+                None => ManifestBaseline::Unlocked(check_unlocked_redirection(&self.project_path)),
+            },
+        };
+        DetectedFile {
+            path,
+            package_manager,
+            baseline,
+        }
+    }
+
     /// Detect all dependency files in the project
     ///
     /// Discovery is deliberately non-recursive: it looks only at the top level
-    /// of `project_path`. See the note on `detect` in the module tail for why a
-    /// recursive walk is not a local change.
+    /// of `project_path`.
     pub fn detect(&self) -> anyhow::Result<Vec<DetectedFile>> {
         let mut detected_files = Vec::new();
 
-        // pyproject.toml is always parsed when it exists. The package manager
-        // is only a *label* used for post-update sync advice; it must never
-        // decide whether the file's dependencies get read at all. A file with
-        // only `[dependency-groups]`, or a plain setuptools project, still has
-        // dependencies worth reporting.
+        // Manager selection determines the lock and sync advice. A plain
+        // setuptools or dependency-groups manifest still reaches the parser.
         let pyproject_path = self.project_path.join("pyproject.toml");
         if pyproject_path.is_file() {
-            match classify_pyproject(&pyproject_path) {
-                Ok(pm) => detected_files.push(DetectedFile {
-                    path: pyproject_path,
-                    package_manager: pm,
-                }),
+            match pyproject_context(&pyproject_path) {
+                Ok((pm, lock)) => detected_files.push(self.manifest(pyproject_path, pm, lock)),
                 // Failure policy: an unreadable individual file is a warning,
                 // not an abort. Previously the `?` here killed the whole run
                 // while `read_dir` errors below were swallowed silently.
@@ -80,23 +154,17 @@ impl ProjectDetector {
                 let mut requirement_files: Vec<PathBuf> = Vec::new();
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    let Some(filename) = path.file_name() else {
-                        continue;
-                    };
-                    let filename_str = filename.to_string_lossy();
-                    if filename_str.starts_with("requirements")
-                        && filename_str.ends_with(".txt")
-                        && path.is_file()
-                    {
+                    if Self::is_requirements_file(&path) {
                         requirement_files.push(path);
                     }
                 }
                 requirement_files.sort();
-                for path in requirement_files {
-                    detected_files.push(DetectedFile {
-                        path,
-                        package_manager: PackageManager::Pip,
-                    });
+                if !requirement_files.is_empty() {
+                    let manager = PackageManager::Pip;
+                    let lock = Self::locate_lock(&self.project_path, manager.lock_names());
+                    for path in requirement_files {
+                        detected_files.push(self.manifest(path, manager.clone(), lock.clone()));
+                    }
                 }
             }
             Err(err) => {
@@ -111,23 +179,102 @@ impl ProjectDetector {
         for filename in &["environment.yml", "environment.yaml"] {
             let conda_path = self.project_path.join(filename);
             if conda_path.is_file() {
-                detected_files.push(DetectedFile {
-                    path: conda_path,
-                    package_manager: PackageManager::Conda,
-                });
+                let manager = PackageManager::Conda;
+                let lock = Self::locate_lock(&self.project_path, manager.lock_names());
+                detected_files.push(self.manifest(conda_path, manager, lock));
             }
         }
 
         Ok(detected_files)
     }
+
+    /// Additional manifest names that mark an independent Python project.
+    const MANIFESTS: [&'static str; 6] = [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "Pipfile",
+        "environment.yml",
+        "environment.yaml",
+    ];
+
+    /// True for a `requirements*.txt` file.
+    fn is_requirements_file(path: &Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with("requirements") && name.ends_with(".txt") && path.is_file()
+        })
+    }
+
+    /// Check whether a subdirectory has its own Python project.
+    fn has_manifest(dir: &Path) -> bool {
+        if Self::MANIFESTS.iter().any(|m| dir.join(m).is_file()) {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| Self::is_requirements_file(&entry.path()))
+    }
+
+    /// Find an eligible lock beside a manifest or in a layout subdirectory.
+    pub(crate) fn locate_lock(dir: &Path, filenames: &[&str]) -> Option<PathBuf> {
+        Self::lock_at(dir, filenames)
+            .or_else(|| Self::locate_below(dir, filenames, MAX_SEARCH_DEPTH))
+    }
+
+    fn lock_at(dir: &Path, filenames: &[&str]) -> Option<PathBuf> {
+        filenames
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file())
+    }
+
+    /// Prefer the nearest eligible directory, then directory name and file order.
+    fn locate_below(dir: &Path, filenames: &[&str], depth: usize) -> Option<PathBuf> {
+        if depth == 0 {
+            return None;
+        }
+        let mut subdirs = Vec::new();
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+                continue;
+            }
+            // A directory with its own manifest is a separate distribution.
+            // Its lock file answers a question about *its* dependencies, not
+            // the ones pcu is checking.
+            if Self::has_manifest(&path) {
+                continue;
+            }
+            subdirs.push(path);
+        }
+        subdirs.sort();
+
+        for subdir in &subdirs {
+            if let Some(path) = Self::lock_at(subdir, filenames) {
+                return Some(path);
+            }
+        }
+        for subdir in &subdirs {
+            if let Some(found) = Self::locate_below(subdir, filenames, depth - 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
 }
 
-/// Label the package manager that owns a `pyproject.toml`.
-///
-/// This is a *label*, never a gate: every `pyproject.toml` is parsed for
-/// dependencies regardless of what this returns. The label drives the
-/// post-update sync advice ("Run `poetry lock` ..."), so it must be right for
-/// that purpose and nothing more.
+/// Identify the manager for a pyproject's governing lock and sync advice.
 ///
 /// Tool tables are read through a real TOML parse rather than substring search,
 /// so `[tool.poetry.dependencies]` with no bare `[tool.poetry]` header counts,
@@ -141,6 +288,10 @@ impl ProjectDetector {
 /// invalid file still gets a label, since the dependency parser reports the
 /// syntax error with better context than the detector could.
 pub fn classify_pyproject(pyproject_path: &Path) -> anyhow::Result<PackageManager> {
+    pyproject_context(pyproject_path).map(|(manager, _)| manager)
+}
+
+fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, Option<PathBuf>)> {
     let contents = fs::read_to_string(pyproject_path)?;
     let dir = pyproject_path.parent().unwrap_or(Path::new("."));
 
@@ -152,51 +303,86 @@ pub fn classify_pyproject(pyproject_path: &Path) -> anyhow::Result<PackageManage
         .ok()
         .and_then(|doc| doc.get("tool").and_then(toml::Value::as_table).cloned());
 
-    if let Some(tool) = &tool_table {
-        if tool.contains_key("poetry") {
-            return Ok(PackageManager::Poetry);
-        }
-        if tool.contains_key("pdm") {
-            return Ok(PackageManager::Pdm);
-        }
-        if tool.contains_key("uv") {
-            return Ok(PackageManager::Uv);
+    let managers = [
+        ("poetry", PackageManager::Poetry),
+        ("pdm", PackageManager::Pdm),
+        ("uv", PackageManager::Uv),
+    ];
+
+    for (tool, manager) in &managers {
+        if tool_table
+            .as_ref()
+            .is_some_and(|table| table.contains_key(*tool))
+        {
+            let lock = ProjectDetector::locate_lock(dir, manager.lock_names());
+            return Ok((manager.clone(), lock));
         }
     }
 
-    if dir.join("poetry.lock").is_file() {
-        return Ok(PackageManager::Poetry);
-    }
-    if dir.join("pdm.lock").is_file() {
-        return Ok(PackageManager::Pdm);
-    }
-    if dir.join("uv.lock").is_file() {
-        return Ok(PackageManager::Uv);
+    for (_, manager) in &managers {
+        if let Some(lock) = ProjectDetector::lock_at(dir, manager.lock_names()) {
+            return Ok((manager.clone(), Some(lock)));
+        }
     }
 
-    // Nothing declares an owner. PEP 621 projects are most commonly driven by
-    // uv today, and `uv lock` is the least destructive of the candidate
-    // suggestions, so it stays the fallback. A dedicated "unknown / PEP 621"
-    // label would be more honest, but adding an enum variant means revisiting
-    // every exhaustive match on `PackageManager`, including the sync-advice
-    // tables in the CLI.
-    Ok(PackageManager::Uv)
+    let names: Vec<_> = managers
+        .iter()
+        .flat_map(|(_, manager)| manager.lock_names())
+        .copied()
+        .collect();
+    if let Some(lock) = ProjectDetector::locate_below(dir, &names, MAX_SEARCH_DEPTH)
+        && let Some((_, manager)) = managers
+            .into_iter()
+            .find(|(_, manager)| manager.lock_names().iter().any(|name| lock.ends_with(name)))
+    {
+        return Ok((manager, Some(lock)));
+    }
+
+    // Keep the uv sync suggestion for an unmarked pyproject without a manager lock.
+    Ok((PackageManager::Uv, None))
 }
 
-// Recursive discovery: deliberately NOT implemented here.
-//
-// Making `detect` walk subdirectories is not a detector-local change. pcu
-// resolves installed versions from a single project-root lock file
-// (`LockfileParser::find_and_parse(&project_path)` in `main.rs`) and prints one
-// set of sync commands for the whole run; nested `pyproject.toml` files belong
-// to sibling distributions with their own lock files and their own managers, so
-// discovering them would merge unrelated dependency sets into one table and
-// resolve them against the wrong lock. A recursive walk also needs an exclusion
-// policy (`.venv`, `site-packages`, `node_modules`, `.git`, build trees) and a
-// depth bound, or a single run over a repo with vendored environments detects
-// hundreds of files. This
-// one needs a design decision about what "the project" means for pcu, not a
-// patch.
+/// Inspect project-local uv settings that can change the resolution of a
+/// plain requirement. The dependency parser only extracts declarations.
+pub fn check_unlocked_redirection(project: &Path) -> Result<(), UnknownReason> {
+    for filename in ["pyproject.toml", "uv.toml"] {
+        let path = project.join(filename);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(UnknownReason::UnclearOwnership(format!(
+                    "could not read {} to check for resolution settings: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let config = toml::from_str::<toml::Value>(&content).map_err(|error| {
+            UnknownReason::UnclearOwnership(format!(
+                "could not parse {} to check for resolution settings: {error}",
+                path.display()
+            ))
+        })?;
+        let uv = if filename == "pyproject.toml" {
+            config.get("tool").and_then(|tool| tool.get("uv"))
+        } else {
+            Some(&config)
+        };
+        for key in [
+            "sources",
+            "override-dependencies",
+            "constraint-dependencies",
+        ] {
+            if uv.and_then(|uv| uv.get(key)).is_some() {
+                return Err(UnknownReason::Redirected(format!(
+                    "{} sets {key}, which may change unlocked dependency resolution",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -384,7 +570,6 @@ mod tests {
         let poetry_lock_path = temp_dir.path().join("poetry.lock");
         let uv_lock_path = temp_dir.path().join("uv.lock");
 
-        // Even if both locks exist, poetry.lock takes priority if [tool.poetry] exists
         fs::write(&pyproject_path, "[tool.poetry]\nname = \"test\"\n").unwrap();
         fs::write(&poetry_lock_path, "").unwrap();
         fs::write(&uv_lock_path, "").unwrap();
@@ -394,6 +579,37 @@ mod tests {
 
         assert_eq!(detected.len(), 1);
         assert_eq!(detected[0].package_manager, PackageManager::Poetry);
+        assert!(matches!(
+            &detected[0].baseline,
+            ManifestBaseline::Locked(path) if path == &poetry_lock_path
+        ));
+
+        fs::remove_file(&poetry_lock_path).unwrap();
+        let detected = detector.detect().unwrap();
+        assert_eq!(detected[0].package_manager, PackageManager::Poetry);
+        assert!(matches!(
+            &detected[0].baseline,
+            ManifestBaseline::Unlocked(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn standalone_pylock_requires_ownership_evidence() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = 'test'\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("pylock.toml"), "").unwrap();
+
+        let detected = ProjectDetector::new(dir.path().to_path_buf())
+            .detect()
+            .unwrap();
+        assert!(matches!(
+            &detected[0].baseline,
+            ManifestBaseline::Unknown(UnknownReason::UnclearOwnership(_))
+        ));
     }
 
     #[test]

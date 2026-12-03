@@ -1,3 +1,4 @@
+use crate::global::missing_launcher;
 use anyhow::Result;
 use check_updates_core::global::{CommandLine, UpgradeCommand};
 use check_updates_core::{DependencyResolver, UpdateSeverity, Version};
@@ -54,7 +55,7 @@ fn uv_python_list_outcome() -> &'static UvListOutcome {
                     .map_or_else(|| "signal".to_string(), |c| c.to_string()),
                 stderr: String::from_utf8_lossy(&o.stderr).trim().to_string(),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => UvListOutcome::NotInstalled,
+            Err(e) if missing_launcher("uv", &e) => UvListOutcome::NotInstalled,
             Err(e) => UvListOutcome::Failed {
                 status: "spawn failed".to_string(),
                 stderr: e.to_string(),

@@ -32,11 +32,13 @@ impl DependencyResolver {
         // when resolution is unknown (see `Installed`).
         let current = installed.current(&dependency.version_spec);
 
+        let is_newer =
+            |candidate: &Version, current: &Version| syntax.compare(candidate, current).is_gt();
         let target = match current {
             Some(current) => in_range
                 .as_ref()
-                .filter(|version| *version > current)
-                .or_else(|| (&latest > current).then_some(&latest))
+                .filter(|version| is_newer(version, current))
+                .or_else(|| is_newer(&latest, current).then_some(&latest))
                 .cloned(),
             None => Some(latest.clone()),
         };
@@ -52,7 +54,7 @@ impl DependencyResolver {
 
         // Calculate force spec (to absolute latest)
         let force_spec = writable_current
-            .filter(|current| &latest > *current)
+            .filter(|current| is_newer(&latest, current))
             .and_then(|_| {
                 dependency
                     .version_spec
@@ -63,7 +65,12 @@ impl DependencyResolver {
         // might care about. Missing entries stay as None so the JSON stays
         // tidy via skip_serializing_if.
         let lookup_date = |v: Option<&Version>| -> Option<String> {
-            v.and_then(|ver| package_info.published_at.get(&ver.original).cloned())
+            v.and_then(|version| {
+                package_info
+                    .published_at
+                    .get(&syntax.release_key(version))
+                    .cloned()
+            })
         };
         let installed_released_at = lookup_date(installed.version());
         let target_released_at = lookup_date(target.as_ref());
@@ -225,8 +232,58 @@ mod tests {
             versions: version_objects,
             latest: latest.clone(),
             latest_stable: Some(latest),
-            published_at: std::collections::HashMap::new(),
+            published_at: Default::default(),
         }
+    }
+
+    #[test]
+    fn cargo_build_metadata_alone_does_not_trigger_an_update() {
+        let mut dep = create_test_dependency("demo", "0.9.34");
+        dep.location = crate::manifest::test_location(RequirementSyntax::Cargo);
+        let info = create_package_info("demo", &["0.9.34+deprecated"]);
+        let locked = Installed::Locked("0.9.34+a".parse().unwrap());
+        for installed in [Installed::without_lock(Ok(())), locked] {
+            let check = DependencyResolver::new().resolve(
+                &dep,
+                &info,
+                &installed,
+                RequirementSyntax::Cargo,
+            );
+            assert!(check.target.is_none());
+            assert!(check.severity.is_none());
+            assert!(check.force_spec.is_none());
+        }
+    }
+
+    #[test]
+    fn python_local_versions_keep_their_order_and_dates() {
+        use crate::fetch::{Registry, Release, package_info};
+
+        let dep = create_test_dependency("demo", ">=1.0");
+        let info = package_info(
+            Registry::PyPi,
+            "demo",
+            "demo".to_string(),
+            [Release {
+                version: "1.0.0+cpu",
+                published_at: Some("2026-01-01T00:00:00Z"),
+            }],
+            false,
+        )
+        .unwrap();
+        let installed = Installed::Locked("1.0+cpu".parse().unwrap());
+        let resolver = DependencyResolver::new();
+        let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
+        assert!(check.target.is_none());
+        assert_eq!(
+            check.installed_released_at.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+
+        let installed = Installed::Locked("1.0".parse().unwrap());
+        let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
+        assert_eq!(check.target, Some("1.0+cpu".parse().unwrap()));
+        assert!(check.installed_released_at.is_none());
     }
 
     #[test]

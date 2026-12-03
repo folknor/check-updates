@@ -379,7 +379,13 @@ fn parse_index_file(
         version,
         published_at: None,
     });
-    package_info(name, name.to_string(), candidates, include_prerelease)
+    package_info(
+        Registry::Sparse,
+        name,
+        name.to_string(),
+        candidates,
+        include_prerelease,
+    )
 }
 
 /// Reads crates from sparse registry indexes.
@@ -576,7 +582,7 @@ impl SparseClient {
 mod tests {
     use super::*;
     use tempfile::TempDir;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -585,20 +591,26 @@ mod tests {
         for status in [403, 404, 410, 451] {
             Mock::given(method("GET"))
                 .and(path(format!("/entry-{status}/config.json")))
+                .and(header("cargo-protocol", "version=1"))
                 .respond_with(
                     ResponseTemplate::new(200)
                         .set_body_json(serde_json::json!({"dl": "https://example.com/crates"})),
                 )
+                .expect(1)
                 .mount(&server)
                 .await;
             Mock::given(method("GET"))
                 .and(path(format!("/entry-{status}/3/f/foo")))
+                .and(header("cargo-protocol", "version=1"))
                 .respond_with(ResponseTemplate::new(status))
+                .expect(1)
                 .mount(&server)
                 .await;
             Mock::given(method("GET"))
                 .and(path(format!("/config-{status}/config.json")))
+                .and(header("cargo-protocol", "version=1"))
                 .respond_with(ResponseTemplate::new(status))
+                .expect(1)
                 .mount(&server)
                 .await;
         }

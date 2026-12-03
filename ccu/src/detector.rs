@@ -10,6 +10,26 @@ pub struct DetectedFile {
     pub path: PathBuf,
 }
 
+/// The workspace shared by every manifest returned in a detection.
+pub struct WorkspaceContext {
+    pub root: PathBuf,
+    pub lockfile: Option<PathBuf>,
+}
+
+impl WorkspaceContext {
+    fn new(root: PathBuf) -> Self {
+        let path = cargo_lock_at(&root);
+        Self {
+            root,
+            lockfile: path.exists().then_some(path),
+        }
+    }
+}
+
+fn cargo_lock_at(root: &Path) -> PathBuf {
+    root.join("Cargo.lock")
+}
+
 /// Detects Cargo.toml files in a project, including workspace members
 pub struct ProjectDetector {
     project_path: PathBuf,
@@ -32,13 +52,21 @@ impl ProjectDetector {
 
     /// Discover manifests and resolve the workspace root from the same local manifest.
     pub fn detect_with_workspace_root(&self) -> Result<(Vec<DetectedFile>, PathBuf)> {
+        let (files, workspace) = self.detect_with_workspace()?;
+        Ok((files, workspace.root))
+    }
+
+    /// Detect the manifest set and the lock shared by its workspace.
+    pub fn detect_with_workspace(&self) -> Result<(Vec<DetectedFile>, WorkspaceContext)> {
         let cargo_toml = self.project_path.join("Cargo.toml");
         if !cargo_toml.exists() {
-            return Ok((Vec::new(), self.resolve_workspace_root(None)));
+            let root = self.resolve_workspace_root(None);
+            return Ok((Vec::new(), WorkspaceContext::new(root)));
         }
         let parsed = Self::read_manifest(&cargo_toml)?;
         let detected = self.detect_from_manifest(&cargo_toml, &parsed, None)?;
-        Ok((detected, self.resolve_workspace_root(Some(&parsed))))
+        let root = self.resolve_workspace_root(Some(&parsed));
+        Ok((detected, WorkspaceContext::new(root)))
     }
 
     fn read_manifest(path: &Path) -> Result<Value> {
@@ -310,7 +338,7 @@ impl ProjectDetector {
 
     /// Get path to Cargo.lock (at the workspace root, see `workspace_root`).
     pub fn lockfile_path(&self) -> PathBuf {
-        self.workspace_root().join("Cargo.lock")
+        cargo_lock_at(&self.workspace_root())
     }
 }
 
@@ -490,10 +518,16 @@ mod tests {
 
         // Detection itself stays scoped to the member the user pointed at.
         assert_eq!(detector.detect()?.len(), 1);
-        let (detected, workspace_root) = detector.detect_with_workspace_root()?;
-        assert_eq!(workspace_root, root);
+        fs::write(member.join("Cargo.lock"), "version = 3\n")?;
+        let (detected, workspace) = detector.detect_with_workspace()?;
+        assert_eq!(workspace.root, root);
+        assert_eq!(workspace.lockfile, Some(root.join("Cargo.lock")));
         assert_eq!(detected.len(), 1);
         assert_eq!(detected[0].path, member.join("Cargo.toml"));
+
+        fs::remove_file(root.join("Cargo.lock"))?;
+        let (_, workspace) = detector.detect_with_workspace()?;
+        assert!(workspace.lockfile.is_none());
         Ok(())
     }
 

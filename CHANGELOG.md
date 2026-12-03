@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `pcu` uses each manifest's package manager to select its lock file and give sync advice. A leftover `uv.lock` no longer supplies installed versions for a Poetry project, and a standalone `pylock.toml` with unclear ownership yields unknown installed versions.
+- `pcu` skips auto-discovered requirements files reached only through constraints includes and still checks files explicitly included as requirements.
+- `pcu -g` reports broken uv and pipx launchers when their interpreter is missing.
+- `pcu -g` detects direct installs from uv tool receipts, pipx metadata, and pip user installation metadata.
+- `ncu -g` skips public registry checks for npm links and other global installs whose recorded source is outside the public npm registry.
+- `ccu` ignores Cargo build metadata when deciding whether a project dependency has an update.
+- `ccu` sends `Cargo-Protocol: version=1` on sparse index requests.
+- Registry publication dates match equivalent parsed version spellings, such as `1.0` and `1.0.0`.
+- Registry checks with only unreadable release versions include examples in their error messages.
+- `ccu`, `pcu`, and `ncu` attempt to sync the parent directory after replacing a manifest on Unix, improving resilience to power loss.
 - `pcu` checks and updates each requirements declaration once when several discovered files include it.
 - `pcu` updates same-line Python dependencies independently, including when a dependency group and a package share a name.
 - `pcu` uses the exact TOML section and array position, leaving identical literals in comments and unrelated sections intact.
@@ -35,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ncu` updates the same occurrence of a duplicate JSON key that it checks.
 - `ccu -g` checks GitHub installs against their recorded branch, tag or revision and preserves that selector in reinstall commands.
 - `ccu -g` finds path installs in workspace members and percent-encoded paths, and fetches once per worktree.
+- `ccu -g` reports path installs as unknown when the checkout has no upstream commits to pull, since Cargo does not record the commit used to build the installed binary.
+- `ccu -g` preserves the user's SSH command when fetching path install worktrees.
+- `ccu -g` reports GitHub and local worktree worker failures for each affected package.
 - `ccu -g` honors `CARGO_INSTALL_ROOT`, `install.root` and `CARGO_HOME`, and reports unreadable install tracking files.
 - `pcu -g` looks up pipx packages by distribution name for suffixed environments and checks the configured or default pipx home when listing fails.
 - `pcu -g` skips the uv-managed Python check when uv is absent and still reports failures from uv.

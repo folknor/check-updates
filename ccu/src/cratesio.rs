@@ -136,7 +136,13 @@ impl CratesIoClient {
                 version: &release.num,
                 published_at: release.created_at.as_deref(),
             });
-        package_info(name, response_name, releases, self.include_prerelease)
+        package_info(
+            Registry::CratesIo,
+            name,
+            response_name,
+            releases,
+            self.include_prerelease,
+        )
     }
 
     /// Fetch multiple packages concurrently
@@ -293,7 +299,9 @@ mod tests {
         assert_eq!(info.latest.original, "1.0.0");
         assert_eq!(info.versions.len(), 1);
         assert_eq!(
-            info.published_at.get("1.0.0").map(String::as_str),
+            info.published_at
+                .get(&"1.0.0".parse().expect("valid version"))
+                .map(String::as_str),
             Some("2024-01-01T00:00:00Z")
         );
     }

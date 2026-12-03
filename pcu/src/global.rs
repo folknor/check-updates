@@ -1,8 +1,8 @@
-use crate::parsers::pep508::normalize_name;
+use crate::parsers::pep508::{normalize_name, parse};
 use anyhow::Result;
-use check_updates_core::Version;
 pub use check_updates_core::global::UpgradeCommand;
 use check_updates_core::global::{CommandLine, Verdict};
+use check_updates_core::{PackageInfo, Version};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -36,6 +36,23 @@ pub struct GlobalPackage {
     pub installed_version: Option<Version>,
     #[serde(flatten)]
     pub origin: Origin,
+    #[serde(skip)]
+    direct_install: bool,
+}
+
+impl GlobalPackage {
+    pub fn should_query_pypi(&self) -> bool {
+        !self.direct_install && self.installed_version.is_some()
+    }
+
+    pub fn registry_verdict(&self, info: Option<&PackageInfo>, same_major: bool) -> Verdict {
+        if self.direct_install {
+            return Verdict::NotChecked {
+                reason: "installed from a direct reference",
+            };
+        }
+        Verdict::registry(self.installed_version.as_ref(), info, same_major)
+    }
 }
 
 pub type GlobalCheck = check_updates_core::global::GlobalCheck<GlobalPackage>;
@@ -63,12 +80,33 @@ pub struct DiscoveryOutcome {
 
 /// Describe a failed `Command::output()` spawn, separating "not installed"
 /// from "installed but unusable".
-fn classify_spawn_error(tool: &str, err: &std::io::Error) -> SourceOutcome {
-    if err.kind() == std::io::ErrorKind::NotFound {
+fn classify_spawn_error(program: &str, tool: &str, err: &std::io::Error) -> SourceOutcome {
+    if missing_launcher(program, err) {
         SourceOutcome::Absent
     } else {
         SourceOutcome::Failed(format!("{tool}: could not run ({err})"))
     }
+}
+
+/// A missing script interpreter (or symlink target) can also cause ENOENT.
+pub(crate) fn missing_launcher(program: &str, err: &std::io::Error) -> bool {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return false;
+    }
+    let program = Path::new(program);
+    if program.components().count() > 1 {
+        return !launcher_exists(program);
+    }
+    !std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| launcher_exists(&dir.join(program)))
+    })
+}
+
+fn launcher_exists(path: &Path) -> bool {
+    let is_launcher = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() || metadata.is_symlink())
+    };
+    is_launcher(path) || (cfg!(windows) && is_launcher(&path.with_extension("exe")))
 }
 
 /// Describe a non-zero exit, including whatever the tool said on stderr.
@@ -132,12 +170,21 @@ impl GlobalPackageDiscovery {
         match Command::new("uv").args(["tool", "list"]).output() {
             Ok(output) if output.status.success() => {
                 match self.parse_uv_tool_list(&String::from_utf8_lossy(&output.stdout)) {
-                    Ok(packages) => SourceOutcome::Found(packages),
+                    Ok(mut packages) => {
+                        if !packages.is_empty()
+                            && let Some(root) = uv_tool_dir()
+                        {
+                            for package in &mut packages {
+                                package.direct_install = uv_direct_install(&root, &package.name);
+                            }
+                        }
+                        SourceOutcome::Found(packages)
+                    }
                     Err(e) => SourceOutcome::Failed(format!("uv tool list: unparseable ({e})")),
                 }
             }
             Ok(output) => failed_exit("uv tool list", &output),
-            Err(e) => classify_spawn_error("uv tool list", &e),
+            Err(e) => classify_spawn_error("uv", "uv tool list", &e),
         }
     }
 
@@ -163,6 +210,7 @@ impl GlobalPackageDiscovery {
                     name,
                     installed_version: Version::from_str(version_str).ok(),
                     origin: Origin::Uv,
+                    direct_install: false,
                 });
             }
         }
@@ -186,7 +234,7 @@ impl GlobalPackageDiscovery {
                 }
             }
             Ok(output) => failed_exit("pipx list --json", &output),
-            Err(e) => classify_spawn_error("pipx list --json", &e),
+            Err(e) => classify_spawn_error("pipx", "pipx list --json", &e),
         };
 
         let fallback = match self.discover_pipx_from_directory() {
@@ -213,6 +261,7 @@ impl GlobalPackageDiscovery {
                         .unwrap_or(environment)
                         .to_string(),
                     installed_version: pipx_recorded_version(main_package),
+                    direct_install: pipx_direct_install(main_package),
                     origin: Origin::Pipx {
                         environment: environment.clone(),
                     },
@@ -285,6 +334,7 @@ impl GlobalPackageDiscovery {
                     name: name.to_string(),
                     installed_version,
                     origin: Origin::Pipx { environment },
+                    direct_install: pipx_direct_install(main_package),
                 });
             }
         }
@@ -392,6 +442,7 @@ impl GlobalPackageDiscovery {
                 && seen.insert(normalize_name(&pkg_name))
             {
                 packages.push(GlobalPackage {
+                    direct_install: entry.path().join("direct_url.json").is_file(),
                     name: pkg_name,
                     installed_version: version,
                     origin: Origin::PipUser {
@@ -460,6 +511,54 @@ fn get_pip_user_path(python_version: &str) -> String {
         .map(|h| h.join(format!(".local/lib/python{python_version}")))
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| format!("~/.local/lib/python{python_version}"))
+}
+
+fn uv_tool_dir() -> Option<PathBuf> {
+    let output = Command::new("uv").args(["tool", "dir"]).output().ok()?;
+    let listing = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    (output.status.success() && !listing.is_empty()).then(|| PathBuf::from(listing))
+}
+
+fn uv_direct_install(root: &Path, name: &str) -> bool {
+    let name = normalize_name(name);
+    // Only inspect the receipt belonging to a valid distribution name.
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return false;
+    }
+    let Some(receipt) = fs::read_to_string(root.join(&name).join("uv-receipt.toml"))
+        .ok()
+        .and_then(|receipt| toml::from_str::<toml::Value>(&receipt).ok())
+    else {
+        return false;
+    };
+    receipt
+        .get("tool")
+        .and_then(|tool| tool.get("requirements"))
+        .and_then(toml::Value::as_array)
+        .is_some_and(|requirements| {
+            requirements.iter().any(|requirement| {
+                requirement
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|recorded_name| normalize_name(recorded_name) == name)
+                    && ["git", "path", "directory", "editable", "url"]
+                        .iter()
+                        .any(|key| requirement.get(*key).is_some())
+            })
+        })
+}
+
+fn pipx_direct_install(main_package: &serde_json::Value) -> bool {
+    main_package["package_or_url"]
+        .as_str()
+        .and_then(parse)
+        .is_some_and(|requirement| requirement.is_direct_reference())
 }
 
 fn pipx_distribution(main_package: &serde_json::Value) -> Option<&str> {
@@ -535,6 +634,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn not_found_with_a_launcher_reports_a_spawn_failure() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let launcher = root.path().join("pipx");
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let program = launcher.to_str().unwrap();
+        assert!(matches!(
+            classify_spawn_error(program, "pipx list --json", &error),
+            SourceOutcome::Absent
+        ));
+        fs::write(&launcher, "#!/nonexistent/python\n").unwrap();
+        assert!(matches!(
+            classify_spawn_error(program, "pipx list --json", &error),
+            SourceOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn uv_receipt_identifies_only_direct_requirements_for_the_tool() {
+        let root = tempfile::tempdir_in(".").unwrap();
+        let tool = root.path().join("some-tool");
+        fs::create_dir(&tool).unwrap();
+        let receipt = tool.join("uv-receipt.toml");
+        for (requirements, direct) in [
+            (
+                r#"{ name = "some-tool", git = "https://example.invalid/tool.git" }"#,
+                true,
+            ),
+            (r#"{ name = "some-tool", path = "/src/tool.whl" }"#, true),
+            (r#"{ name = "some-tool", directory = "/src/tool" }"#, true),
+            (r#"{ name = "some-tool", editable = "/src/tool" }"#, true),
+            (
+                r#"{ name = "some-tool" }, { name = "helper", directory = "/src/helper" }"#,
+                false,
+            ),
+        ] {
+            fs::write(
+                &receipt,
+                format!("[tool]\nrequirements = [{requirements}]\n"),
+            )
+            .unwrap();
+            assert_eq!(uv_direct_install(root.path(), "some-tool"), direct);
+        }
+    }
+
+    #[test]
+    fn pip_user_direct_url_metadata_preserves_version_but_skips_pypi() {
+        let discovery = GlobalPackageDiscovery::new(false);
+        let site_packages = tempfile::tempdir_in(".").unwrap();
+        let dist_info = site_packages.path().join("example-1.0.dist-info");
+        fs::create_dir(&dist_info).unwrap();
+        fs::write(
+            dist_info.join("direct_url.json"),
+            r#"{"url":"https://example.invalid/example.git","vcs_info":{"vcs":"git","commit_id":"abc"}}"#,
+        )
+        .unwrap();
+        let packages = discovery
+            .parse_site_packages(site_packages.path(), "3.12")
+            .unwrap();
+        let package = &packages[0];
+        assert!(package.installed_version.is_some());
+        assert!(!package.should_query_pypi());
+        assert!(matches!(
+            package.registry_verdict(None, false),
+            Verdict::NotChecked {
+                reason: "installed from a direct reference"
+            }
+        ));
+    }
+
+    #[test]
     fn test_parse_uv_tool_list() {
         let discovery = GlobalPackageDiscovery::new(false);
         let output = r#"ruff v0.14.10
@@ -579,6 +748,7 @@ ty v0.0.5
                     "metadata": {
                         "main_package": {
                             "package": "black",
+                            "package_or_url": "https://example.invalid/black.whl",
                             "package_version": "24.10.0"
                         }
                     }
@@ -587,6 +757,7 @@ ty v0.0.5
                     "metadata": {
                         "main_package": {
                             "package": "ruff",
+                            "package_or_url": "ruff==0.14.9",
                             "package_version": "0.14.9"
                         }
                     }
@@ -600,7 +771,9 @@ ty v0.0.5
             black.installed_version.as_ref().unwrap().to_string(),
             "24.10.0"
         );
+        assert!(!black.should_query_pypi());
         let ruff = packages.iter().find(|p| p.name == "ruff").unwrap();
+        assert!(ruff.should_query_pypi());
         assert_eq!(
             ruff.origin,
             Origin::Pipx {
@@ -618,7 +791,7 @@ ty v0.0.5
         fs::create_dir_all(&venv).unwrap();
         fs::write(
             venv.join("pipx_metadata.json"),
-            r#"{"main_package":{"package":"ruff","package_version":"0.14.9"}}"#,
+            r#"{"main_package":{"package":"ruff","package_or_url":"ruff @ https://example.invalid/ruff.whl","package_version":"0.14.9"}}"#,
         )
         .unwrap();
 
@@ -629,6 +802,7 @@ ty v0.0.5
             packages[0].installed_version.as_ref().unwrap().to_string(),
             "0.14.9"
         );
+        assert!(!packages[0].should_query_pypi());
         assert_eq!(
             packages[0].origin,
             Origin::Pipx {
@@ -751,6 +925,7 @@ ty v0.0.5
         let checks = vec![
             GlobalCheck {
                 package: GlobalPackage {
+                    direct_install: false,
                     name: "ruff".to_string(),
                     installed_version: Some(Version::from_str("0.14.9").unwrap()),
                     origin: Origin::Uv,
@@ -759,6 +934,7 @@ ty v0.0.5
             },
             GlobalCheck {
                 package: GlobalPackage {
+                    direct_install: false,
                     name: "black".to_string(),
                     installed_version: Some(Version::from_str("24.1.0").unwrap()),
                     origin: Origin::Pipx {
@@ -769,6 +945,7 @@ ty v0.0.5
             },
             GlobalCheck {
                 package: GlobalPackage {
+                    direct_install: false,
                     name: "requests".to_string(),
                     installed_version: Some(Version::from_str("2.28.0").unwrap()),
                     origin: Origin::PipUser {
@@ -779,6 +956,7 @@ ty v0.0.5
             },
             GlobalCheck {
                 package: GlobalPackage {
+                    direct_install: false,
                     name: "flask".to_string(),
                     installed_version: Some(Version::from_str("2.3.3").unwrap()),
                     origin: Origin::PipUser {
@@ -789,6 +967,7 @@ ty v0.0.5
             },
             GlobalCheck {
                 package: GlobalPackage {
+                    direct_install: false,
                     name: "unchecked".to_string(),
                     installed_version: None,
                     origin: Origin::Uv,

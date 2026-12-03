@@ -6,8 +6,8 @@
 //! `Cargo.toml`/`pyproject.toml`/`package.json` behind. Writing to a sibling
 //! temporary file and renaming it over the original makes the swap atomic on
 //! every supported platform, because the rename is same-directory. The
-//! replacement file is synced first. The directory entry is not separately
-//! synced, so this does not guarantee that the rename survives power loss.
+//! replacement file is synced first. On Unix, the containing directory is
+//! synced after the rename on a best-effort basis for power-loss durability.
 
 use std::fs;
 use std::io::{self, Write};
@@ -76,9 +76,23 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteErro
 
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
+        return result;
     }
 
-    result
+    #[cfg(unix)]
+    {
+        // The temporary file and resolved target share a directory. A bare
+        // filename has an empty parent path, which must be opened as `.`.
+        let dir = tmp_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // The rename has already replaced the file. Opening or syncing the
+        // directory can fail due to permissions or filesystem limitations.
+        let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
+    }
+
+    Ok(())
 }
 
 fn create_temp_file(target: &Path) -> Result<(PathBuf, fs::File), AtomicWriteError> {

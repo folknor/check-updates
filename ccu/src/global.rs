@@ -239,6 +239,7 @@ where
     let progress = Arc::new(progress);
 
     let mut tasks = tokio::task::JoinSet::new();
+    let mut task_names = HashMap::new();
 
     for pkg in packages {
         let Origin::Git {
@@ -256,12 +257,13 @@ where
             .map_or_else(|| "HEAD".to_string(), GitReference::comparison_ref);
 
         let name = pkg.name.clone();
+        let task_name = name.clone();
         let client = client.clone();
         let semaphore = Arc::clone(&semaphore);
         let done = Arc::clone(&done);
         let progress = Arc::clone(&progress);
 
-        tasks.spawn(async move {
+        let task = tasks.spawn(async move {
             let _permit = semaphore.acquire().await;
 
             let status = match installed_hash {
@@ -277,24 +279,36 @@ where
             };
 
             (*progress)(done.fetch_add(1, Ordering::Relaxed) + 1);
-            (name, status)
+            status
         });
+        task_names.insert(task.id(), task_name);
     }
 
     let mut results = HashMap::new();
     let mut failures = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok((name, status)) = joined {
-            let verdict = match status {
-                Ok(verdict) => verdict,
-                Err(error) => {
-                    let verdict = github_failure_verdict(error.kind);
-                    failures.push(error);
-                    verdict
-                }
-            };
-            results.insert(name, verdict);
-        }
+    while let Some(joined) = tasks.join_next_with_id().await {
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        let name = task_names.remove(&id).expect("GitHub task has a package");
+        let status = match joined {
+            Ok((_, status)) => status,
+            Err(error) => Err(FetchError::new(
+                &name,
+                FetchErrorKind::TaskFailed,
+                format!("GitHub comparison task for '{name}' failed: {error}"),
+            )),
+        };
+        let verdict = match status {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                let verdict = github_failure_verdict(error.kind);
+                failures.push(error);
+                verdict
+            }
+        };
+        results.insert(name, verdict);
     }
 
     (results, failures)
@@ -360,6 +374,7 @@ fn github_failure_verdict(kind: FetchErrorKind) -> Verdict {
         FetchErrorKind::Timeout => "GitHub comparison timed out",
         FetchErrorKind::Network => "GitHub comparison network or HTTP client failure",
         FetchErrorKind::Parse => "invalid GitHub comparison response",
+        FetchErrorKind::TaskFailed => "GitHub comparison task failed",
         _ => "GitHub comparison failed",
     })
 }
@@ -455,18 +470,39 @@ pub async fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, V
             _ => None,
         })
         .collect();
-    let (worktrees, mut results) = tokio::task::spawn_blocking(move || group_worktrees(paths))
-        .await
-        .unwrap_or_default();
+    let (worktrees, mut results) =
+        match tokio::task::spawn_blocking(move || group_worktrees(paths)).await {
+            Ok(grouped) => grouped,
+            Err(_) => {
+                return packages
+                    .iter()
+                    .filter(|pkg| matches!(pkg.origin, Origin::Path { .. }))
+                    .map(|pkg| {
+                        (
+                            pkg.name.clone(),
+                            Verdict::unknown("Git worktree discovery task failed"),
+                        )
+                    })
+                    .collect();
+            }
+        };
 
     let mut tasks = tokio::task::JoinSet::new();
+    let mut task_names = HashMap::new();
     for (root, names) in worktrees {
-        tasks.spawn_blocking(move || (names, check_local_git_repo(&root)));
+        let task = tasks.spawn_blocking(move || check_local_git_repo(&root));
+        task_names.insert(task.id(), names);
     }
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok((names, status)) = joined {
-            results.extend(names.into_iter().map(|name| (name, status.clone())));
-        }
+    while let Some(joined) = tasks.join_next_with_id().await {
+        let (id, status) = match joined {
+            Ok(result) => result,
+            Err(error) => (
+                error.id(),
+                Verdict::unknown("Git worktree check task failed"),
+            ),
+        };
+        let names = task_names.remove(&id).expect("worktree task has packages");
+        results.extend(names.into_iter().map(|name| (name, status.clone())));
     }
 
     results
@@ -509,14 +545,8 @@ fn git_worktree_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Environment that keeps `git fetch` from hanging on an unreachable remote
-///
-/// tokio is built here without the `time` and `process` features, so there is
-/// no `tokio::time::timeout` and no async child to kill. Git's own transport
-/// knobs are used instead: never prompt for credentials, and abort an HTTP
-/// transfer that moves less than 1 KiB/s for 15 seconds. SSH gets an explicit
-/// connect timeout through `GIT_SSH_COMMAND`.
-fn git_fetch_command() -> Command {
+/// Use Git's transport timeouts and suppress Git's credential prompts.
+fn git_fetch_command(path: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args([
         "-c",
@@ -528,10 +558,20 @@ fn git_fetch_command() -> Command {
     ]);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_ASKPASS", "");
-    cmd.env(
-        "GIT_SSH_COMMAND",
-        "ssh -o BatchMode=yes -o ConnectTimeout=10",
-    );
+    cmd.current_dir(path);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+        && Command::new("git")
+            .args(["config", "--get", "core.sshCommand"])
+            .current_dir(path)
+            .output()
+            .is_ok_and(|output| output.status.code() == Some(1))
+    {
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=10",
+        );
+    }
     cmd
 }
 
@@ -556,8 +596,7 @@ fn check_local_git_repo(path: &Path) -> Verdict {
         return Verdict::unknown("git status failed");
     };
 
-    if !git_fetch_command()
-        .current_dir(path)
+    if !git_fetch_command(path)
         .output()
         .is_ok_and(|output| output.status.success())
     {
@@ -576,6 +615,12 @@ fn check_local_git_repo(path: &Path) -> Verdict {
         .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok());
 
     match commits_behind {
+        // Cargo's path install record has no commit. A checkout that has
+        // caught up with upstream may still have an older binary installed.
+        Some(0) => Verdict::Unknown {
+            reason: "Cargo does not record the installed commit for path installs",
+            dirty: Some(dirty),
+        },
         Some(count) => Verdict::source(count, None, dirty),
         None => Verdict::Unknown {
             reason: "could not count commits behind upstream",
@@ -912,6 +957,30 @@ mod tests {
             },
             verdict,
         }
+    }
+
+    #[tokio::test]
+    async fn panicked_github_worker_keeps_its_package() {
+        let mut package = path_check(Verdict::unknown("unused")).package;
+        package.origin = Origin::Git {
+            git_url: "https://github.com/owner/repo".to_string(),
+            git_hash: None,
+            git_reference: None,
+        };
+        let name = package.name.clone();
+        let (verdicts, failures) = check_git_updates_with_failures(&[package], |_| {
+            panic!("progress callback failed");
+        })
+        .await;
+
+        assert_eq!(
+            verdicts[&name].reason(),
+            Some("GitHub comparison task failed")
+        );
+        assert!(matches!(
+            failures.as_slice(),
+            [failure] if failure.package == name && failure.kind == FetchErrorKind::TaskFailed
+        ));
     }
 
     #[test]

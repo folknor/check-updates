@@ -1,5 +1,4 @@
 use anyhow::Result;
-use check_updates_core::global::Verdict;
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{DeclarationId, write_requirements};
 use check_updates_core::{
@@ -9,9 +8,10 @@ use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 use clap::Parser;
 use colored::Colorize;
 use pcu::cli::Args;
-use pcu::detector::{PackageManager, ProjectDetector};
+use pcu::detector::{DetectedFile, ManifestBaseline, PackageManager, ProjectDetector};
 use pcu::global::{GlobalCheck, GlobalPackageDiscovery, UpgradeCommand, generate_upgrade_commands};
 use pcu::output::{GlobalTableRenderer, TableRenderer, UvPythonTableRenderer};
+use pcu::parsers::requirements::IncludeKind;
 use pcu::parsers::{
     CondaParser, DependencyParser, LockfileParser, PyProjectParser, RequirementsParser,
 };
@@ -21,48 +21,6 @@ use pcu::uv_python::{UvPythonCheck, UvPythonDiscovery, generate_uv_python_upgrad
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-/// Inspect project-local uv settings that can change the resolution of a
-/// plain requirement. The dependency parser only extracts declarations.
-fn check_unlocked_redirection(project: &Path) -> Result<(), UnknownReason> {
-    for filename in ["pyproject.toml", "uv.toml"] {
-        let path = project.join(filename);
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(UnknownReason::UnclearOwnership(format!(
-                    "could not read {} to check for resolution settings: {error}",
-                    path.display()
-                )));
-            }
-        };
-        let config = toml::from_str::<toml::Value>(&content).map_err(|error| {
-            UnknownReason::UnclearOwnership(format!(
-                "could not parse {} to check for resolution settings: {error}",
-                path.display()
-            ))
-        })?;
-        let uv = if filename == "pyproject.toml" {
-            config.get("tool").and_then(|tool| tool.get("uv"))
-        } else {
-            Some(&config)
-        };
-        for key in [
-            "sources",
-            "override-dependencies",
-            "constraint-dependencies",
-        ] {
-            if uv.and_then(|uv| uv.get(key)).is_some() {
-                return Err(UnknownReason::Redirected(format!(
-                    "{} sets {key}, which may change unlocked dependency resolution",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "pcu";
@@ -338,10 +296,11 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     // These discovery sources identify the package manager. A uv, pipx, or
     // pip manager record alone cannot establish the package's original index.
-    // Keep the existing PyPI name lookup for these records.
+    // Keep the existing PyPI name lookup for these records, except direct
+    // references, which PyPI does not own.
     let package_names: Vec<String> = packages
         .iter()
-        .filter(|package| package.installed_version.is_some())
+        .filter(|package| package.should_query_pypi())
         .map(|p| p.name.clone())
         .collect::<HashSet<_>>()
         .into_iter()
@@ -367,8 +326,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let checks: Vec<GlobalCheck> = packages
         .into_iter()
         .map(|package| {
-            let verdict = Verdict::registry(
-                package.installed_version.as_ref(),
+            let verdict = package.registry_verdict(
                 package_infos.get(&package.name),
                 update_mode == UpdateMode::Minor,
             );
@@ -512,46 +470,18 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    // 2. Parse all dependency files
-    let requirements_parser = RequirementsParser::new();
-    let pyproject_parser = PyProjectParser::new();
-    let conda_parser = CondaParser::new();
-    let lockfile_parser = LockfileParser::new();
-
-    let mut all_dependencies = Vec::new();
-
-    // RequirementsParser keeps include roles inside each parse. Its public
-    // result omits constraints, so it cannot distinguish a constraint-only
-    // file from one also reached through an explicit requirement include.
-    // Root selection needs the explicit include roles from the parser.
-    for detected in &detected_files {
-        let deps = if requirements_parser.can_parse(&detected.path) {
-            requirements_parser.parse(&detected.path)?
-        } else if pyproject_parser.can_parse(&detected.path) {
-            pyproject_parser.parse(&detected.path)?
-        } else if conda_parser.can_parse(&detected.path) {
-            conda_parser.parse(&detected.path)?
-        } else {
-            Vec::new()
-        };
-
-        all_dependencies.extend(deps);
-    }
-
+    let mut all_dependencies = parse_project_dependencies(&detected_files)?;
     let mut seen = HashSet::new();
-    all_dependencies.retain(|dep| {
+    all_dependencies.retain(|(dep, _)| {
         dep.declaration_id()
             .is_none_or(|id| seen.insert(id.clone()))
     });
 
-    // Split off the conda-channel dependencies before anything is sent to PyPI.
-    // They stay visible - `print_unchecked` and the JSON `errors` array both
-    // name them - but they are never resolved against a registry that does not
-    // own them. See `is_conda_channel_dependency`.
-    let (conda_dependencies, all_dependencies): (Vec<Dependency>, Vec<Dependency>) =
-        all_dependencies
-            .into_iter()
-            .partition(is_conda_channel_dependency);
+    // Conda-channel dependencies stay visible without querying PyPI for them.
+    let (conda_dependencies, all_dependencies): (Vec<_>, Vec<_>) = all_dependencies
+        .into_iter()
+        .partition(|(dep, _)| is_conda_channel_dependency(dep));
+    let conda_dependencies: Vec<_> = conda_dependencies.into_iter().map(|(dep, _)| dep).collect();
     let unchecked: Vec<&Dependency> = conda_dependencies.iter().collect();
 
     if all_dependencies.is_empty() {
@@ -568,17 +498,25 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    // Get installed versions from lock file
-    let installed_versions = lockfile_parser
-        .find_and_parse(&project_path)
-        .map_err(|error| UnknownReason::UnreadableLock(format!("{error:#}")));
-    let unlocked = matches!(&installed_versions, Ok(None))
-        .then(|| Installed::without_lock(check_unlocked_redirection(&project_path)));
+    let lockfile_parser = LockfileParser::new();
+    let mut installed_versions = HashMap::new();
+    for (_, manifest) in &all_dependencies {
+        if let ManifestBaseline::Locked(path) = &manifest.baseline {
+            installed_versions.entry(path.as_path()).or_insert_with(|| {
+                if path.parent() != Some(project_path.as_path()) {
+                    eprintln!("note: using {} for installed versions", path.display());
+                }
+                lockfile_parser
+                    .read(path)
+                    .map_err(|error| UnknownReason::UnreadableLock(format!("{error:#}")))
+            });
+        }
+    }
 
     // 3. Query PyPI for latest versions (and Python version in parallel)
     let package_names: Vec<String> = all_dependencies
         .iter()
-        .map(|d| d.name.clone())
+        .map(|(dep, _)| dep.name.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -621,16 +559,19 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let mut checks: Vec<DependencyCheck> = Vec::new();
 
     let mut warned = HashSet::new();
-    for dependency in &all_dependencies {
+    for (dependency, manifest) in &all_dependencies {
         // A package PyPI never answered for keeps a check of its own rather
         // than being dropped: the run was asked about it, and silence about it
         // reads as "up to date" in both the table and the JSON. This is a
         // failed lookup, not the conda case - a conda-channel dependency is
         // never sent to PyPI at all and stays in `errors`.
-        let installed = match &installed_versions {
-            Ok(Some(versions)) => Installed::from(versions.lookup(&dependency.name)),
-            Ok(None) => unlocked.clone().expect("no-lock baseline was computed"),
-            Err(reason) => Installed::Unknown(reason.clone()),
+        let installed = match &manifest.baseline {
+            ManifestBaseline::Locked(path) => match &installed_versions[path.as_path()] {
+                Ok(versions) => Installed::from(versions.lookup(&dependency.name)),
+                Err(reason) => Installed::Unknown(reason.clone()),
+            },
+            ManifestBaseline::Unlocked(redirection) => Installed::without_lock(redirection.clone()),
+            ManifestBaseline::Unknown(reason) => Installed::Unknown(reason.clone()),
         };
         if !args.json
             && let Some(reason) = installed.unknown_reason()
@@ -749,7 +690,11 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             }
         }
 
-        print_update_summary(&modified, &checks);
+        let managers = all_dependencies
+            .iter()
+            .map(|(dep, manifest)| (dep.source_file.as_path(), &manifest.package_manager))
+            .collect();
+        print_update_summary(&modified, &checks, &managers);
 
         if skipped > 0 && update_mode != UpdateMode::Latest {
             println!("{skipped} update(s) skipped under the selected policy.");
@@ -774,36 +719,55 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     Ok(())
 }
 
-/// Detect package manager from file path
-fn detect_package_manager(path: &Path) -> Option<PackageManager> {
-    let file_name = path.file_name()?.to_str()?;
+fn parse_project_dependencies(files: &[DetectedFile]) -> Result<Vec<(Dependency, &DetectedFile)>> {
+    let requirements = RequirementsParser::new();
+    let pyproject = PyProjectParser::new();
+    let conda = CondaParser::new();
 
-    if file_name.starts_with("requirements") {
-        Some(PackageManager::Pip)
-    } else if file_name == "pyproject.toml" {
-        // A pyproject.toml alone does not say which manager owns the project, and
-        // telling a Poetry or PDM user to run `uv lock` is actively wrong advice.
-        // Read the manifest's tool tables and adjacent lock files instead; fall back
-        // to uv (the most common) only when the file cannot be read at all.
-        Some(pcu::detector::classify_pyproject(path).unwrap_or(PackageManager::Uv))
-    } else if file_name.starts_with("environment.")
-        && (file_name.ends_with(".yml") || file_name.ends_with(".yaml"))
-    {
-        Some(PackageManager::Conda)
-    } else if file_name == "uv.lock" {
-        Some(PackageManager::Uv)
-    } else if file_name == "poetry.lock" {
-        Some(PackageManager::Poetry)
-    } else if file_name == "pdm.lock" {
-        Some(PackageManager::Pdm)
-    } else {
-        None
+    let parsed_requirements = files
+        .iter()
+        .map(|file| {
+            requirements
+                .can_parse(&file.path)
+                .then(|| requirements.parse_with_includes(&file.path))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let includes: HashSet<_> = parsed_requirements
+        .iter()
+        .flatten()
+        .flat_map(|parsed| parsed.includes.iter().cloned())
+        .collect();
+
+    let mut dependencies = Vec::new();
+    for (file, parsed) in files.iter().zip(parsed_requirements) {
+        let declarations = if let Some(parsed) = parsed {
+            let path = file
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| file.path.clone());
+            if includes.contains(&(path.clone(), IncludeKind::Constraint))
+                && !includes.contains(&(path, IncludeKind::Requirement))
+            {
+                continue;
+            }
+            parsed.dependencies
+        } else if pyproject.can_parse(&file.path) {
+            pyproject.parse(&file.path)?
+        } else if conda.can_parse(&file.path) {
+            conda.parse(&file.path)?
+        } else {
+            continue;
+        };
+        dependencies.extend(declarations.into_iter().map(|dep| (dep, file)));
     }
+    Ok(dependencies)
 }
 
 fn print_update_summary(
     modified: &BTreeMap<PathBuf, BTreeSet<DeclarationId>>,
     checks: &[DependencyCheck],
+    managers: &HashMap<&Path, &PackageManager>,
 ) {
     let mut package_managers = HashSet::new();
     let mut package_files = HashMap::<_, HashSet<_>>::new();
@@ -822,7 +786,7 @@ fn print_update_summary(
                 .entry(dep.name.as_str())
                 .or_default()
                 .insert(path);
-            package_managers.extend(detect_package_manager(&dep.source_file));
+            package_managers.extend(managers.get(dep.source_file.as_path()).copied());
         }
     }
     let mut multi_file_packages: Vec<_> = package_files
@@ -861,6 +825,7 @@ fn print_update_summary(
 mod tests {
     use super::*;
     use check_updates_core::VersionSpec;
+    use pcu::detector::check_unlocked_redirection;
     use std::path::PathBuf;
 
     fn dep(name: &str, file: &str, section: Option<&str>) -> Dependency {
@@ -874,6 +839,76 @@ mod tests {
             manifest_key: None,
             section: section.map(str::to_string),
             registry: None,
+        }
+    }
+
+    #[test]
+    fn requirements_roots_respect_explicit_include_roles() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        for (name, content) in [
+            (
+                "requirements.txt",
+                "-c ./requirements-constraints.txt\n-c requirements-both.txt\nbase==1.0\n",
+            ),
+            ("requirements-dev.txt", "-r ./requirements-both.txt\n"),
+            ("requirements-constraints.txt", "constraint==1.0\n"),
+            ("requirements-both.txt", "both==1.0\n"),
+        ] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let files = ProjectDetector::new(dir.path().to_path_buf())
+            .detect()
+            .unwrap();
+        assert_eq!(files.len(), 4);
+        let names: BTreeSet<_> = parse_project_dependencies(&files)
+            .unwrap()
+            .into_iter()
+            .map(|(dep, _)| dep.name)
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["base".to_string(), "both".to_string()])
+        );
+    }
+
+    #[test]
+    fn mixed_manifests_use_their_own_locks_and_managers() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        for (name, content) in [
+            (
+                "pyproject.toml",
+                "[tool.poetry.dependencies]\nrequests = \"^2.0\"\n",
+            ),
+            ("requirements.txt", "requests==2.0.0\n"),
+            ("requirements.lock", "requests==2.15.0\n"),
+            (
+                "poetry.lock",
+                "[[package]]\nname = \"requests\"\nversion = \"2.20.0\"\n",
+            ),
+            (
+                "uv.lock",
+                "[[package]]\nname = \"requests\"\nversion = \"2.30.0\"\n",
+            ),
+        ] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let files = ProjectDetector::new(dir.path().to_path_buf())
+            .detect()
+            .unwrap();
+        let declarations = parse_project_dependencies(&files).unwrap();
+        assert_eq!(declarations.len(), 2);
+
+        let parser = LockfileParser::new();
+        for ((dep, file), (manager, version)) in declarations.into_iter().zip([
+            (PackageManager::Poetry, "2.20.0"),
+            (PackageManager::Pip, "2.15.0"),
+        ]) {
+            assert_eq!(file.package_manager, manager);
+            let ManifestBaseline::Locked(path) = &file.baseline else {
+                panic!("expected a lock for {}", file.path.display());
+            };
+            let locked = parser.read(path).unwrap();
+            assert_eq!(locked.lookup(&dep.name).unwrap().to_string(), version);
         }
     }
 

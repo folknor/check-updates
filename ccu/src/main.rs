@@ -196,14 +196,13 @@ impl Redirection {
 /// Without a Cargo.lock the declared floor is the baseline, unless the root
 /// manifest or Cargo config may redirect resolution.
 fn installed_versions(
-    workspace_root: &Path,
+    lock_path: Option<&Path>,
     declarations: &[Declaration],
     registries: &HashMap<String, std::result::Result<RegistryId, String>>,
     redirection: &Redirection,
 ) -> Vec<Installed> {
-    let lock_path = workspace_root.join("Cargo.lock");
-    let lock = if lock_path.exists() {
-        match CargoLock::parse(&lock_path) {
+    let lock = if let Some(path) = lock_path {
+        match CargoLock::parse(path) {
             Ok(lock) => Some(lock),
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -534,7 +533,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     // 1. Detect Cargo.toml
     let detector = ProjectDetector::new(project_path.clone());
-    let (detected_files, workspace_root) = detector.detect_with_workspace_root()?;
+    let (detected_files, workspace) = detector.detect_with_workspace()?;
 
     if detected_files.is_empty() {
         if args.json {
@@ -553,7 +552,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // workspace root, not from the directory we were pointed at, so running against a
     // member crate must still read the root manifest - otherwise every
     // `.workspace = true` dependency silently drops out.
-    let root_cargo_toml = workspace_root.join("Cargo.toml");
+    let root_cargo_toml = workspace.root.join("Cargo.toml");
     cargo_toml_parser.load_workspace_deps(&root_cargo_toml)?;
 
     let mut declarations: Vec<Declaration> = Vec::new();
@@ -574,11 +573,9 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    // Get installed versions from Cargo.lock. A workspace keeps a single lockfile at its
-    // root, so look there rather than beside the member manifest.
     // Resolve every alternative registry the declarations name, once each, as
     // Cargo would when invoked from the workspace root.
-    let cargo_config = CargoConfig::load(&workspace_root);
+    let cargo_config = CargoConfig::load(&workspace.root);
     let redirection = Redirection {
         manifest: cargo_toml_parser.workspace_redirection(),
         config_may_patch: cargo_config.may_declare_patch(),
@@ -592,7 +589,12 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         }
     }
 
-    let installed = installed_versions(&workspace_root, &declarations, &registries, &redirection);
+    let installed = installed_versions(
+        workspace.lockfile.as_deref(),
+        &declarations,
+        &registries,
+        &redirection,
+    );
 
     // 3. Query crates.io for latest versions - only for crates.io declarations.
     // Sorted, because `HashSet` iteration order is not stable between runs and it drives

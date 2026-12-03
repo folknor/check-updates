@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
-use check_updates_core::Version;
 use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
+use check_updates_core::{PackageInfo, Version};
 use serde::Serialize;
 use std::io::ErrorKind;
 use std::process::{Command, Output};
@@ -11,12 +11,31 @@ use std::str::FromStr;
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum Origin {
     Npm,
+    NonPublicRegistry,
+}
+
+impl Origin {
+    fn from_resolved(resolved: Option<&str>) -> Self {
+        let Some(resolved) = resolved.filter(|value| !value.is_empty()) else {
+            return Self::Npm;
+        };
+        if reqwest::Url::parse(resolved).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str() == Some("registry.npmjs.org")
+                && url.port().is_none()
+        }) {
+            Self::Npm
+        } else {
+            Self::NonPublicRegistry
+        }
+    }
 }
 
 impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Origin::Npm => write!(f, "npm"),
+            Origin::NonPublicRegistry => write!(f, "outside the public npm registry"),
         }
     }
 }
@@ -28,6 +47,21 @@ pub struct GlobalPackage {
     pub installed_version: Option<Version>,
     #[serde(flatten)]
     pub origin: Origin,
+}
+
+impl GlobalPackage {
+    pub fn should_query_registry(&self) -> bool {
+        self.origin == Origin::Npm && self.installed_version.is_some()
+    }
+
+    pub fn registry_verdict(&self, info: Option<&PackageInfo>, same_major: bool) -> Verdict {
+        match self.origin {
+            Origin::Npm => Verdict::registry(self.installed_version.as_ref(), info, same_major),
+            Origin::NonPublicRegistry => Verdict::NotChecked {
+                reason: "installed from outside the public npm registry",
+            },
+        }
+    }
 }
 
 pub type GlobalCheck = check_updates_core::global::GlobalCheck<GlobalPackage>;
@@ -102,10 +136,14 @@ impl GlobalPackageDiscovery {
                     .get("version")
                     .and_then(serde_json::Value::as_str)
                     .and_then(|version| Version::from_str(version).ok());
+                // npm's global listing can omit resolved for both registry
+                // installs and local tarballs. Keep checking entries without
+                // provenance for compatibility with ordinary registry installs.
+                let resolved = dep_data.get("resolved").and_then(serde_json::Value::as_str);
                 packages.push(GlobalPackage {
                     name: name.clone(),
                     installed_version,
-                    origin: Origin::Npm,
+                    origin: Origin::from_resolved(resolved),
                 });
             }
         } else if let Some(error) = data.get("error") {
@@ -186,6 +224,39 @@ mod tests {
         let json = r#"{"version": "10.2.0", "name": "lib"}"#;
         let packages = discovery.parse_npm_global_json(json).expect("should parse");
         assert!(packages.is_empty());
+    }
+
+    #[test]
+    fn global_sources_outside_the_public_registry_are_not_checked() {
+        let discovery = GlobalPackageDiscovery::new();
+        let packages = discovery
+            .parse_npm_global_json(
+                r#"{"dependencies":{
+                    "git":{"version":"1.0.0","resolved":"git+ssh://git@example.org/repo.git"},
+                    "linked":{"version":"1.0.0","resolved":"file:../../../linked"},
+                    "tarball":{"version":"1.0.0","resolved":"https://example.org/pkg.tgz"},
+                    "public":{"version":"1.0.0","resolved":"https://registry.npmjs.org/public/-/public-1.0.0.tgz"},
+                    "unrecorded":{"version":"1.0.0"}
+                }}"#,
+            )
+            .unwrap();
+        assert_eq!(packages.len(), 5);
+        for package in packages {
+            assert!(package.installed_version.is_some());
+            if matches!(package.name.as_str(), "public" | "unrecorded") {
+                assert_eq!(package.origin, Origin::Npm);
+                assert!(package.should_query_registry());
+            } else {
+                assert_eq!(package.origin, Origin::NonPublicRegistry);
+                assert!(!package.should_query_registry());
+                assert!(matches!(
+                    package.registry_verdict(None, false),
+                    Verdict::NotChecked {
+                        reason: "installed from outside the public npm registry",
+                    }
+                ));
+            }
+        }
     }
 
     #[cfg(unix)]
