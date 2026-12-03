@@ -18,7 +18,7 @@ fn json_report(command: &mut Command) -> Value {
 }
 
 #[tokio::test]
-async fn reports_sparse_registry_release_and_missing_crate() {
+async fn shares_sparse_requests_and_reports_failure_under_each_alias() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/index/config.json"))
@@ -50,7 +50,7 @@ async fn reports_sparse_registry_release_and_missing_crate() {
     fs::write(
         root.join(".cargo/config.toml"),
         format!(
-            "[registries.local-test]\nindex = \"sparse+{}/index/\"\n",
+            "[registries.local-test]\nindex = \"sparse+{0}/index/\"\n[registries.second-alias]\nindex = \"sparse+{0}/index/\"\n",
             server.uri()
         ),
     )
@@ -64,6 +64,7 @@ version = "0.1.0"
 [dependencies]
 demo = { version = "1.0.0", registry = "local-test" }
 missing = { version = "1.0.0", registry = "local-test" }
+second = { package = "missing", version = "1.0.0", registry = "second-alias" }
 "#,
     )
     .expect("write manifest");
@@ -76,6 +77,7 @@ missing = { version = "1.0.0", registry = "local-test" }
                     .arg(&root)
                     .env("CARGO_HOME", root.join("cargo-home"))
                     .env_remove("CARGO_REGISTRIES_LOCAL_TEST_INDEX")
+                    .env_remove("CARGO_REGISTRIES_SECOND_ALIAS_INDEX")
                     .env("NO_PROXY", "127.0.0.1,localhost")
                     .env_remove("no_proxy"),
             )
@@ -86,7 +88,7 @@ missing = { version = "1.0.0", registry = "local-test" }
 
     assert_eq!(output["mode"], "project");
     let checks = output["checks"].as_array().expect("checks array");
-    assert_eq!(checks.len(), 2);
+    assert_eq!(checks.len(), 3);
     let demo = checks
         .iter()
         .find(|check| check["dependency"]["name"] == "demo")
@@ -100,10 +102,14 @@ missing = { version = "1.0.0", registry = "local-test" }
     assert_eq!(missing["check_failed"], true);
 
     let errors = output["errors"].as_array().expect("errors array");
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0]["package"], "missing");
-    assert_eq!(errors[0]["registry"], "local-test");
-    assert_eq!(errors[0]["kind"], "not_found");
+    assert_eq!(errors.len(), 2);
+    for alias in ["local-test", "second-alias"] {
+        assert!(errors.iter().any(|error| {
+            error["package"] == "missing"
+                && error["registry"] == alias
+                && error["kind"] == "not_found"
+        }));
+    }
 }
 
 #[test]
@@ -121,5 +127,33 @@ fn reports_empty_global_installation() {
 
     assert_eq!(report["mode"], "global");
     assert_eq!(report["checks"], json!([]));
+    assert_eq!(report["errors"], json!([]));
+}
+
+#[test]
+fn alternate_git_and_sparse_installs_are_not_checked() {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("create install root");
+    fs::write(
+        root.path().join(".crates.toml"),
+        r#"[v1]
+"one 1.0.0 (registry+https://private.example/index)" = ["one"]
+"two 1.0.0 (sparse+https://private.example/index/)" = ["two"]
+"#,
+    )
+    .expect("write installed crates");
+    let report = json_report(
+        Command::new(env!("CARGO_BIN_EXE_ccu"))
+            .env("CARGO_INSTALL_ROOT", root.path())
+            .arg("--global"),
+    );
+    let checks = report["checks"].as_array().expect("global checks");
+    assert_eq!(checks.len(), 2);
+    for check in checks {
+        assert_eq!(check["package"]["source"], "other_registry");
+        assert_eq!(
+            check["verdict"]["reason"],
+            "installed from an alternate Cargo registry"
+        );
+    }
     assert_eq!(report["errors"], json!([]));
 }

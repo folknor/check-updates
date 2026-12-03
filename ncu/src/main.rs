@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::write_requirements;
+use check_updates_core::types::{PackageId, Source, UpdateMode};
+use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
-use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 use clap::Parser;
 use colored::Colorize;
 use serde::Serialize;
@@ -350,6 +351,13 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let progress = progress_bar(package_names.len() as u64);
 
     let pb = progress.clone();
+    let package_names: Vec<_> = package_names
+        .into_iter()
+        .map(|name| PackageId {
+            source: Source::Npm,
+            name,
+        })
+        .collect();
     let results = client
         .get_packages(&package_names, move |done, _total| {
             pb.set_position(done as u64);
@@ -492,28 +500,18 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let mut unchecked: Vec<Unchecked> = Vec::new();
     let mut manifests: HashMap<PathBuf, serde_json::Value> = HashMap::new();
 
-    for file in detected_files.iter().map(|c| &c.file) {
+    for context in detected_files {
+        let file = &context.file;
         if let Ok(content) = std::fs::read_to_string(&file.path)
             && let Ok(json) = serde_json::from_str(&content)
         {
             manifests.insert(file.path.clone(), json);
         }
         let (deps, skipped) = parser
-            .parse_all(&file.path)
+            .parse_with_registries(&file.path, &context.registries)
             .with_context(|| format!("Failed to parse {}", file.path.display()))?;
         all_deps.extend(deps);
         unchecked.extend(skipped);
-    }
-
-    if all_deps.is_empty() {
-        if args.json {
-            emit_json_project(&[], &[], &warnings, &unchecked)?;
-        } else {
-            print_warnings(&warnings);
-            println!("No dependencies found");
-            print_unchecked(&unchecked);
-        }
-        return Ok(());
     }
 
     let mut seen = HashSet::new();
@@ -522,18 +520,81 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             .is_none_or(|id| seen.insert(id.clone()))
     });
 
-    // Query npm registry. The registry answer is per package, so ask once per distinct
-    // name even though several declarations may share it.
+    let mut candidates = Vec::new();
+    for dep in all_deps {
+        let (class, reason) = match dep.source {
+            Source::Npm => {
+                let installed = match source_of.get(&dep.source_file) {
+                    Some(&i) => sources[i].installed(&dep, &manifests),
+                    None => Installed::Unknown(UnknownReason::UnclearOwnership(
+                        "no lock file was selected for this manifest".to_string(),
+                    )),
+                };
+                match installed {
+                    Installed::Unknown(UnknownReason::UnverifiedRegistry(reason)) => {
+                        (UncheckedClass::AmbiguousRegistry, reason)
+                    }
+                    _ => {
+                        candidates.push((dep, installed));
+                        continue;
+                    }
+                }
+            }
+            Source::AlternateRegistry => (
+                UncheckedClass::AlternateRegistry,
+                "the project selects a registry outside the known public npm endpoints".to_string(),
+            ),
+            _ => (
+                UncheckedClass::AmbiguousRegistry,
+                "the project's registry settings could not be established".to_string(),
+            ),
+        };
+        let key = dep.manifest_key.as_ref().unwrap_or(&dep.name);
+        let section = dep.section.as_deref().unwrap_or_default();
+        let raw = manifests
+            .get(&dep.source_file)
+            .and_then(|manifest| manifest.get(section)?.get(key))
+            .cloned()
+            .unwrap_or_default();
+        unchecked.push(Unchecked {
+            file: dep.source_file,
+            section: section.to_string(),
+            key: key.clone(),
+            raw,
+            class,
+            reason,
+        });
+    }
+
+    if candidates.is_empty() {
+        if args.json {
+            emit_json_project(&[], &[], &warnings, &unchecked)?;
+        } else {
+            print_warnings(&warnings);
+            if unchecked.is_empty() {
+                println!("No dependencies found");
+            }
+            print_unchecked(&unchecked);
+        }
+        return Ok(());
+    }
+
+    // Each public registry answer is shared by declarations of the same name.
     let client = NpmClient::new(args.pre_release);
-    let mut package_names: Vec<String> = all_deps.iter().map(|d| d.name.clone()).collect();
-    package_names.sort();
-    package_names.dedup();
+    let mut packages: Vec<_> = candidates
+        .iter()
+        .map(|(dep, _)| PackageId {
+            source: dep.source.clone(),
+            name: dep.name.clone(),
+        })
+        .collect();
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    packages.dedup();
 
-    let progress = progress_bar(package_names.len() as u64);
-
+    let progress = progress_bar(packages.len() as u64);
     let pb = progress.clone();
     let results = client
-        .get_packages(&package_names, move |done, _total| {
+        .get_packages(&packages, move |done, _total| {
             pb.set_position(done as u64);
         })
         .await;
@@ -556,13 +617,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let resolver = DependencyResolver::new();
     let mut checks = Vec::new();
 
-    for dep in &all_deps {
-        let installed = match source_of.get(&dep.source_file) {
-            Some(&i) => sources[i].installed(dep, &manifests),
-            None => Installed::Unknown(UnknownReason::UnclearOwnership(
-                "no lock file was selected for this manifest".to_string(),
-            )),
-        };
+    for (dep, installed) in &candidates {
         if let Some(reason) = installed.unknown_reason() {
             warnings.push(Warning::for_dep(
                 "installed-unknown",
@@ -574,8 +629,8 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         // rather than being dropped: the run was asked about it, and silence
         // about it reads as "up to date" in both the table and the JSON.
         let check = match package_infos.get(&dep.name) {
-            Some(info) => resolver.resolve(dep, info, &installed, RequirementSyntax::Npm),
-            None => DependencyCheck::unchecked(dep, installed),
+            Some(info) => resolver.resolve(dep, info, installed, RequirementSyntax::Npm),
+            None => DependencyCheck::unchecked(dep, installed.clone()),
         };
         checks.push(check);
     }
@@ -728,7 +783,7 @@ mod tests {
             original_line: String::new(),
             manifest_key: None,
             section: Some("peerDependencies".to_string()),
-            registry: None,
+            source: check_updates_core::types::Source::Npm,
         };
 
         assert!(matches!(

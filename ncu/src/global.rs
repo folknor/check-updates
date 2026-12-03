@@ -16,14 +16,14 @@ pub enum Origin {
 
 impl Origin {
     fn from_resolved(resolved: Option<&str>) -> Self {
+        // Older npm listings can omit resolved. Preserve the npm-list policy
+        // for those entries: today's configuration cannot identify the
+        // historical source of an installed package.
         let Some(resolved) = resolved.filter(|value| !value.is_empty()) else {
             return Self::Npm;
         };
-        if reqwest::Url::parse(resolved).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.host_str() == Some("registry.npmjs.org")
-                && url.port().is_none()
-        }) {
+        if reqwest::Url::parse(resolved).is_ok_and(|url| crate::npm::is_public_registry_host(&url))
+        {
             Self::Npm
         } else {
             Self::NonPublicRegistry

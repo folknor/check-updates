@@ -3,6 +3,7 @@ use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::{ManifestSource, toml_string_span};
+use check_updates_core::types::Source;
 use check_updates_core::version::RequirementSyntax;
 use std::fs;
 use std::path::Path;
@@ -23,6 +24,10 @@ struct Manifest<'a> {
     text: &'a str,
     source: Option<ManifestSource>,
     dependencies: Vec<Dependency>,
+    uv_sources: Option<&'a dyn TableLike>,
+    uv_indexes_configured: bool,
+    poetry_alternate_indexes: bool,
+    poetry_dependencies: Option<&'a dyn TableLike>,
 }
 
 impl Manifest<'_> {
@@ -34,8 +39,12 @@ impl Manifest<'_> {
             let Some(req) = pep508::parse(requirement) else {
                 continue;
             };
-            if req.name.is_empty() || req.is_direct_reference() {
+            let Some(mut package_source) = req.source() else {
                 continue;
+            };
+            let name = req.normalized_name();
+            if package_source == Source::PyPi {
+                package_source = self.index_source(&name, section);
             }
 
             let literal = value
@@ -54,16 +63,86 @@ impl Manifest<'_> {
                 })
                 .or_else(|| self.source.as_ref()?.identify(value.span()?));
             self.dependencies.push(Dependency {
-                name: req.normalized_name(),
+                name,
                 version_spec: req.version_spec(),
                 source_file: self.path.to_path_buf(),
                 line_number: value.span().map(|span| self.line_at(span.start)),
                 location,
                 original_line: String::new(),
                 manifest_key: None,
-                registry: None,
+                source: package_source,
                 section: Some(section.to_string()),
             });
+        }
+    }
+
+    fn index_source(&self, name: &str, section: &str) -> Source {
+        if let Some((_, value)) = self.uv_sources.and_then(|sources| {
+            sources
+                .iter()
+                .find(|(key, _)| pep508::normalize_name(key) == name)
+        }) {
+            if let Some(table) = value.as_table_like()
+                && table.get("marker").is_none()
+            {
+                return if table.contains_key("index") {
+                    Source::AlternateRegistry
+                } else {
+                    Source::Direct
+                };
+            }
+            // A source list or a marker can route this requirement differently
+            // across environments. A public query would be speculative.
+            return Source::AmbiguousRegistry;
+        }
+
+        if self.uv_indexes_configured {
+            return Source::AmbiguousRegistry;
+        }
+
+        if section != "build-system.requires" {
+            // Poetry can use tool.poetry.dependencies to supply the source for
+            // a dependency also published through project.dependencies.
+            if let Some((_, value)) = self.poetry_dependencies.and_then(|deps| {
+                deps.iter()
+                    .find(|(key, _)| pep508::normalize_name(key) == name)
+            }) {
+                return self.poetry_source(value);
+            }
+            if self.poetry_alternate_indexes {
+                return Source::AmbiguousRegistry;
+            }
+        }
+        Source::PyPi
+    }
+
+    fn poetry_source(&self, value: &Item) -> Source {
+        if value.as_array().is_some() {
+            // A constraint list can choose a different source per marker.
+            return Source::AmbiguousRegistry;
+        }
+        if let Some(table) = value.as_table_like() {
+            if ["path", "git", "url"]
+                .into_iter()
+                .any(|key| table.contains_key(key))
+            {
+                return Source::Direct;
+            }
+            if let Some(source) = table.get("source") {
+                return if source
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pypi"))
+                {
+                    Source::PyPi
+                } else {
+                    Source::AlternateRegistry
+                };
+            }
+        }
+        if self.poetry_alternate_indexes {
+            Source::AmbiguousRegistry
+        } else {
+            Source::PyPi
         }
     }
 
@@ -81,15 +160,15 @@ impl Manifest<'_> {
                 continue;
             }
 
+            let source = self.poetry_source(value);
             let version = match value.as_table_like() {
                 Some(table) => table.get("version"),
                 None => Some(value),
             };
-            let Some(version) = version else {
-                continue;
-            };
-            let Some(requirement) = version.as_str() else {
-                continue;
+            let requirement = match version.and_then(Item::as_str) {
+                Some(requirement) => requirement,
+                None if source == Source::Direct || source == Source::AlternateRegistry => "",
+                None => continue,
             };
 
             let version_spec = if requirement.trim().is_empty() {
@@ -99,7 +178,7 @@ impl Manifest<'_> {
                     .unwrap_or_else(|_| VersionSpec::Complex(requirement.to_string()))
             };
             let location = version
-                .span()
+                .and_then(Item::span)
                 .and_then(|span| toml_string_span(self.text, span))
                 .and_then(|span| {
                     self.source
@@ -113,7 +192,7 @@ impl Manifest<'_> {
                         location.with_poetry_spelling()
                     }
                 })
-                .or_else(|| self.source.as_ref()?.identify(version.span()?));
+                .or_else(|| self.source.as_ref()?.identify(value.span()?));
 
             self.dependencies.push(Dependency {
                 name: pep508::normalize_name(name),
@@ -127,7 +206,7 @@ impl Manifest<'_> {
                 location,
                 original_line: String::new(),
                 manifest_key: None,
-                registry: None,
+                source,
                 section: Some(section.to_string()),
             });
         }
@@ -157,6 +236,38 @@ impl DependencyParser for PyProjectParser {
             text: document.raw(),
             source: ManifestSource::new(path, document.raw()),
             dependencies: Vec::new(),
+            uv_sources: item_at(root, &["tool", "uv", "sources"]).and_then(Item::as_table_like),
+            uv_indexes_configured: item_at(root, &["tool", "uv", "index"]).is_some_and(|item| {
+                item.as_array_of_tables().is_none_or(|indexes| {
+                    indexes.iter().any(|index| {
+                        !index
+                            .get("explicit")
+                            .and_then(Item::as_bool)
+                            .unwrap_or(false)
+                            && !index
+                                .get("url")
+                                .and_then(Item::as_str)
+                                .is_some_and(super::is_pypi_index)
+                    })
+                })
+            }) || ["index-url", "extra-index-url", "find-links", "no-index"]
+                .into_iter()
+                .any(|key| item_at(root, &["tool", "uv", key]).is_some()),
+            poetry_dependencies: item_at(root, &["tool", "poetry", "dependencies"])
+                .and_then(Item::as_table_like),
+            poetry_alternate_indexes: item_at(root, &["tool", "poetry", "source"])
+                .and_then(Item::as_array_of_tables)
+                .is_some_and(|sources| {
+                    sources.iter().any(|source| {
+                        matches!(
+                            source.get("priority").and_then(Item::as_str),
+                            None | Some("default" | "primary" | "supplemental")
+                        ) && !source
+                            .get("name")
+                            .and_then(Item::as_str)
+                            .is_some_and(|name| name.eq_ignore_ascii_case("pypi"))
+                    })
+                }),
         };
 
         for (path, groups) in [
@@ -549,7 +660,7 @@ weird = "===1.0+local"
     /// Git/path/multi-constraint Poetry entries have no PyPI version
     /// to check, and must not be reported with a fabricated one.
     #[test]
-    fn test_non_pypi_poetry_sources_are_skipped() {
+    fn test_poetry_direct_sources_are_reported_without_a_registry() {
         let deps = parse_str(
             r#"
 [tool.poetry.dependencies]
@@ -560,8 +671,12 @@ normal = "^3.0.0"
 "#,
         );
 
-        assert!(!deps.iter().any(|d| d.name == "fromgit"));
-        assert!(!deps.iter().any(|d| d.name == "frompath"));
+        for name in ["fromgit", "frompath"] {
+            assert_eq!(
+                deps.iter().find(|dep| dep.name == name).unwrap().source,
+                Source::Direct
+            );
+        }
         assert!(!deps.iter().any(|d| d.name == "multi"));
         assert!(deps.iter().any(|d| d.name == "normal"));
     }
@@ -578,7 +693,9 @@ dependencies = [
 "#,
         );
 
-        assert_eq!(deps.len(), 1);
-        assert_eq!(deps[0].name, "requests");
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].name, "mypkg");
+        assert_eq!(deps[0].source, Source::Direct);
+        assert_eq!(deps[1].name, "requests");
     }
 }

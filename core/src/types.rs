@@ -7,9 +7,40 @@ use std::path::PathBuf;
 
 /// The upstream package identity within an ecosystem.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PackageId<T> {
-    pub registry: Option<T>,
-    pub name: T,
+pub struct PackageId<S, N> {
+    pub source: S,
+    pub name: N,
+}
+
+/// The package source established by the declaration parser.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Source {
+    CratesIo,
+    CargoRegistry(String),
+    CargoRegistryIndex,
+    InvalidCargoRegistry,
+    PyPi,
+    Npm,
+    Conda,
+    Direct,
+    AlternateRegistry,
+    AmbiguousRegistry,
+}
+
+impl Source {
+    pub fn registry_label(&self) -> Option<&str> {
+        match self {
+            Self::CargoRegistry(alias) => Some(alias),
+            _ => None,
+        }
+    }
+}
+
+fn serialize_registry<S: serde::Serializer>(
+    source: &Source,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    source.registry_label().serialize(serializer)
 }
 
 /// A dependency as parsed from a file (generic across ecosystems)
@@ -46,13 +77,17 @@ pub struct Dependency {
     /// requirements file or PEP 621 table for Python.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
-    /// The registry the dependency resolves from, when it is not the
-    /// ecosystem default (a Cargo `registry = "name"`). Part of the
-    /// dependency's identity: a private crate and a crates.io crate of the
-    /// same name are different packages and must never share an answer, a
-    /// row or a count. `None` is the default registry.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub registry: Option<String>,
+    /// The source the declaration selects.
+    #[serde(
+        rename = "registry",
+        serialize_with = "serialize_registry",
+        skip_serializing_if = "has_no_registry_label"
+    )]
+    pub source: Source,
+}
+
+fn has_no_registry_label(source: &Source) -> bool {
+    source.registry_label().is_none()
 }
 
 impl Dependency {
@@ -60,9 +95,9 @@ impl Dependency {
         self.location.as_ref().map(RequirementLocation::id)
     }
 
-    pub fn package_id(&self) -> PackageId<&str> {
+    pub fn package_id(&self) -> PackageId<&Source, &str> {
         PackageId {
-            registry: self.registry.as_deref(),
+            source: &self.source,
             name: &self.name,
         }
     }
@@ -481,7 +516,7 @@ mod tests {
                 location: crate::manifest::test_location(RequirementSyntax::Cargo),
                 original_line: "dirs = \"6.0.0\"".to_string(),
                 manifest_key: None,
-                registry: None,
+                source: crate::types::Source::CratesIo,
                 section: Some("dependencies".to_string()),
             },
             installed: Installed::Locked(Version::new(6, 0, 0)),

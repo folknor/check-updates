@@ -29,6 +29,8 @@ pub enum FetchErrorKind {
     NoStableVersions,
     /// The worker task panicked or was cancelled.
     TaskFailed,
+    /// The request names a source outside this registry client.
+    UnsupportedRegistry,
 }
 
 impl FetchErrorKind {
@@ -50,6 +52,7 @@ impl FetchErrorKind {
             Self::NoUsableVersions => "no_usable_versions",
             Self::NoStableVersions => "no_stable_versions",
             Self::TaskFailed => "task_failed",
+            Self::UnsupportedRegistry => "registry_unsupported",
         }
     }
 }

@@ -113,14 +113,6 @@ three `main.rs` error serializers migrated with it.
 
 Reported by: version-model, registries.
 
-## STR-012 - Type the reasons a registry was not queried
-
-`RegistryCheck::NotChecked(String)`, `resolve_registry -> Result<_, String>` and `DeclaredSource::Unsupported(String)` cover at least: not configured,
-git index, unusable URL, authentication required, unreadable config, config using `include`, unstable key, and a name that cannot be placed. The user's
-next step differs for each.
-
-Reported by: registries.
-
 ## STR-016 - Make Python release data one value, and `PythonInfo` one answer
 
 `latest`, `latest_overall` and `latest_unknown_reason` only make sense together. `fetch_latest_python_versions` returns a swappable

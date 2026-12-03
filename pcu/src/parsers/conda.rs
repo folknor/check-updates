@@ -1,8 +1,10 @@
 use super::pep508;
+use super::requirements::IndexOptions;
 use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::{CondaPrefix, ManifestSource, substring_span};
+use check_updates_core::types::Source;
 use check_updates_core::version::RequirementSyntax;
 use serde_yaml::Value;
 use std::fs;
@@ -236,9 +238,7 @@ impl CondaParser {
     /// `typing-extensions` a lock file or a requirements.txt produced.
     fn parse_pip_dependency(dep_str: &str) -> Option<pep508::Requirement> {
         let req = pep508::parse(strip_yaml_comment(dep_str))?;
-        if req.name.is_empty() || req.is_direct_reference() {
-            return None;
-        }
+        req.source()?;
         Some(req)
     }
 }
@@ -325,10 +325,7 @@ impl DependencyParser for CondaParser {
                             original_line: original_line.to_string(),
                             location,
                             manifest_key: None,
-                            registry: None,
-                            // Conda packages come from conda channels, pip
-                            // packages from PyPI; the section records which so a
-                            // caller can tell them apart.
+                            source: Source::Conda,
                             section: Some("dependencies".to_string()),
                         });
                     }
@@ -336,11 +333,18 @@ impl DependencyParser for CondaParser {
                     && let Some(pip_deps) = pip_section.get("pip").and_then(|v| v.as_sequence())
                 {
                     cursor.next_mapping_key("pip");
+                    let mut indexes = IndexOptions::default();
+                    for declaration in pip_deps.iter().filter_map(serde_yaml::Value::as_str) {
+                        indexes.observe(strip_yaml_comment(declaration).trim());
+                    }
+                    let pip_source = indexes.source();
                     for pip_dep in pip_deps {
                         if let Some(pip_dep_str) = pip_dep.as_str() {
                             let (line_number, original_line, body) =
                                 cursor.next_item(pip_dep_str, true);
-                            if let Some(req) = Self::parse_pip_dependency(pip_dep_str) {
+                            if let Some(req) = Self::parse_pip_dependency(pip_dep_str)
+                                && let Some(package_source) = req.source()
+                            {
                                 let location = req.specifier_span.clone().and_then(|span| {
                                     let base =
                                         substring_span(&content, strip_yaml_comment(body))?.start;
@@ -357,7 +361,11 @@ impl DependencyParser for CondaParser {
                                     original_line: original_line.to_string(),
                                     location,
                                     manifest_key: None,
-                                    registry: None,
+                                    source: if package_source == Source::PyPi {
+                                        pip_source.clone()
+                                    } else {
+                                        package_source
+                                    },
                                     section: Some("dependencies.pip".to_string()),
                                 });
                             }

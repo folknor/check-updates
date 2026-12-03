@@ -215,7 +215,7 @@ mod tests {
             location: crate::manifest::test_location(RequirementSyntax::Python),
             original_line: format!("{name}=={spec_str}"),
             manifest_key: None,
-            registry: None,
+            source: crate::types::Source::PyPi,
             section: None,
         }
     }

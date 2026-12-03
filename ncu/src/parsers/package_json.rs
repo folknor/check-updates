@@ -18,6 +18,15 @@ impl PackageJsonParser {
     /// registry, and the ones that are not, each with its reason. Nothing is
     /// dropped - `resolution-principles` rule 3.
     pub fn parse_all(&self, path: &Path) -> Result<(Vec<Dependency>, Vec<Unchecked>)> {
+        let registries = crate::detector::RegistryConfig::for_manifest(path);
+        self.parse_with_registries(path, &registries)
+    }
+
+    pub fn parse_with_registries(
+        &self,
+        path: &Path,
+        registries: &crate::detector::RegistryConfig,
+    ) -> Result<(Vec<Dependency>, Vec<Unchecked>)> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
 
@@ -56,6 +65,9 @@ impl PackageJsonParser {
             }
         }
 
+        for dep in &mut deps {
+            dep.source = registries.source(&dep.name);
+        }
         Ok((deps, unchecked))
     }
 
@@ -134,7 +146,7 @@ impl PackageJsonParser {
                         original_line: String::new(),
                         location,
                         manifest_key,
-                        registry: None,
+                        source: check_updates_core::types::Source::Npm,
                         section: Some(section.to_string()),
                     });
                 }
@@ -239,6 +251,12 @@ pub enum UncheckedClass {
     /// A source ncu does not resolve: a pnpm catalog, git, a URL, a yarn
     /// patch, a dist-tag, or an unrecognized protocol.
     UnsupportedSource,
+    /// The project's registry settings select a registry other than the
+    /// public npm endpoints for this package.
+    AlternateRegistry,
+    /// The registry the package resolves from could not be established:
+    /// unreadable registry settings, or a lock tarball on an unknown host.
+    AmbiguousRegistry,
     /// Not a valid declaration: a non-string value, a section that is not an
     /// object, a malformed alias or range.
     InvalidDeclaration,

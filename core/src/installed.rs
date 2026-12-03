@@ -104,6 +104,7 @@ pub enum UnknownReason {
     Stale(String),
     Ambiguous(String),
     OtherSource(String),
+    UnverifiedRegistry(String),
     Redirected(String),
     MembersDisagree(String),
     UnsupportedResolution(String),
@@ -121,6 +122,7 @@ impl UnknownReason {
             Self::Stale(_) => "stale",
             Self::Ambiguous(_) => "ambiguous",
             Self::OtherSource(_) => "other_source",
+            Self::UnverifiedRegistry(_) => "unverified_registry",
             Self::Redirected(_) => "redirected",
             Self::MembersDisagree(_) => "members_disagree",
             Self::UnsupportedResolution(_) => "unsupported_resolution",
@@ -138,6 +140,7 @@ impl UnknownReason {
             | Self::Stale(message)
             | Self::Ambiguous(message)
             | Self::OtherSource(message)
+            | Self::UnverifiedRegistry(message)
             | Self::Redirected(message)
             | Self::MembersDisagree(message)
             | Self::UnsupportedResolution(message) => message,

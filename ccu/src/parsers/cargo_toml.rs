@@ -2,6 +2,7 @@ use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::{ManifestSource, toml_string_span};
+use check_updates_core::types::Source;
 use check_updates_core::version::RequirementSyntax;
 use std::collections::BTreeMap;
 use std::fs;
@@ -62,45 +63,23 @@ pub struct Declaration {
     pub consumer: Option<String>,
     /// The Cargo requirement exactly as written.
     pub requirement: String,
-    /// Which registry the dependency resolves from.
-    pub source: DeclaredSource,
 }
 
-/// The registry a declaration names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeclaredSource {
-    CratesIo,
-    /// `registry = "name"`.
-    Registry(String),
-    /// A registry selection ccu cannot honor (`registry-index`, a
-    /// non-string `registry`), with the reason.
-    Unsupported(String),
-}
-
-impl DeclaredSource {
-    fn of(value: &Value) -> Self {
-        let Value::Table(table) = value else {
-            return Self::CratesIo;
-        };
-        if table.contains_key("registry-index") {
-            return Self::Unsupported(
-                "registry-index is unstable and not supported by ccu".to_string(),
-            );
-        }
-        match table.get("registry") {
-            None => Self::CratesIo,
-            Some(Value::String(name)) => Self::Registry(name.clone()),
-            Some(_) => Self::Unsupported("the registry key is not a string".to_string()),
-        }
+fn manifest_source(value: &Value) -> Source {
+    let Value::Table(table) = value else {
+        return Source::CratesIo;
+    };
+    if table.contains_key("git") || table.contains_key("path") {
+        return Source::Direct;
     }
-
-    /// The registry part of the dependency's identity.
-    pub fn identity(&self) -> Option<String> {
-        match self {
-            Self::CratesIo => None,
-            Self::Registry(name) => Some(name.clone()),
-            Self::Unsupported(_) => Some("<unsupported registry>".to_string()),
-        }
+    if table.contains_key("registry-index") {
+        return Source::CargoRegistryIndex;
+    }
+    match table.get("registry") {
+        None => Source::CratesIo,
+        Some(Value::String(name)) if name == "crates-io" => Source::CratesIo,
+        Some(Value::String(name)) => Source::CargoRegistry(name.clone()),
+        Some(_) => Source::InvalidCargoRegistry,
     }
 }
 
@@ -179,7 +158,12 @@ impl CargoTomlParser {
         value: &Value,
         consumer: Option<&str>,
     ) -> Option<Declaration> {
-        let requirement = Self::extract_version(value)?;
+        let source = manifest_source(value);
+        let requirement = match Self::extract_version(value) {
+            Some(version) => version,
+            None if source == Source::Direct => String::new(),
+            None => return None,
+        };
         let (name, manifest_key) = match Self::extract_package_rename(value) {
             Some(upstream) => (upstream, Some(key.to_string())),
             None => (key.to_string(), None),
@@ -213,7 +197,6 @@ impl CargoTomlParser {
         // Keep the raw requirement for lock lookup even if core cannot model it.
         let version_spec = Self::parse_cargo_version(&requirement)
             .unwrap_or_else(|_| VersionSpec::Complex(requirement.clone()));
-        let source = DeclaredSource::of(value);
         Some(Declaration {
             dep: Dependency {
                 name,
@@ -224,11 +207,10 @@ impl CargoTomlParser {
                 location,
                 manifest_key,
                 section: Some(section.join(".")),
-                registry: source.identity(),
+                source,
             },
             consumer: consumer.map(str::to_string),
             requirement,
-            source,
         })
     }
 
@@ -273,16 +255,10 @@ impl CargoTomlParser {
             // Simple string version: serde = "1.0"
             Value::String(s) => Some(s.clone()),
             // Table with version: serde = { version = "1.0", features = [...] }
-            Value::Table(table) => {
-                // Skip dependencies with git or path (no version from crates.io)
-                if table.contains_key("git") || table.contains_key("path") {
-                    return None;
-                }
-                table
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            }
+            Value::Table(table) => table
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(String::from),
             _ => None,
         }
     }
@@ -367,10 +343,13 @@ impl CargoTomlParser {
 
 impl DependencyParser for CargoTomlParser {
     fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
+        // The registry-only parser API is also used by consumers that expect
+        // a version requirement. Project reports use parse_declarations.
         Ok(self
             .parse_declarations(path)?
             .into_iter()
             .map(|d| d.dep)
+            .filter(|dep| dep.source != Source::Direct)
             .collect())
     }
 
@@ -454,19 +433,13 @@ mod tests {
             decls
                 .iter()
                 .find(|d| d.dep.name == name)
-                .map(|d| (d.source.clone(), d.dep.registry.clone()))
+                .map(|d| d.dep.source.clone())
                 .expect("declared")
         };
-        assert_eq!(
-            source("foo"),
-            (
-                DeclaredSource::Registry("priv".to_string()),
-                Some("priv".to_string())
-            )
-        );
-        assert_eq!(source("bar"), (DeclaredSource::CratesIo, None));
-        assert!(matches!(source("baz").0, DeclaredSource::Unsupported(_)));
-        assert!(matches!(source("qux").0, DeclaredSource::Unsupported(_)));
+        assert_eq!(source("foo"), Source::CargoRegistry("priv".to_string()));
+        assert_eq!(source("bar"), Source::CratesIo);
+        assert_eq!(source("baz"), Source::CargoRegistryIndex);
+        assert_eq!(source("qux"), Source::InvalidCargoRegistry);
         Ok(())
     }
 

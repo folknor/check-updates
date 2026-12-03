@@ -1,10 +1,11 @@
 use anyhow::Result;
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{DeclarationId, write_requirements};
+use check_updates_core::types::{PackageId, Source, UpdateMode};
+use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
-use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 use clap::Parser;
 use colored::Colorize;
 use pcu::cli::Args;
@@ -25,42 +26,16 @@ use std::sync::{Arc, Mutex};
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "pcu";
 
-/// `kind` tag for a dependency that was found and parsed but deliberately not
-/// resolved, because the registry that owns it is not one pcu can query. Today
-/// that is exactly the conda-channel half of `environment.yml`.
 const UNCHECKED_KIND: &str = "registry_unsupported";
 
-/// True when a dependency came from the conda-channel half of an
-/// `environment.yml` rather than from PyPI.
-///
-/// The entries under `dependencies:` are resolved by conda against
-/// conda-forge/defaults; the nested `pip:` list genuinely is PyPI and must keep
-/// resolving as it always has. Checking the *file* as well as the section keeps
-/// this from catching a `requirements.txt` or PEP 621 dependency that happens to
-/// carry the section name `dependencies`.
-///
-/// Sending conda names to PyPI is not merely noisy. `python`, `mkl`,
-/// `libgcc-ng` and `cudatoolkit` come back as fetch errors, and `pytorch` comes
-/// back as an abandoned 0.1.2 stub that has nothing to do with the conda package
-/// of the same name - so the user is offered an "update" computed from an
-/// unrelated project's version history. `reference/resolution-principles.md` is
-/// explicit that inventing information is worse than silence.
-fn is_conda_channel_dependency(dep: &Dependency) -> bool {
-    let from_environment_file = dep
-        .source_file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "environment.yml" || n == "environment.yaml");
-
-    from_environment_file && dep.section.as_deref() != Some("dependencies.pip")
-}
-
-/// The honest reason shown for a conda dependency, on both output paths.
-fn unchecked_conda_message(dep: &Dependency) -> String {
-    format!(
-        "{}: conda-channel dependency, not checked (pcu queries PyPI only)",
-        dep.name
-    )
+fn unchecked_message(dep: &Dependency) -> String {
+    let description = match dep.source {
+        Source::Conda => "conda-channel dependency, not checked (pcu queries PyPI only)",
+        Source::Direct => "direct dependency, not checked against PyPI",
+        Source::AlternateRegistry => "alternate index or source, not checked against PyPI",
+        _ => "package index could not be established, not checked against PyPI",
+    };
+    format!("{}: {description}", dep.name)
 }
 
 fn unchecked_conda_label(dep: &Dependency) -> String {
@@ -81,16 +56,14 @@ fn print_unchecked(unchecked: &[&Dependency]) {
     if unchecked.is_empty() {
         return;
     }
-    println!(
-        "{}",
-        format!(
-            "Not checked ({}) - conda channel packages, which pcu cannot resolve:",
-            unchecked.len()
-        )
-        .dimmed()
-    );
+    println!("{}", format!("Not checked ({}):", unchecked.len()).dimmed());
     for dep in unchecked {
-        println!("  {}", unchecked_conda_label(dep).dimmed());
+        let label = if dep.source == Source::Conda {
+            unchecked_conda_label(dep)
+        } else {
+            unchecked_message(dep)
+        };
+        println!("  {}", label.dimmed());
     }
     println!();
 }
@@ -118,7 +91,7 @@ fn errors_to_json(
             serde_json::json!({
                 "package": d.name,
                 "kind": UNCHECKED_KIND,
-                "message": unchecked_conda_message(d),
+                "message": unchecked_message(d),
                 "file": d.source_file,
             })
         }))
@@ -311,6 +284,13 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let progress_bar = progress_bar(package_names.len() as u64);
 
     let pb_clone = Arc::new(Mutex::new(progress_bar.clone()));
+    let package_names: Vec<_> = package_names
+        .into_iter()
+        .map(|name| PackageId {
+            source: Source::PyPi,
+            name,
+        })
+        .collect();
     let result = pypi_client
         .get_packages(&package_names, move |current, _total| {
             let pb = pb_clone.lock().expect("lock poisoned");
@@ -471,18 +451,60 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     }
 
     let mut all_dependencies = parse_project_dependencies(&detected_files)?;
+    // A discovered include can also be parsed standalone. Its standalone
+    // default cannot establish PyPI if another traversal found index options.
+    let non_public: HashMap<_, _> = all_dependencies
+        .iter()
+        .filter(|(dep, _)| dep.source != Source::PyPi)
+        .filter_map(|(dep, _)| Some((dep.declaration_id()?.clone(), dep.source.clone())))
+        .collect();
     let mut seen = HashSet::new();
-    all_dependencies.retain(|(dep, _)| {
-        dep.declaration_id()
-            .is_none_or(|id| seen.insert(id.clone()))
+    all_dependencies.retain_mut(|(dep, _)| {
+        let Some(id) = dep.declaration_id().cloned() else {
+            return true;
+        };
+        if let Some(source) = non_public.get(&id) {
+            dep.source = source.clone();
+        }
+        seen.insert(id)
     });
 
-    // Conda-channel dependencies stay visible without querying PyPI for them.
-    let (conda_dependencies, all_dependencies): (Vec<_>, Vec<_>) = all_dependencies
+    let lockfile_parser = LockfileParser::new();
+    let mut installed_versions = HashMap::new();
+    for (dep, manifest) in &all_dependencies {
+        if dep.source == Source::PyPi
+            && let ManifestBaseline::Locked(path) = &manifest.baseline
+        {
+            installed_versions.entry(path.as_path()).or_insert_with(|| {
+                if path.parent() != Some(project_path.as_path()) {
+                    eprintln!("note: using {} for installed versions", path.display());
+                }
+                lockfile_parser
+                    .read(path)
+                    .map_err(|error| UnknownReason::UnreadableLock(format!("{error:#}")))
+            });
+        }
+    }
+
+    for (dep, manifest) in &mut all_dependencies {
+        if dep.source == Source::PyPi
+            && let ManifestBaseline::Locked(path) = &manifest.baseline
+            && let Some(Ok(versions)) = installed_versions.get(path.as_path())
+            && let Some(source) = versions.source_exception(&dep.name)
+        {
+            dep.source = source.clone();
+        }
+    }
+
+    // Only declarations with public registry provenance reach the client.
+    let (unsupported_dependencies, all_dependencies): (Vec<_>, Vec<_>) = all_dependencies
         .into_iter()
-        .partition(|(dep, _)| is_conda_channel_dependency(dep));
-    let conda_dependencies: Vec<_> = conda_dependencies.into_iter().map(|(dep, _)| dep).collect();
-    let unchecked: Vec<&Dependency> = conda_dependencies.iter().collect();
+        .partition(|(dep, _)| dep.source != Source::PyPi);
+    let unsupported_dependencies: Vec<_> = unsupported_dependencies
+        .into_iter()
+        .map(|(dep, _)| dep)
+        .collect();
+    let unchecked: Vec<&Dependency> = unsupported_dependencies.iter().collect();
 
     if all_dependencies.is_empty() {
         if args.json {
@@ -498,25 +520,13 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    let lockfile_parser = LockfileParser::new();
-    let mut installed_versions = HashMap::new();
-    for (_, manifest) in &all_dependencies {
-        if let ManifestBaseline::Locked(path) = &manifest.baseline {
-            installed_versions.entry(path.as_path()).or_insert_with(|| {
-                if path.parent() != Some(project_path.as_path()) {
-                    eprintln!("note: using {} for installed versions", path.display());
-                }
-                lockfile_parser
-                    .read(path)
-                    .map_err(|error| UnknownReason::UnreadableLock(format!("{error:#}")))
-            });
-        }
-    }
-
     // 3. Query PyPI for latest versions (and Python version in parallel)
-    let package_names: Vec<String> = all_dependencies
+    let package_names: Vec<_> = all_dependencies
         .iter()
-        .map(|(dep, _)| dep.name.clone())
+        .map(|(dep, _)| PackageId {
+            source: dep.source.clone(),
+            name: dep.name.clone(),
+        })
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -838,7 +848,7 @@ mod tests {
             original_line: String::new(),
             manifest_key: None,
             section: section.map(str::to_string),
-            registry: None,
+            source: check_updates_core::types::Source::PyPi,
         }
     }
 
@@ -957,40 +967,18 @@ mod tests {
     }
 
     #[test]
-    fn conda_channel_dependencies_are_not_sent_to_pypi() {
-        assert!(is_conda_channel_dependency(&dep(
-            "pytorch",
-            "/p/environment.yml",
-            Some("dependencies")
-        )));
-        assert!(is_conda_channel_dependency(&dep(
-            "python",
-            "/p/environment.yaml",
-            Some("dependencies")
-        )));
-    }
-
-    #[test]
-    fn pip_section_of_environment_yml_stays_on_pypi() {
-        assert!(!is_conda_channel_dependency(&dep(
-            "requests",
-            "/p/environment.yml",
-            Some("dependencies.pip")
-        )));
-    }
-
-    #[test]
-    fn other_files_are_untouched_even_with_a_dependencies_section() {
-        assert!(!is_conda_channel_dependency(&dep(
-            "requests",
-            "/p/requirements.txt",
-            None
-        )));
-        assert!(!is_conda_channel_dependency(&dep(
-            "requests",
-            "/p/pyproject.toml",
-            Some("dependencies")
-        )));
+    fn conda_parser_distinguishes_conda_and_pip_sources() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("environment.yml");
+        std::fs::write(
+            &path,
+            "dependencies:\n  - numpy=1.24\n  - pip:\n    - requests==2.28.0\n",
+        )
+        .unwrap();
+        let deps = CondaParser::new().parse(&path).unwrap();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].source, Source::Conda);
+        assert_eq!(deps[1].source, Source::PyPi);
     }
 
     /// `-uf` used to print the constraint-capped target and then write
@@ -1061,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn unchecked_conda_dependencies_appear_in_the_json_errors_array() {
+    fn unchecked_unsupported_dependencies_appear_in_the_json_errors_array() {
         let conda = dep("pytorch", "/p/environment.yml", Some("dependencies"));
         let errors = errors_to_json(&[], &[&conda], &[]);
         assert_eq!(errors.len(), 1);

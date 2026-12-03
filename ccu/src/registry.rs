@@ -1,11 +1,9 @@
 //! Alternative Cargo registries: finding a registry's index, and reading a
 //! crate's releases from it.
 //!
-//! A `registry = "name"` dependency resolves from that registry, not
-//! crates.io, so comparing it against the crates.io crate of the same name
-//! compares against an unrelated package. Cargo only requires a registry to
-//! serve an index, so the index is what is queried; only the sparse protocol
-//! is supported (a git index would need a clone).
+//! Registry aliases resolve to their index identity before lookup. crates.io
+//! uses its release API. Alternate indexes must support the sparse protocol
+//! to be queried.
 //!
 //! Anything that keeps the registry's identity or answer from being
 //! established - an unresolvable name, unreadable configuration, a git index,
@@ -26,6 +24,97 @@ use reqwest::StatusCode;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+/// A Cargo source after resolving a manifest alias, or as recorded by Cargo.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CargoSource {
+    CratesIo,
+    Sparse(RegistryId),
+    GitIndex,
+    InvalidRegistry,
+    Git,
+    Path,
+    Unknown,
+}
+
+impl CargoSource {
+    pub fn from_record(source: Option<&str>) -> Self {
+        let Some(source) = source else {
+            return Self::Path;
+        };
+        if let Some(index) = source.strip_prefix("registry+") {
+            return Self::from_index(index);
+        }
+        if source.starts_with("sparse+") {
+            return Self::from_index(source);
+        }
+        if source.starts_with("git+") {
+            return Self::Git;
+        }
+        if source.starts_with("path+") {
+            return Self::Path;
+        }
+        Self::Unknown
+    }
+
+    fn from_index(index: &str) -> Self {
+        if let Some(url) = index.strip_prefix("sparse+") {
+            if canonical_url(url).as_deref() == Some("https://index.crates.io") {
+                return Self::CratesIo;
+            }
+            return RegistryId::sparse(index).map_or(Self::InvalidRegistry, Self::Sparse);
+        }
+        if canonical_url(index).as_deref() == Some("https://github.com/rust-lang/crates.io-index") {
+            return Self::CratesIo;
+        }
+        match reqwest::Url::parse(index) {
+            Ok(url) if matches!(url.scheme(), "https" | "http" | "ssh" | "git" | "file") => {
+                Self::GitIndex
+            }
+            _ => Self::InvalidRegistry,
+        }
+    }
+
+    pub fn is_registry(&self) -> bool {
+        matches!(
+            self,
+            Self::CratesIo | Self::Sparse(_) | Self::GitIndex | Self::InvalidRegistry
+        )
+    }
+}
+
+/// Why a registry lookup could not be attempted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum RegistryUnavailable {
+    #[error("registry {0} is not configured")]
+    Unconfigured(String),
+    #[error("registry {0} uses a git index, which ccu cannot read")]
+    GitIndex(String),
+    #[error(
+        "registry {0} has an index URL ccu cannot use (unparsable, or carrying credentials, a query or a fragment)"
+    )]
+    InvalidUrl(String),
+    #[error("registry requires authentication, which ccu does not use")]
+    Authentication,
+    #[error("{0} could not be read")]
+    UnreadableConfig(PathBuf),
+    #[error("{0} could not be parsed")]
+    InvalidConfig(PathBuf),
+    #[error("{0} uses config include, which ccu does not follow")]
+    ConfigInclude(PathBuf),
+    #[error("{0}")]
+    InvalidSetting(String),
+    #[error("registry-index is unstable and not supported by ccu")]
+    UnstableIndex,
+    #[error("the registry key is not a string")]
+    InvalidRegistryKey,
+    #[error("crate name '{0}' cannot be placed in a registry index by ccu")]
+    InvalidCrateName(String),
+    #[error("registry {0} was not queried")]
+    MissingAnswer(String),
+    #[error("dependency comes from a git repository or local path")]
+    Direct,
+}
 
 /// A resolved sparse registry: the index URL as configured (used for
 /// fetching) and the canonical identity it is compared by.
@@ -60,7 +149,8 @@ impl std::hash::Hash for RegistryId {
 /// every endpoint path appended to the base.
 fn canonical_url(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url).ok()?;
-    if !parsed.username().is_empty()
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
@@ -96,15 +186,6 @@ impl RegistryId {
     pub fn canonical(&self) -> &str {
         &self.canonical
     }
-
-    /// Whether a Cargo.lock `source` names this registry: the sparse
-    /// spelling of the same canonical index.
-    pub fn matches_lock_source(&self, source: &str) -> bool {
-        source
-            .strip_prefix("sparse+")
-            .and_then(canonical_url)
-            .is_some_and(|c| c == self.canonical)
-    }
 }
 
 /// A reqwest error with any URL stripped, safe to print.
@@ -114,13 +195,13 @@ fn safe_error(error: reqwest::Error) -> String {
 
 /// The Cargo configuration visible from one workspace root.
 pub struct CargoConfig {
-    files: Result<Vec<(PathBuf, toml::Table)>, String>,
+    files: Result<Vec<(PathBuf, toml::Table)>, RegistryUnavailable>,
 }
 
 enum ConfiguredIndex<'a> {
     Missing,
     Index(&'a str),
-    Invalid(String),
+    Invalid(RegistryUnavailable),
 }
 
 impl CargoConfig {
@@ -139,10 +220,13 @@ impl CargoConfig {
     }
 
     /// Resolve an alternative registry using this workspace's config and the environment.
-    pub fn resolve_registry(&self, name: &str) -> Result<RegistryId, String> {
+    pub fn resolve_registry(&self, name: &str) -> Result<CargoSource, RegistryUnavailable> {
+        if name == "crates-io" {
+            return Ok(CargoSource::CratesIo);
+        }
         // Validate the files even if the environment provides an index. A
         // malformed setting in a valid file matters only if it takes effect.
-        let files = self.files.as_ref().map_err(String::clone)?;
+        let files = self.files.as_ref().map_err(Clone::clone)?;
         let env_key = format!(
             "CARGO_REGISTRIES_{}_INDEX",
             name.to_ascii_uppercase().replace('-', "_")
@@ -151,46 +235,54 @@ impl CargoConfig {
         let index = match &environment {
             Ok(value) => value.as_str(),
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!("{env_key} is not valid UTF-8"));
+                return Err(RegistryUnavailable::InvalidSetting(format!(
+                    "{env_key} is not valid UTF-8"
+                )));
             }
             Err(std::env::VarError::NotPresent) => match Self::configured_index(files, name) {
                 ConfiguredIndex::Missing => {
-                    return Err(format!("registry {name} is not configured"));
+                    return Err(RegistryUnavailable::Unconfigured(name.to_string()));
                 }
                 ConfiguredIndex::Index(index) => index,
                 ConfiguredIndex::Invalid(reason) => return Err(reason),
             },
         };
 
-        if !index.starts_with("sparse+") {
-            return Err(format!(
-                "registry {name} uses a git index, which ccu cannot read"
-            ));
+        match CargoSource::from_index(index) {
+            CargoSource::GitIndex => Err(RegistryUnavailable::GitIndex(name.to_string())),
+            CargoSource::InvalidRegistry => Err(RegistryUnavailable::InvalidUrl(name.to_string())),
+            source => Ok(source),
         }
-        RegistryId::sparse(index).ok_or_else(|| {
-            format!(
-                "registry {name} has an index URL ccu cannot use (unparsable, or carrying credentials, a query or a fragment)"
-            )
-        })
     }
 
-    fn load_files(context_dir: &Path) -> Result<Vec<(PathBuf, toml::Table)>, String> {
+    pub fn resolve_source(
+        &self,
+        source: &check_updates_core::types::Source,
+    ) -> Result<CargoSource, RegistryUnavailable> {
+        use check_updates_core::types::Source;
+        match source {
+            Source::CratesIo => Ok(CargoSource::CratesIo),
+            Source::CargoRegistry(name) => self.resolve_registry(name),
+            Source::CargoRegistryIndex => Err(RegistryUnavailable::UnstableIndex),
+            Source::InvalidCargoRegistry => Err(RegistryUnavailable::InvalidRegistryKey),
+            _ => Err(RegistryUnavailable::Direct),
+        }
+    }
+
+    fn load_files(context_dir: &Path) -> Result<Vec<(PathBuf, toml::Table)>, RegistryUnavailable> {
         let mut tables = Vec::new();
         for file in Self::config_files(context_dir)? {
             let content = std::fs::read_to_string(&file)
-                .map_err(|_| format!("{} could not be read", file.display()))?;
+                .map_err(|_| RegistryUnavailable::UnreadableConfig(file.clone()))?;
             // The parse error is deliberately not quoted: TOML errors echo the
             // offending line, and Cargo config can hold registry tokens.
             let table: toml::Table = content
                 .parse()
-                .map_err(|_| format!("{} could not be parsed", file.display()))?;
+                .map_err(|_| RegistryUnavailable::InvalidConfig(file.clone()))?;
             // An include could override [registries] from a file this reader
             // does not follow.
             if table.contains_key("include") {
-                return Err(format!(
-                    "{} uses config include, which ccu does not follow",
-                    file.display()
-                ));
+                return Err(RegistryUnavailable::ConfigInclude(file));
             }
             tables.push((file, table));
         }
@@ -201,7 +293,7 @@ impl CargoConfig {
     /// Cargo config files in precedence order, nearest first: `.cargo/config`
     /// (which wins over `config.toml` in the same directory) for `context_dir`
     /// and each ancestor, then Cargo home.
-    fn config_files(context_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    fn config_files(context_dir: &Path) -> Result<Vec<PathBuf>, RegistryUnavailable> {
         let mut dirs: Vec<PathBuf> = context_dir.ancestors().map(|d| d.join(".cargo")).collect();
         let cargo_home = std::env::var_os("CARGO_HOME")
             .map(PathBuf::from)
@@ -224,7 +316,7 @@ impl CargoConfig {
                     }
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(format!("{} could not be read", candidate.display())),
+                    Err(_) => return Err(RegistryUnavailable::UnreadableConfig(candidate)),
                 }
             }
             if let Some(file) = chosen {
@@ -247,28 +339,28 @@ impl CargoConfig {
                 continue;
             };
             let Some(registries) = registries.as_table() else {
-                return ConfiguredIndex::Invalid(format!(
+                return ConfiguredIndex::Invalid(RegistryUnavailable::InvalidSetting(format!(
                     "[registries] in {} is not a table",
                     file.display()
-                ));
+                )));
             };
             let Some(registry) = registries.get(name) else {
                 continue;
             };
             let Some(registry) = registry.as_table() else {
-                return ConfiguredIndex::Invalid(format!(
+                return ConfiguredIndex::Invalid(RegistryUnavailable::InvalidSetting(format!(
                     "registries.{name} in {} is not a table",
                     file.display()
-                ));
+                )));
             };
             match registry.get("index") {
                 None => continue,
                 Some(toml::Value::String(index)) => return ConfiguredIndex::Index(index),
                 Some(_) => {
-                    return ConfiguredIndex::Invalid(format!(
+                    return ConfiguredIndex::Invalid(RegistryUnavailable::InvalidSetting(format!(
                         "registries.{name}.index in {} is not a string",
                         file.display()
-                    ));
+                    )));
                 }
             }
         }
@@ -281,14 +373,18 @@ impl CargoConfig {
 pub enum RegistryCheck {
     Checked(Box<PackageInfo>),
     /// Deliberately not checked, with the reason.
-    NotChecked(String),
+    NotChecked(RegistryUnavailable),
     Failed(FetchError),
 }
 
 /// The Cargo index path for a crate name: `1/a`, `2/ab`, `3/a/abc`,
 /// `ab/cd/abcd`. `None` for a name this reader will not place.
 fn index_path(name: &str) -> Option<String> {
-    if name.is_empty() || !name.is_ascii() {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
         return None;
     }
     let lower = name.to_ascii_lowercase();
@@ -407,7 +503,6 @@ impl SparseClient {
     /// every crate is not checked, and if it cannot be read every crate fails.
     pub async fn check_all(
         &self,
-        registry_name: &str,
         registry: &RegistryId,
         names: &[String],
     ) -> HashMap<String, RegistryCheck> {
@@ -415,7 +510,7 @@ impl SparseClient {
             names.iter().map(|n| (n.clone(), check.clone())).collect()
         };
 
-        let fail = |kind, detail: &str| Self::fail_all(names, registry_name, kind, detail);
+        let fail = |kind, detail: &str| Self::fail_all(names, kind, detail);
         let client = match self.client.get("config.json") {
             Ok(client) => client,
             Err(error) => return fail(error.kind, &error.detail),
@@ -434,9 +529,9 @@ impl SparseClient {
         // Cargo uses 401 from config.json to trigger an authenticated retry.
         // A 403 follows its ordinary HTTP error path.
         if status == StatusCode::UNAUTHORIZED {
-            return all(RegistryCheck::NotChecked(format!(
-                "registry {registry_name} requires authentication, which ccu does not use"
-            )));
+            return all(RegistryCheck::NotChecked(
+                RegistryUnavailable::Authentication,
+            ));
         }
         if !status.is_success() {
             // A missing config is a registry failure, irrespective of package existence.
@@ -473,15 +568,15 @@ impl SparseClient {
             }
         };
         if auth_required {
-            return all(RegistryCheck::NotChecked(format!(
-                "registry {registry_name} requires authentication, which ccu does not use"
-            )));
+            return all(RegistryCheck::NotChecked(
+                RegistryUnavailable::Authentication,
+            ));
         }
 
         // This loop implements the sparse policy of one crate request at a time.
         let mut results = HashMap::new();
         for name in names {
-            let check = self.check_one(registry_name, registry, name).await;
+            let check = self.check_one(registry, name).await;
             results.insert(name.clone(), check);
         }
         results
@@ -489,7 +584,6 @@ impl SparseClient {
 
     fn fail_all(
         names: &[String],
-        registry_name: &str,
         kind: FetchErrorKind,
         detail: &str,
     ) -> HashMap<String, RegistryCheck> {
@@ -498,25 +592,16 @@ impl SparseClient {
             .map(|n| {
                 (
                     n.clone(),
-                    RegistryCheck::Failed(FetchError::new(
-                        n.as_str(),
-                        kind,
-                        format!("registry {registry_name}: {detail}"),
-                    )),
+                    RegistryCheck::Failed(FetchError::new(n.as_str(), kind, detail)),
                 )
             })
             .collect()
     }
 
-    async fn check_one(
-        &self,
-        registry_name: &str,
-        registry: &RegistryId,
-        name: &str,
-    ) -> RegistryCheck {
+    async fn check_one(&self, registry: &RegistryId, name: &str) -> RegistryCheck {
         let Some(path) = index_path(name) else {
-            return RegistryCheck::NotChecked(format!(
-                "crate name '{name}' cannot be placed in a registry index by ccu"
+            return RegistryCheck::NotChecked(RegistryUnavailable::InvalidCrateName(
+                name.to_string(),
             ));
         };
         let url = format!("{}/{path}", registry.base());
@@ -530,18 +615,13 @@ impl SparseClient {
                 return RegistryCheck::Failed(FetchError::new(
                     name,
                     classify_transport(&e),
-                    format!(
-                        "registry {registry_name}: index request for '{name}' failed: {}",
-                        safe_error(e)
-                    ),
+                    format!("index request for '{name}' failed: {}", safe_error(e)),
                 ));
             }
         };
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
-            return RegistryCheck::NotChecked(format!(
-                "registry {registry_name} requires authentication, which ccu does not use"
-            ));
+            return RegistryCheck::NotChecked(RegistryUnavailable::Authentication);
         }
         if !status.is_success() {
             // Cargo's sparse protocol uses all three statuses for absent crate
@@ -557,21 +637,18 @@ impl SparseClient {
             return RegistryCheck::Failed(FetchError::new(
                 name,
                 kind,
-                format!("registry {registry_name}: '{name}' request failed with status {status}"),
+                format!("'{name}' request failed with status {status}"),
             ));
         }
         match response.text().await {
             Ok(body) => match parse_index_file(name, &body, self.include_prerelease) {
                 Ok(info) => RegistryCheck::Checked(Box::new(info)),
-                Err(mut e) => {
-                    e.detail = format!("registry {registry_name}: {}", e.detail);
-                    RegistryCheck::Failed(e)
-                }
+                Err(e) => RegistryCheck::Failed(e),
             },
             Err(e) => RegistryCheck::Failed(FetchError::new(
                 name,
                 classify_transport(&e),
-                format!("registry {registry_name}: '{name}': {}", safe_error(e)),
+                format!("'{name}': {}", safe_error(e)),
             )),
         }
     }
@@ -628,7 +705,7 @@ mod tests {
             ] {
                 let index = format!("sparse+{}/{endpoint}-{status}/", server.uri());
                 let registry = RegistryId::sparse(&index).unwrap();
-                let results = client.check_all("demo", &registry, &names).await;
+                let results = client.check_all(&registry, &names).await;
                 assert!(
                     matches!(&results["foo"], RegistryCheck::Failed(error)
                         if error.kind == expected && error.detail.contains(&status.to_string())),
@@ -683,14 +760,62 @@ mod tests {
     }
 
     #[test]
+    fn crates_io_spellings_share_a_source() {
+        for source in [
+            "registry+https://github.com/rust-lang/crates.io-index",
+            "sparse+https://INDEX.CRATES.IO:443/",
+        ] {
+            assert_eq!(
+                CargoSource::from_record(Some(source)),
+                CargoSource::CratesIo
+            );
+        }
+
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir(root.path().join(".cargo")).unwrap();
+        std::fs::write(
+            root.path().join(".cargo/config.toml"),
+            "[registries.public-spelling]\nindex = \"sparse+https://index.crates.io/\"\n",
+        )
+        .unwrap();
+        let config = CargoConfig::load(root.path());
+        assert_eq!(
+            config.resolve_registry("crates-io"),
+            Ok(CargoSource::CratesIo)
+        );
+        assert_eq!(
+            config.resolve_registry("public-spelling"),
+            Ok(CargoSource::CratesIo)
+        );
+    }
+
+    #[test]
     fn lock_sources_match_on_canonical_sparse_identity_only() {
         let id = RegistryId::sparse("sparse+https://example.test/index/").unwrap();
-        assert!(id.matches_lock_source("sparse+https://example.test/index/"));
-        assert!(id.matches_lock_source("sparse+https://example.test/index"));
-        assert!(id.matches_lock_source("sparse+https://EXAMPLE.test:443/index/"));
-        assert!(!id.matches_lock_source("registry+https://example.test/index/"));
-        assert!(!id.matches_lock_source("sparse+https://other.test/index/"));
-        assert!(!id.matches_lock_source("sparse+https://alice@example.test/index/"));
+        assert_eq!(
+            CargoSource::Sparse(id.clone()),
+            CargoSource::from_record(Some("sparse+https://example.test/index/"))
+        );
+        assert_eq!(
+            CargoSource::Sparse(id.clone()),
+            CargoSource::from_record(Some("sparse+https://example.test/index"))
+        );
+        assert_eq!(
+            CargoSource::Sparse(id.clone()),
+            CargoSource::from_record(Some("sparse+https://EXAMPLE.test:443/index/"))
+        );
+        assert_ne!(
+            CargoSource::Sparse(id.clone()),
+            CargoSource::from_record(Some("registry+https://example.test/index/"))
+        );
+        assert_ne!(
+            CargoSource::Sparse(id.clone()),
+            CargoSource::from_record(Some("sparse+https://other.test/index/"))
+        );
+        assert_ne!(
+            CargoSource::Sparse(id.clone()),
+            CargoSource::from_record(Some("sparse+https://alice@example.test/index/"))
+        );
         for unusable in [
             "sparse+https://alice@example.test/index/",
             "sparse+https://example.test/index/?tenant=a",

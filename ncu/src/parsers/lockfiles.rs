@@ -257,7 +257,9 @@ fn strip_peer_suffix(raw: &str) -> &str {
 /// `pnpm-lock.yaml`. `importers[k]` records every declared edge of importer
 /// `k` with the version it resolved to, which is exactly the question asked.
 /// Pre-workspace lock files keep the root's edges at the top level instead,
-/// which is read as importer `"."`.
+/// which is read as importer `"."`. The importer version alone does not
+/// identify which registry served it. Project registry selectors supply that
+/// evidence for pnpm; package-level tarball metadata is not interpreted here.
 pub struct PnpmLock {
     importers: HashMap<String, HashMap<String, PnpmEdge>>,
     legacy_paths: bool,
@@ -584,10 +586,8 @@ impl NpmLock {
                 "the installed copy is bundled inside another package".to_string(),
             ));
         }
-        if let Some(resolved) = entry.resolved.as_deref()
-            && !is_registry_tarball(resolved, request.upstream)
-        {
-            return other_source(resolved.to_string());
+        if let Some(resolved) = entry.resolved.as_deref() {
+            check_registry_tarball(resolved, request.upstream)?;
         }
         // An aliased install records the real package under `name`.
         if let Some(name) = entry.name.as_deref()
@@ -620,10 +620,8 @@ impl NpmLock {
                 "the installed copy is bundled inside another package".to_string(),
             ));
         }
-        if let Some(resolved) = entry.resolved.as_deref()
-            && !is_registry_tarball(resolved, request.upstream)
-        {
-            return other_source(resolved.to_string());
+        if let Some(resolved) = entry.resolved.as_deref() {
+            check_registry_tarball(resolved, request.upstream)?;
         }
         // v1 writes an alias as `npm:<upstream>@<version>`.
         if let Some(alias) = version.strip_prefix("npm:") {
@@ -646,12 +644,27 @@ impl NpmLock {
     }
 }
 
-/// A registry tarball URL for `upstream` has the `/<upstream>/-/` shape every
-/// npm registry (and mirror) uses. Git, `file:`, arbitrary tarball URLs and
-/// another package's tarball do not.
-fn is_registry_tarball(resolved: &str, upstream: &str) -> bool {
-    (resolved.starts_with("https://") || resolved.starts_with("http://"))
-        && resolved.contains(&format!("/{upstream}/-/"))
+/// Recognize the tarball path used by the public npm and Yarn registries.
+fn check_registry_tarball(resolved: &str, upstream: &str) -> Result<(), UnknownReason> {
+    if let Ok(url) = reqwest::Url::parse(resolved)
+        && matches!(url.scheme(), "http" | "https")
+    {
+        let matches_name = url.path().contains(&format!("/{upstream}/-/"));
+        if matches_name && crate::npm::is_public_registry_host(&url) {
+            return Ok(());
+        }
+        if !crate::npm::is_public_registry_host(&url)
+            && (matches_name || !url.path().contains("/-/"))
+        {
+            // A third-party host can be a public mirror or a different registry.
+            // The tarball spelling by itself cannot prove which package owns it.
+            return Err(UnknownReason::UnverifiedRegistry(
+                "lock file tarball is outside the known public npm endpoints".to_string(),
+            ));
+        }
+    }
+    other_source("a tarball or reference whose package identity could not be established")
+        .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -713,7 +726,9 @@ impl<'de> Deserialize<'de> for BunPackage {
                 let descriptor = seq
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                // The remaining tuple fields differ by source type.
+                // The remaining fields are source-specific. The descriptor
+                // alone establishes name and version for registry tuples;
+                // project registry selectors supply the registry evidence.
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
                 Ok(BunPackage { descriptor })
             }
@@ -964,10 +979,8 @@ impl YarnLock {
             };
         }
 
-        if let Some(resolved) = &entry.resolved
-            && !is_registry_tarball(resolved, request.upstream)
-        {
-            return other_source(resolved.clone());
+        if let Some(resolved) = &entry.resolved {
+            check_registry_tarball(resolved, request.upstream)?;
         }
         // A classic alias (`old@npm:foo@^1`) is only trustworthy when the
         // resolved tarball is the upstream package's own.

@@ -1,3 +1,4 @@
+use crate::registry::CargoSource;
 use anyhow::{Context, Result};
 use check_updates_core::Version;
 use check_updates_core::fetch::{
@@ -16,8 +17,11 @@ use std::str::FromStr;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "source", rename_all = "lowercase")]
 pub enum Origin {
-    /// Installed from crates.io (or another registry)
+    /// Installed from crates.io.
     Registry,
+    /// Installed from an alternate registry.
+    #[serde(rename = "other_registry")]
+    OtherRegistry,
     /// Installed from a git repository
     Git {
         git_url: String,
@@ -60,6 +64,7 @@ impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Origin::Registry => write!(f, "crates.io"),
+            Origin::OtherRegistry => write!(f, "alternate registry"),
             Origin::Git { .. } => write!(f, "git"),
             Origin::Path { .. } => write!(f, "path"),
         }
@@ -156,9 +161,13 @@ impl GlobalPackageDiscovery {
 
         let installed_version = Version::from_str(version_str).ok();
 
-        let origin = if source_str.starts_with("registry+") {
+        let source = CargoSource::from_record(Some(source_str));
+        let origin = if source == CargoSource::CratesIo {
             Origin::Registry
-        } else if let Some(git_part) = source_str.strip_prefix("git+") {
+        } else if source.is_registry() {
+            Origin::OtherRegistry
+        } else if source == CargoSource::Git {
+            let git_part = source_str.strip_prefix("git+")?;
             // PackageId uses Cargo's unencoded source URL display. Split the
             // selector from the precise commit while preserving literal ref characters.
             let (source, git_hash) = match git_part.rsplit_once('#') {

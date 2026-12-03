@@ -3,6 +3,7 @@ use super::requirement_lines::{logical_lines, strip_comment, strip_hashes};
 use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::manifest::{ManifestSource, substring_span};
+use check_updates_core::types::Source;
 use check_updates_core::version::RequirementSyntax;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -25,6 +26,46 @@ pub enum IncludeKind {
 pub struct ParsedRequirements {
     pub dependencies: Vec<Dependency>,
     pub includes: HashSet<(PathBuf, IncludeKind)>,
+    index_options: IndexOptions,
+}
+
+#[derive(Default)]
+pub(crate) struct IndexOptions {
+    alternate: bool,
+    ambiguous: bool,
+}
+
+impl IndexOptions {
+    pub(crate) fn observe(&mut self, line: &str) {
+        let (flag, value) = line
+            .split_once(|ch: char| ch == '=' || ch.is_whitespace())
+            .map_or((line, ""), |(flag, value)| (flag, value.trim()));
+        if line.starts_with("-f") && !line.starts_with("--") {
+            self.observe_flag("-f", "");
+        } else if let Some(value) = flag.strip_prefix("-i").filter(|value| !value.is_empty()) {
+            self.observe_flag("-i", value);
+        } else {
+            self.observe_flag(flag, value);
+        }
+    }
+
+    pub(crate) fn observe_flag(&mut self, flag: &str, value: &str) {
+        match flag {
+            "--no-index" | "--extra-index-url" | "--find-links" | "-f" => self.ambiguous = true,
+            "--index-url" | "-i" => self.alternate |= !super::is_pypi_index(value),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn source(&self) -> Source {
+        if self.ambiguous {
+            Source::AmbiguousRegistry
+        } else if self.alternate {
+            Source::AlternateRegistry
+        } else {
+            Source::PyPi
+        }
+    }
 }
 
 /// Parser for requirements.txt files
@@ -41,6 +82,9 @@ impl RequirementsParser {
         Self
     }
 
+    /// Read index options with their requirements and constraints includes.
+    /// Process-wide pip configuration and flags from a previous install are
+    /// outside the source evidence supplied by this file tree.
     pub fn parse_with_includes(&self, path: &Path) -> Result<ParsedRequirements> {
         let mut parsed = ParsedRequirements::default();
         self.parse_into(
@@ -50,6 +94,12 @@ impl RequirementsParser {
             &mut parsed,
             0,
         )?;
+        let source = parsed.index_options.source();
+        for dep in &mut parsed.dependencies {
+            if dep.source == Source::PyPi {
+                dep.source = source.clone();
+            }
+        }
         Ok(parsed)
     }
 
@@ -97,6 +147,8 @@ impl RequirementsParser {
                 continue;
             }
 
+            parsed.index_options.observe(body);
+
             // Constraints limit pip's resolver without requesting an install.
             // Leave them out of pcu's dependency checks and update candidates.
             // Explicit nested includes above take their mode from their own flag.
@@ -105,20 +157,8 @@ impl RequirementsParser {
             }
 
             if body.starts_with('-') {
-                // Every remaining option line is deliberately not a PyPI
-                // requirement:
-                //
-                // - `-e .` / `-e git+...` install from a path or a VCS ref, so
-                //   there is no index version to compare against. Resolving
-                //   the `#egg=` name against PyPI would report updates for a
-                //   package the project is explicitly *not* taking from PyPI.
-                // - `--index-url`, `--extra-index-url`, `--find-links`,
-                //   `--trusted-host`, `--no-binary`, `--pre` and friends
-                //   configure pip, they do not name a dependency.
-                //
-                // They are skipped on purpose rather than by a blanket
-                // `starts_with('-')` that also ate the include directives
-                // handled above.
+                // Option lines configure the run. Editable and anonymous
+                // direct installs have no index requirement to compare.
                 continue;
             }
 
@@ -138,14 +178,9 @@ impl RequirementsParser {
                 continue;
             };
 
-            if req.name.is_empty() || req.is_direct_reference() {
-                // A bare URL or `name @ url`: the version is pinned by the URL,
-                // not by the index. Reporting it as a PyPI dependency would
-                // offer an update that means nothing here, and the old parser's
-                // habit of turning the whole string into a "package name" sent
-                // that string to PyPI as a query.
+            let Some(package_source) = req.source() else {
                 continue;
-            }
+            };
 
             let location = req
                 .specifier_span
@@ -170,7 +205,7 @@ impl RequirementsParser {
                 // Retain per-requirement options for rewrite eligibility.
                 original_line: body.to_string(),
                 manifest_key: None,
-                registry: None,
+                source: package_source,
                 // requirements.txt is a flat list; there is no section to scope to.
                 section: None,
             });
@@ -401,8 +436,10 @@ mod tests {
         let parser = RequirementsParser::new();
         let deps = parser.parse(file.path()).unwrap();
 
-        assert_eq!(deps.len(), 1);
-        assert_eq!(deps[0].name, "requests");
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].name, "mypkg");
+        assert_eq!(deps[0].source, Source::Direct);
+        assert_eq!(deps[1].name, "requests");
     }
 
     /// `-r` includes are followed, and each dependency keeps the file

@@ -15,19 +15,19 @@ use ccu::global::{
 };
 use ccu::output::GlobalTableRenderer;
 use ccu::parsers::cargo_toml::ManifestRedirection;
-use ccu::parsers::{
-    CargoLock, CargoTomlParser, Declaration, DeclaredSource, DependencyParser, Expected,
-    LockRequest,
+use ccu::parsers::{CargoLock, CargoTomlParser, Declaration, DependencyParser, LockRequest};
+use ccu::registry::{
+    CargoConfig, CargoSource, RegistryCheck, RegistryId, RegistryUnavailable, SparseClient,
 };
-use ccu::registry::{CargoConfig, RegistryCheck, RegistryId, SparseClient};
 use check_updates_core::global::{UpgradeCommand, Verdict};
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{DeclarationId, write_requirements};
-use check_updates_core::types::PackageId;
+
+use check_updates_core::types::{PackageId, Source, UpdateMode};
+use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, TableRenderer, progress_bar,
 };
-use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "ccu";
@@ -59,7 +59,7 @@ const UNCHECKED_KIND: &str = "registry_unsupported";
 /// A declaration that was deliberately not checked, and why.
 struct NotChecked {
     dependency: Dependency,
-    reason: String,
+    reason: RegistryUnavailable,
 }
 
 fn not_checked_to_json(not_checked: &[NotChecked]) -> Vec<serde_json::Value> {
@@ -68,9 +68,9 @@ fn not_checked_to_json(not_checked: &[NotChecked]) -> Vec<serde_json::Value> {
         .map(|n| {
             serde_json::json!({
                 "package": n.dependency.name,
-                "registry": n.dependency.registry,
+                "registry": n.dependency.source.registry_label(),
                 "kind": UNCHECKED_KIND,
-                "message": n.reason,
+                "message": n.reason.to_string(),
                 "file": n.dependency.source_file,
                 "section": n.dependency.section,
             })
@@ -85,12 +85,12 @@ fn print_not_checked(not_checked: &[NotChecked]) {
         .iter()
         .filter(|n| {
             seen.insert((
-                n.dependency.registry.clone(),
+                n.dependency.source.clone(),
                 n.dependency.name.clone(),
                 n.reason.clone(),
             ))
         })
-        .map(|n| match &n.dependency.registry {
+        .map(|n| match n.dependency.source.registry_label() {
             Some(registry) => format!("{} ({registry}): {}", n.dependency.name, n.reason),
             None => format!("{}: {}", n.dependency.name, n.reason),
         })
@@ -197,8 +197,7 @@ impl Redirection {
 /// manifest or Cargo config may redirect resolution.
 fn installed_versions(
     lock_path: Option<&Path>,
-    declarations: &[Declaration],
-    registries: &HashMap<String, std::result::Result<RegistryId, String>>,
+    declarations: &[(&Declaration, &CargoSource, RegistryCheck)],
     redirection: &Redirection,
 ) -> Vec<Installed> {
     let lock = if let Some(path) = lock_path {
@@ -224,29 +223,8 @@ fn installed_versions(
     // Per consumer entry.
     let per_entry: Vec<Option<Installed>> = declarations
         .iter()
-        .map(|d| {
+        .map(|(d, expected, _)| {
             let consumer = d.consumer.as_deref()?;
-            let expected = match &d.source {
-                DeclaredSource::CratesIo => Expected::CratesIo,
-                DeclaredSource::Registry(name) => match registries.get(name) {
-                    Some(Ok(id)) => Expected::Registry(id),
-                    Some(Err(reason)) => {
-                        return Some(Installed::Unknown(UnknownReason::OtherSource(
-                            reason.clone(),
-                        )));
-                    }
-                    None => {
-                        return Some(Installed::Unknown(UnknownReason::OtherSource(format!(
-                            "registry {name} was not resolved"
-                        ))));
-                    }
-                },
-                DeclaredSource::Unsupported(reason) => {
-                    return Some(Installed::Unknown(UnknownReason::OtherSource(
-                        reason.clone(),
-                    )));
-                }
-            };
             Some(Installed::from(lock.installed(&LockRequest {
                 consumer,
                 crate_name: &d.dep.name,
@@ -259,7 +237,7 @@ fn installed_versions(
 
     // Aggregate by write declaration.
     let mut by_identity: HashMap<CargoDeclaration<'_>, Vec<&Installed>> = HashMap::new();
-    for (d, installed) in declarations.iter().zip(&per_entry) {
+    for ((d, _, _), installed) in declarations.iter().zip(&per_entry) {
         if let Some(installed) = installed {
             by_identity
                 .entry(dependency_identity(&d.dep))
@@ -269,7 +247,7 @@ fn installed_versions(
     }
     declarations
         .iter()
-        .map(|d| {
+        .map(|(d, _, _)| {
             let Some(results) = by_identity.get(&dependency_identity(&d.dep)) else {
                 return Installed::Unknown(UnknownReason::ConsumerMissing(
                     "no package in the workspace consumes this declaration".to_string(),
@@ -415,10 +393,17 @@ async fn run_global_mode(args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    let registry_names: Vec<String> = packages
+    let registry_names: Vec<_> = packages
         .iter()
         .filter(|p| matches!(p.origin, Origin::Registry) && p.installed_version.is_some())
         .map(|p| p.name.clone())
+        .collect();
+    let registry_names: Vec<_> = registry_names
+        .into_iter()
+        .map(|name| PackageId {
+            source: Source::CratesIo,
+            name,
+        })
         .collect();
     let git_count = packages
         .iter()
@@ -476,6 +461,9 @@ async fn run_global_mode(args: &Args) -> Result<()> {
                     package_infos.get(&package.name),
                     false,
                 ),
+                Origin::OtherRegistry => Verdict::NotChecked {
+                    reason: "installed from an alternate Cargo registry",
+                },
                 Origin::Git { .. } => git_statuses
                     .get(&package.name)
                     .cloned()
@@ -562,9 +550,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             declarations.extend(cargo_toml_parser.parse_declarations(&detected.path)?);
         }
     }
-    let all_dependencies: Vec<Dependency> = declarations.iter().map(|d| d.dep.clone()).collect();
-
-    if all_dependencies.is_empty() {
+    if declarations.is_empty() {
         if args.json {
             emit_json_project(&[], &[], &[])?;
         } else {
@@ -580,33 +566,31 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         manifest: cargo_toml_parser.workspace_redirection(),
         config_may_patch: cargo_config.may_declare_patch(),
     };
-    let mut registries: HashMap<String, std::result::Result<RegistryId, String>> = HashMap::new();
+    let mut sources = HashMap::new();
     for declaration in &declarations {
-        if let DeclaredSource::Registry(name) = &declaration.source {
-            registries
-                .entry(name.clone())
-                .or_insert_with(|| cargo_config.resolve_registry(name));
-        }
+        sources
+            .entry(&declaration.dep.source)
+            .or_insert_with(|| cargo_config.resolve_source(&declaration.dep.source));
     }
-
-    let installed = installed_versions(
-        workspace.lockfile.as_deref(),
-        &declarations,
-        &registries,
-        &redirection,
-    );
 
     // 3. Query crates.io for latest versions - only for crates.io declarations.
     // Sorted, because `HashSet` iteration order is not stable between runs and it drives
     // the order of the `errors` array in `--json` output.
-    let mut package_names: Vec<String> = declarations
+    let mut package_names: Vec<_> = declarations
         .iter()
-        .filter(|d| d.source == DeclaredSource::CratesIo)
+        .filter(|d| sources[&d.dep.source] == Ok(CargoSource::CratesIo))
         .map(|d| d.dep.name.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
     package_names.sort();
+    let package_names: Vec<_> = package_names
+        .into_iter()
+        .map(|name| PackageId {
+            source: Source::CratesIo,
+            name,
+        })
+        .collect();
 
     let cratesio_client = CratesIoClient::new(args.pre_release);
 
@@ -630,77 +614,72 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // Grouped by canonical index identity, so two aliases for one index share
     // one config fetch and one answer per crate.
     let sparse = SparseClient::new(args.pre_release);
-    let mut registry_answers: HashMap<PackageId<String>, RegistryCheck> = HashMap::new();
-    let mut by_index: HashMap<String, (String, &RegistryId, HashSet<String>)> = HashMap::new();
+    let mut registry_answers = HashMap::new();
+    let mut by_index: HashMap<&RegistryId, HashSet<String>> = HashMap::new();
     for declaration in &declarations {
-        if let DeclaredSource::Registry(name) = &declaration.source
-            && let Some(Ok(id)) = registries.get(name)
-        {
+        if let Ok(CargoSource::Sparse(id)) = &sources[&declaration.dep.source] {
             by_index
-                .entry(id.canonical().to_string())
-                .or_insert_with(|| (name.clone(), id, HashSet::new()))
-                .2
+                .entry(id)
+                .or_default()
                 .insert(declaration.dep.name.clone());
         }
     }
-    let mut indexes: Vec<&String> = by_index.keys().collect();
-    indexes.sort();
-    for canonical in indexes {
-        let (registry_name, id, crates) = &by_index[canonical];
-        let mut crates: Vec<String> = crates.iter().cloned().collect();
+    let mut indexes: Vec<_> = by_index.into_iter().collect();
+    indexes.sort_by(|(a, _), (b, _)| a.canonical().cmp(b.canonical()));
+    for (id, crates) in indexes {
+        let mut crates: Vec<_> = crates.into_iter().collect();
         crates.sort();
-        for (name, check) in sparse.check_all(registry_name, id, &crates).await {
-            if let RegistryCheck::Failed(error) = &check {
-                fetch_failures.push(error.clone().in_registry(registry_name));
+        registry_answers.insert(id, sparse.check_all(id, &crates).await);
+    }
+
+    let public_failures: HashMap<_, _> = fetch_failures
+        .iter()
+        .map(|error| (error.package.clone(), error.clone()))
+        .collect();
+    let mut not_checked = Vec::new();
+    let mut checked = Vec::new();
+    let mut failed_aliases = HashSet::new();
+    for declaration in &declarations {
+        let dependency = &declaration.dep;
+        let source = match &sources[&dependency.source] {
+            Ok(source) => source,
+            Err(reason) => {
+                not_checked.push(NotChecked {
+                    dependency: dependency.clone(),
+                    reason: reason.clone(),
+                });
+                continue;
             }
-            registry_answers.insert(
-                PackageId {
-                    registry: Some(canonical.clone()),
-                    name,
-                },
-                check,
-            );
-        }
-    }
-
-    // Print fetch failures if any (suppress in JSON mode; included in payload below)
-    if !args.json {
-        print_fetch_failures(&fetch_failures);
-    }
-
-    // 4. Resolve updates
-    let resolver = DependencyResolver::new();
-    let mut checks: Vec<DependencyCheck> = Vec::new();
-    let mut not_checked: Vec<NotChecked> = Vec::new();
-
-    let mut warned = HashSet::new();
-    for ((declaration, dependency), installed) in
-        declarations.iter().zip(&all_dependencies).zip(installed)
-    {
-        // Which registry answered for this declaration. There is no fallback
-        // from an alternative registry to crates.io.
-        let answer = match &declaration.source {
-            DeclaredSource::CratesIo => match package_infos.get(&dependency.name) {
+        };
+        let answer = match source {
+            CargoSource::CratesIo => match package_infos.get(&dependency.name) {
                 Some(info) => RegistryCheck::Checked(Box::new(info.clone())),
-                None => RegistryCheck::Failed(FetchError::new(
-                    dependency.name.as_str(),
-                    ccu::cratesio::FetchErrorKind::TaskFailed,
-                    "no answer from crates.io",
-                )),
+                None => RegistryCheck::Failed(
+                    public_failures
+                        .get(&dependency.name)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            FetchError::new(
+                                dependency.name.as_str(),
+                                ccu::cratesio::FetchErrorKind::TaskFailed,
+                                "no answer from crates.io",
+                            )
+                        }),
+                ),
             },
-            DeclaredSource::Registry(name) => match &registries[name] {
-                Err(reason) => RegistryCheck::NotChecked(reason.clone()),
-                Ok(id) => registry_answers
-                    .get(&PackageId {
-                        registry: Some(id.canonical().to_string()),
-                        name: dependency.name.clone(),
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        RegistryCheck::NotChecked(format!("registry {name} was not queried"))
-                    }),
-            },
-            DeclaredSource::Unsupported(reason) => RegistryCheck::NotChecked(reason.clone()),
+            CargoSource::Sparse(id) => registry_answers[id]
+                .get(&dependency.name)
+                .cloned()
+                .unwrap_or_else(|| {
+                    RegistryCheck::NotChecked(RegistryUnavailable::MissingAnswer(
+                        dependency
+                            .source
+                            .registry_label()
+                            .unwrap_or("index")
+                            .to_string(),
+                    ))
+                }),
+            _ => RegistryCheck::NotChecked(RegistryUnavailable::Direct),
         };
 
         if let RegistryCheck::NotChecked(reason) = answer {
@@ -711,6 +690,26 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             continue;
         }
 
+        if let RegistryCheck::Failed(error) = &answer
+            && let Some(alias) = dependency.source.registry_label()
+            && failed_aliases.insert((source, alias, dependency.name.as_str()))
+        {
+            let mut attributed = error.clone().in_registry(alias);
+            attributed.detail = format!("registry {alias}: {}", attributed.detail);
+            fetch_failures.push(attributed);
+        }
+        checked.push((declaration, source, answer));
+    }
+
+    if !args.json {
+        print_fetch_failures(&fetch_failures);
+    }
+    let installed = installed_versions(workspace.lockfile.as_deref(), &checked, &redirection);
+    let resolver = DependencyResolver::new();
+    let mut checks = Vec::new();
+    let mut warned = HashSet::new();
+    for ((declaration, _, answer), installed) in checked.into_iter().zip(installed) {
+        let dependency = &declaration.dep;
         if let Some(reason) = installed.unknown_reason()
             && !args.json
             && warned.insert((dependency.package_id(), reason.to_string()))
@@ -757,6 +756,12 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         }))
     };
 
+    let resolved_package = |dependency: &Dependency| PackageId {
+        source: sources[&dependency.source]
+            .as_ref()
+            .expect("checked source"),
+        name: dependency.name.clone(),
+    };
     let mut seen = HashSet::new();
     let deduplicated: Vec<&DependencyCheck> = display_checks
         .iter()
@@ -766,7 +771,12 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             // header says "Dependencies updated:", which such a row would
             // contradict; it surfaces in the fetch-failure list instead.
             if c.check_failed {
-                return !args.update && seen.insert((c.dependency.package_id(), None));
+                return !args.update
+                    && seen.insert((
+                        resolved_package(&c.dependency),
+                        c.dependency.source.registry_label(),
+                        None,
+                    ));
             }
             if !c.has_update() {
                 return false;
@@ -777,7 +787,8 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                 return false;
             }
             seen.insert((
-                c.dependency.package_id(),
+                resolved_package(&c.dependency),
+                None,
                 c.target.as_ref().map(ToString::to_string),
             ))
         })
@@ -800,13 +811,13 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let skipped: HashSet<_> = display_checks
         .iter()
         .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(update_mode))
-        .map(|c| c.dependency.package_id())
+        .map(|c| resolved_package(&c.dependency))
         .collect();
     let skipped = skipped.len();
     let blocked: HashSet<_> = display_checks
         .iter()
         .filter(|c| !c.is_actionable())
-        .map(|c| c.dependency.package_id())
+        .map(|c| resolved_package(&c.dependency))
         .collect();
     let blocked = blocked.len();
 

@@ -23,3 +23,16 @@ pub trait DependencyParser {
     /// Check if this parser can handle the given file
     fn can_parse(&self, path: &Path) -> bool;
 }
+
+fn is_pypi_index(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("pypi.org")
+            && url.port().is_none()
+            && url.path().trim_end_matches('/') == "/simple"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}

@@ -21,6 +21,7 @@ name = "ccu"
 path = "src/main.rs"
 
 [dependencies]
+thiserror.workspace = true
 check-updates-core.workspace = true
 clap.workspace = true
 tokio.workspace = true

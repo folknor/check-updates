@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `pcu` reports named direct references and Python dependencies with alternate or ambiguous index provenance as not checked. It leaves their requirements intact.
+- `pcu -g` skips PyPI lookup when available uv or pipx metadata records an alternate index or ambiguous index options.
+- `ncu` skips the public lookup when project registry settings select an alternate registry or a lockfile tarball cannot be attributed to the public registry.
+- `ccu` recognizes the built-in `crates-io` alias and treats the crates.io sparse and git index spellings as the same registry.
+- `ccu` attributes a shared sparse-index fetch failure to every affected registry alias.
+- `ccu` reports git and path declarations as not checked in project mode.
+- `ccu -g` retains alternate registry and sparse installs and skips the public lookup and upgrade commands for alternate registries.
 - `pcu` uses each manifest's package manager to select its lock file and give sync advice. A leftover `uv.lock` no longer supplies installed versions for a Poetry project, and a standalone `pylock.toml` with unclear ownership yields unknown installed versions.
 - `pcu` skips auto-discovered requirements files reached only through constraints includes and still checks files explicitly included as requirements.
 - `pcu -g` reports broken uv and pipx launchers when their interpreter is missing.

@@ -81,7 +81,14 @@ every update policy.
 
 A declaration is identified by its canonical file path and byte interval.
 Registry lookup uses package identity, which includes the registry and the
-upstream name. Shared declarations, including Cargo workspace requirements,
+upstream name. A declaration carries an explicit source from its parser.
+Cargo resolves aliases to an index identity before lookup, and the crates.io
+git and sparse indexes have one identity. Shared lookup failures are attributed
+to each affected alias. Known direct, alternate or ambiguous sources that
+cannot be queried are reported as not checked before version comparison and
+write planning.
+
+Shared declarations, including Cargo workspace requirements,
 can have several consumers. The writer collapses identical edits to one
 interval and rejects conflicts and overlaps. It compares each manifest with
 the parser's snapshot, edits only the planned intervals, and replaces each
@@ -102,7 +109,7 @@ Project JSON reports unknown resolution with `installed_unknown_kind` for
 programs and `installed_unknown_reason` for people. The kind is one of
 `unreadable_lock`, `unreadable_entry`, `unclear_ownership`, `consumer_missing`,
 `edge_missing`, `stale`, `ambiguous`, `other_source`, `redirected`,
-`members_disagree`, or `unsupported_resolution`. A selected Python lock with no
+`members_disagree`, `unverified_registry`, or `unsupported_resolution`. A selected Python lock with no
 readable pin for a dependency yields `edge_missing` even when the lock is empty.
 
 The Python CLI selects a lock for each detected manifest using its package

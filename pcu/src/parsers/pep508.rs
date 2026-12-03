@@ -51,6 +51,19 @@ impl Requirement {
         self.url.is_some()
     }
 
+    /// A named requirement can be reported even when it has no index.
+    pub(super) fn source(&self) -> Option<check_updates_core::types::Source> {
+        use check_updates_core::types::Source;
+        if self.name.is_empty() {
+            return None;
+        }
+        Some(if self.is_direct_reference() {
+            Source::Direct
+        } else {
+            Source::PyPi
+        })
+    }
+
     /// The version constraint as a `VersionSpec`.
     ///
     /// A specifier the core version model cannot represent is preserved as

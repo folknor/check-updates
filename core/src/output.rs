@@ -37,8 +37,13 @@ impl TableRenderer {
     /// caller that still filters and dedups is correct too, just redundant.
     pub fn render_deduped(&self, checks: &[&DependencyCheck], header: &str) {
         #[allow(clippy::type_complexity)]
-        let mut seen: HashSet<(&str, Option<&str>, String, String, Option<UpdateBlocker>)> =
-            HashSet::new();
+        let mut seen: HashSet<(
+            &str,
+            &crate::types::Source,
+            String,
+            String,
+            Option<UpdateBlocker>,
+        )> = HashSet::new();
         let deduped: Vec<&DependencyCheck> = checks
             .iter()
             .copied()
@@ -50,7 +55,7 @@ impl TableRenderer {
                     .unwrap_or_default();
                 seen.insert((
                     c.dependency.name.as_str(),
-                    c.dependency.registry.as_deref(),
+                    &c.dependency.source,
                     from_cell(c),
                     target,
                     c.update_blocker(),
@@ -278,7 +283,7 @@ impl TableRenderer {
 /// The name column. A dependency from a non-default registry carries the
 /// registry, so it never reads as the default registry's crate of that name.
 fn name_cell(check: &DependencyCheck) -> String {
-    match &check.dependency.registry {
+    match check.dependency.source.registry_label() {
         Some(registry) => format!("{} ({registry})", check.dependency.name),
         None => check.dependency.name.clone(),
     }
@@ -376,7 +381,7 @@ mod tests {
                 location: crate::manifest::test_location(crate::version::RequirementSyntax::Cargo),
                 original_line: String::new(),
                 manifest_key: None,
-                registry: None,
+                source: crate::types::Source::CratesIo,
                 section: Some("dependencies".to_string()),
             },
             installed: Installed::Locked(Version::new(1, 2, 3)),

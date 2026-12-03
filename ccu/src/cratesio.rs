@@ -3,6 +3,7 @@ use check_updates_core::PackageInfo;
 use check_updates_core::fetch::{
     FetchClient, Registry, Release, classify_status, classify_transport, package_info,
 };
+use check_updates_core::types::{PackageId, Source};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -68,7 +69,18 @@ impl CratesIoClient {
     /// not exist in this workspace - that is a new module plus a cache
     /// eviction policy, not a change to this file. Revisit together, not
     /// piecemeal.
-    pub async fn get_package(&self, name: &str) -> std::result::Result<PackageInfo, FetchError> {
+    pub async fn get_package(
+        &self,
+        package: PackageId<Source, &str>,
+    ) -> std::result::Result<PackageInfo, FetchError> {
+        let name = package.name;
+        if package.source != Source::CratesIo {
+            return Err(FetchError::new(
+                name,
+                FetchErrorKind::UnsupportedRegistry,
+                "package source does not match this registry client",
+            ));
+        }
         let url = format!("{}/{}", self.base_url, name);
 
         let response = self.client.get(name)?.get(&url).send().await.map_err(|e| {
@@ -148,10 +160,10 @@ impl CratesIoClient {
     /// Fetch multiple packages concurrently
     pub async fn get_packages(
         &self,
-        names: &[String],
+        requests: &[PackageId<Source, String>],
         progress_callback: impl Fn(usize, usize) + Send + Sync + 'static,
     ) -> Result<GetPackagesResult> {
-        let total = names.len();
+        let total = requests.len();
         let progress_callback = Arc::new(progress_callback);
 
         // Limit concurrent requests to avoid overwhelming the server
@@ -163,9 +175,9 @@ impl CratesIoClient {
 
         let mut tasks = Vec::new();
 
-        for name in names {
+        for package in requests {
             let client = self.clone();
-            let name = name.clone();
+            let package = package.clone();
             let callback = Arc::clone(&progress_callback);
             let semaphore = Arc::clone(&semaphore);
             let completed = Arc::clone(&completed);
@@ -174,24 +186,30 @@ impl CratesIoClient {
                 // Acquire semaphore permit
                 let _permit = semaphore.acquire().await.expect("semaphore closed");
 
-                let result = client.get_package(&name).await;
+                let result = client
+                    .get_package(PackageId {
+                        source: package.source,
+                        name: &package.name,
+                    })
+                    .await;
 
                 // Call progress callback
                 callback(completed.fetch_add(1, Ordering::SeqCst) + 1, total);
 
-                (name, result)
+                (package.name, result)
             });
 
             tasks.push(task);
         }
 
-        // Wait for all tasks to complete. Zipping with `names` keeps the
+        // Wait for all tasks to complete. Zipping with the requests keeps the
         // package name available even when the task itself panicked
         // (this used to be recorded as the literal "unknown").
         let mut packages = HashMap::new();
         let mut failures: Vec<FetchError> = Vec::new();
 
-        for (name, task) in names.iter().zip(tasks) {
+        for (package, task) in requests.iter().zip(tasks) {
+            let name = &package.name;
             match task.await {
                 Ok((name, Ok(package_info))) => {
                     packages.insert(name, package_info);
@@ -255,7 +273,13 @@ mod tests {
         let client =
             CratesIoClient::new(false).with_base_url(&format!("{}/api/v1/crates/", server.uri()));
 
-        let info = client.get_package("demo").await.unwrap();
+        let info = client
+            .get_package(PackageId {
+                source: Source::CratesIo,
+                name: "demo",
+            })
+            .await
+            .unwrap();
         assert_eq!(info.name, "demo");
         assert_eq!(info.latest.original, "1.0.0");
     }
@@ -272,7 +296,13 @@ mod tests {
         let client =
             CratesIoClient::new(false).with_base_url(&format!("{}/api/v1/crates", server.uri()));
 
-        let error = client.get_package("missing").await.unwrap_err();
+        let error = client
+            .get_package(PackageId {
+                source: Source::CratesIo,
+                name: "missing",
+            })
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::NotFound);
         assert_eq!(error.package, "missing");
     }

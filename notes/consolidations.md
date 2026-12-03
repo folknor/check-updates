@@ -57,47 +57,6 @@ admit its target.
 
 Reported by: version-model, write-back, orchestration.
 
-## CON-007 - Which registry owns this package?
-
-| Site | Answer |
-|---|---|
-| ccu `DeclaredSource` | typed, no fallback to crates.io |
-| ccu `Dependency.registry` | the same fact as `Option<String>`, with the sentinel `"<unsupported registry>"` |
-| pcu `is_conda_channel_dependency` in `main.rs` | file name plus the string `dependencies.pip` |
-| pcu requirements, pyproject and conda parsers | three copies of "no name, or a direct reference, means not PyPI" |
-| pcu Poetry parser | anything with a `version` key is PyPI |
-| ncu project mode, ncu and pcu global mode | always the public registry |
-| ccu `parse_crate_key` | any `registry+` source is crates.io |
-
-They disagree. `Dependency.registry` holds an alias, not an identity, so two aliases of one index are two packages
-in one place and one in another. `None` is documented as the default registry, which conda dependencies also carry.
-
-**Owner:** a source type in `core` with no default, carried by every declaration and set by the parser that read it.
-Registry clients accept a registry and name, never a bare name. Detecting a private source and reporting "not checked"
-is enough for ncu and pcu at first.
-
-Reported by: version-model, manifests, registries, global, orchestration.
-
-## CON-008 - Which registry does this Cargo source string mean?
-
-| Site | Answer |
-|---|---|
-| `DeclaredSource::of` | crates.io unless `registry` or `registry-index` is present |
-| `CargoTomlParser::extract_version` | git and path: the dependency vanishes |
-| `CRATES_IO` and `is_registry_source` in `cargo_lock.rs` | two exact source strings |
-| `RegistryId::matches_lock_source` | canonical sparse URL |
-| `parse_crate_key` in `global.rs` | anything starting with `registry+` |
-| `CratesIoClient::base_url` | a third spelling |
-
-They disagree. A registry that fails to resolve becomes `Installed::Unknown` in one place and `NotChecked` in another.
-`run_project_mode` unwraps `RegistryId` to a `String` for its map keys.
-
-**Owner:** one Cargo source type in ccu, built from a manifest value, a `Cargo.lock` source or a `.crates.toml` source.
-`Expected`, `DeclaredSource` and `GlobalSource` collapse into it. Declarations that cannot be checked leave the pipeline
-before installed versions are considered.
-
-Reported by: installed, registries, global.
-
 ## CON-009 - Was this declaration checked, and if not, why?
 
 Three representations: `NotChecked` in ccu, `Unchecked` in ncu, and `&Dependency` plus a sentence in pcu. The tag

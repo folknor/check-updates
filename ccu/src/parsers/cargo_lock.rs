@@ -13,7 +13,7 @@
 //! unknown rather than disambiguated by requirement matching, which can pick
 //! the edge another table locked.
 
-use crate::registry::RegistryId;
+use crate::registry::CargoSource;
 use anyhow::{Context, Result};
 use check_updates_core::Version;
 use check_updates_core::installed::UnknownReason;
@@ -22,17 +22,12 @@ use std::path::Path;
 use std::str::FromStr;
 use toml::Value;
 
-/// crates.io sources as Cargo.lock writes them.
-const CRATES_IO: [&str; 2] = [
-    "registry+https://github.com/rust-lang/crates.io-index",
-    "sparse+https://index.crates.io/",
-];
-
 #[derive(Debug, Clone)]
 struct LockPackage {
     name: String,
     version: String,
     source: Option<String>,
+    identity: CargoSource,
     /// Raw edges: `name`, `name version` or `name version (source)`.
     dependencies: Vec<String>,
     /// A `[replace]` redirection recorded on the package.
@@ -49,34 +44,11 @@ pub struct LockRequest<'a> {
     /// The Cargo requirement as written.
     pub requirement: &'a str,
     /// The registry the declaration resolves from.
-    pub expected: Expected<'a>,
+    pub expected: &'a CargoSource,
     /// The workspace declares `[patch]`, which can redirect a declaration to
     /// any source - another registry included - so no edge can be dismissed
     /// as belonging to some other declaration.
     pub patched: bool,
-}
-
-/// A registry source (`registry+` or `sparse+`), as opposed to a path (no
-/// source) or git package.
-fn is_registry_source(source: Option<&str>) -> bool {
-    source.is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"))
-}
-
-/// The source a locked package must come from to prove a declaration.
-#[derive(Debug, Clone, Copy)]
-pub enum Expected<'a> {
-    CratesIo,
-    Registry(&'a RegistryId),
-}
-
-impl Expected<'_> {
-    fn matches(&self, source: Option<&str>) -> bool {
-        match (self, source) {
-            (_, None) => false,
-            (Expected::CratesIo, Some(s)) => CRATES_IO.contains(&s),
-            (Expected::Registry(id), Some(s)) => id.matches_lock_source(s),
-        }
-    }
 }
 
 /// A parsed Cargo.lock.
@@ -128,6 +100,7 @@ impl CargoLock {
             packages.push(LockPackage {
                 name: name.to_string(),
                 version: version.to_string(),
+                identity: CargoSource::from_record(source.as_deref()),
                 source,
                 dependencies: package
                     .get("dependencies")
@@ -213,9 +186,7 @@ impl CargoLock {
         // still count toward ambiguity.
         let all_targets = targets.len();
         targets.retain(|p| {
-            request.patched
-                || request.expected.matches(p.source.as_deref())
-                || !is_registry_source(p.source.as_deref())
+            request.patched || request.expected == &p.identity || !p.identity.is_registry()
         });
         if targets.is_empty() {
             return Err(UnknownReason::OtherSource(format!(
@@ -259,7 +230,7 @@ impl CargoLock {
                 request.crate_name
             )));
         }
-        if !request.expected.matches(locked.source.as_deref()) {
+        if request.expected != &locked.identity {
             return Err(UnknownReason::OtherSource(format!(
                 "{} is locked from a path, git or other source than the declared registry",
                 request.crate_name
@@ -273,7 +244,7 @@ impl CargoLock {
 struct Edge<'a> {
     name: &'a str,
     version: Option<&'a str>,
-    source: Option<&'a str>,
+    source: Option<(&'a str, CargoSource)>,
 }
 
 impl<'a> Edge<'a> {
@@ -282,7 +253,10 @@ impl<'a> Edge<'a> {
         let name = parts.next().filter(|n| !n.is_empty())?;
         let version = parts.next();
         let source = match parts.next() {
-            Some(rest) => Some(rest.strip_prefix('(')?.strip_suffix(')')?),
+            Some(rest) => {
+                let source = rest.strip_prefix('(')?.strip_suffix(')')?;
+                Some((source, CargoSource::from_record(Some(source))))
+            }
             None => None,
         };
         Some(Self {
@@ -295,12 +269,15 @@ impl<'a> Edge<'a> {
     fn matches(&self, package: &LockPackage) -> bool {
         package.name == self.name
             && self.version.is_none_or(|v| v == package.version)
-            && self.source.is_none_or(|s| {
-                package
-                    .source
-                    .as_deref()
-                    .is_some_and(|p| strip_fragment(p) == strip_fragment(s))
-            })
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|(spelling, source)| match source {
+                    CargoSource::CratesIo | CargoSource::Sparse(_) => source == &package.identity,
+                    _ => package.source.as_deref().is_some_and(|recorded| {
+                        strip_fragment(recorded) == strip_fragment(spelling)
+                    }),
+                })
     }
 }
 
@@ -358,6 +335,26 @@ version = "9.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
 
+    #[test]
+    fn an_edge_can_spell_the_public_index_differently_from_the_package() {
+        let lock = CargoLock::parse_str(
+            r#"
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["demo 1.0.1 (sparse+https://index.crates.io/)"]
+
+[[package]]
+name = "demo"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        let request = request("app", "demo", "1.0.0");
+        assert_eq!(lock.installed(&request).unwrap().original, "1.0.1");
+    }
+
     fn request<'a>(
         consumer: &'a str,
         crate_name: &'a str,
@@ -367,7 +364,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             consumer,
             crate_name,
             requirement,
-            expected: Expected::CratesIo,
+            expected: &CargoSource::CratesIo,
             patched: false,
         }
     }
@@ -432,13 +429,17 @@ source = "sparse+https://private.test/index/"
         .unwrap();
         assert_eq!(lock.installed(&request("app", "foo", "1")), locked("1.0.0"));
 
-        let private = RegistryId::sparse("sparse+https://private.test/index").unwrap();
+        let private = CargoSource::Sparse(
+            crate::registry::RegistryId::sparse("sparse+https://private.test/index").unwrap(),
+        );
         let mut req = request("app", "foo", "5");
-        req.expected = Expected::Registry(&private);
+        req.expected = &private;
         assert_eq!(lock.installed(&req), locked("5.0.0"));
 
-        let other = RegistryId::sparse("sparse+https://elsewhere.test/").unwrap();
-        req.expected = Expected::Registry(&other);
+        let other = CargoSource::Sparse(
+            crate::registry::RegistryId::sparse("sparse+https://elsewhere.test/").unwrap(),
+        );
+        req.expected = &other;
         assert!(lock.installed(&req).is_err());
     }
 

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use check_updates_core::installed::UnknownReason;
+use check_updates_core::types::Source;
 use check_updates_core::{Version, VersionSpec};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -18,9 +19,14 @@ pub struct LockfileParser;
 #[derive(Debug)]
 pub struct LockedVersions {
     versions: HashMap<String, Version>,
+    source_exceptions: HashMap<String, Source>,
 }
 
 impl LockedVersions {
+    pub fn source_exception(&self, name: &str) -> Option<&Source> {
+        self.source_exceptions.get(name)
+    }
+
     pub fn lookup(&self, name: &str) -> Result<Version, UnknownReason> {
         self.versions.get(name).cloned().ok_or_else(|| {
             UnknownReason::EdgeMissing(
@@ -185,23 +191,28 @@ impl LockfileParser {
 
     /// Parse a lock file and return a map of package name -> installed version.
     pub fn parse(&self, path: &Path) -> Result<HashMap<String, Version>> {
+        self.read(path).map(|locked| locked.versions)
+    }
+
+    /// Read installed pins and source exceptions from the selected lock.
+    pub fn read(&self, path: &Path) -> Result<LockedVersions> {
         let filename = path
             .file_name()
             .and_then(|n| n.to_str())
             .context("Invalid lock file path")?;
-
-        match filename {
-            "uv.lock" | "poetry.lock" | "pdm.lock" | "pylock.toml" => self.parse_toml_lock(path),
+        let versions = match filename {
+            "uv.lock" | "poetry.lock" | "pdm.lock" | "pylock.toml" => {
+                return self.parse_toml_lock(path);
+            }
             "Pipfile.lock" => self.parse_pipfile_lock(path),
             "requirements.lock" => self.parse_pinned_requirements(path),
             "conda-lock.yml" | "conda-lock.yaml" => self.parse_conda_lock(path),
             _ => anyhow::bail!("Unsupported lock file: {filename}"),
-        }
-    }
-
-    /// Read installed pins from the lock selected by the detector.
-    pub fn read(&self, path: &Path) -> Result<LockedVersions> {
-        self.parse(path).map(|versions| LockedVersions { versions })
+        }?;
+        Ok(LockedVersions {
+            versions,
+            source_exceptions: HashMap::new(),
+        })
     }
 
     /// Try to find and parse a lock file for the given project.
@@ -242,7 +253,7 @@ impl LockfileParser {
     /// One function, not three: the three formats differ only in which optional
     /// fields they populate, and the shared resolution rule reads whichever are
     /// present.
-    fn parse_toml_lock(&self, path: &Path) -> Result<HashMap<String, Version>> {
+    fn parse_toml_lock(&self, path: &Path) -> Result<LockedVersions> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
 
@@ -256,7 +267,20 @@ impl LockfileParser {
             &lock_file.package
         };
 
+        let mut source_exceptions = HashMap::new();
         for package in packages {
+            // The pin map is keyed by name and cannot establish which of
+            // several source variants this declaration selected.
+            if let Some(source) = Self::source_exception(package) {
+                source_exceptions
+                    .entry(pep508::normalize_name(&package.name))
+                    .and_modify(|previous| {
+                        if *previous != source {
+                            *previous = Source::AmbiguousRegistry;
+                        }
+                    })
+                    .or_insert(source);
+            }
             if Self::is_root_project(package) {
                 Self::collect_uv_root(&mut candidates, package);
                 continue;
@@ -266,18 +290,51 @@ impl LockfileParser {
             }
         }
 
-        Ok(candidates.resolve(path))
+        Ok(LockedVersions {
+            versions: candidates.resolve(path),
+            source_exceptions,
+        })
     }
 
-    /// True for the entry describing the project being checked rather than one
-    /// of its dependencies. uv writes the workspace root as an `editable` or
-    /// `virtual` source; no other format emits a self entry.
+    fn source_exception(package: &TomlPackage) -> Option<Source> {
+        let source = package.source.as_ref()?.as_table()?;
+        let registry = source.get("registry").or_else(|| {
+            (source.get("type").and_then(toml::Value::as_str) == Some("legacy"))
+                .then(|| source.get("url"))
+                .flatten()
+        });
+        if let Some(registry) = registry {
+            return (!registry.as_str().is_some_and(super::is_pypi_index))
+                .then_some(Source::AlternateRegistry);
+        }
+        if [
+            "editable",
+            "virtual",
+            "directory",
+            "path",
+            "file",
+            "git",
+            "url",
+        ]
+        .into_iter()
+        .any(|key| source.contains_key(key))
+        {
+            return Some(Source::Direct);
+        }
+        None
+    }
+
+    /// uv writes the workspace root as an editable or virtual source at ".".
     fn is_root_project(package: &TomlPackage) -> bool {
         package
             .source
             .as_ref()
-            .and_then(|s| s.as_table())
-            .is_some_and(|t| t.contains_key("editable") || t.contains_key("virtual"))
+            .and_then(toml::Value::as_table)
+            .is_some_and(|source| {
+                ["editable", "virtual"]
+                    .into_iter()
+                    .any(|key| source.get(key).and_then(toml::Value::as_str) == Some("."))
+            })
     }
 
     /// Read the root entry of a `uv.lock`: the declared ranges from
@@ -441,7 +498,7 @@ version = "2.3.0"
         let path = temp_file.path().to_path_buf();
 
         let parser = LockfileParser::new();
-        let versions = parser.parse_toml_lock(&path).unwrap();
+        let versions = parser.parse_toml_lock(&path).unwrap().versions;
 
         assert_eq!(versions.len(), 3);
         assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
@@ -471,7 +528,7 @@ description = "A high-level Python Web framework"
         let path = temp_file.path().to_path_buf();
 
         let parser = LockfileParser::new();
-        let versions = parser.parse_toml_lock(&path).unwrap();
+        let versions = parser.parse_toml_lock(&path).unwrap().versions;
 
         assert_eq!(versions.len(), 2);
         assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
@@ -496,7 +553,7 @@ version = "2.3.0"
         let path = temp_file.path().to_path_buf();
 
         let parser = LockfileParser::new();
-        let versions = parser.parse_toml_lock(&path).unwrap();
+        let versions = parser.parse_toml_lock(&path).unwrap().versions;
 
         assert_eq!(versions.len(), 2);
         assert_eq!(versions.get("click").unwrap().to_string(), "8.1.3");
@@ -517,7 +574,8 @@ version = "25.1.0"
 
         let versions = LockfileParser::new()
             .parse_toml_lock(temp_file.path())
-            .unwrap();
+            .unwrap()
+            .versions;
         assert_eq!(versions.get("attrs").unwrap().to_string(), "25.1.0");
     }
 
@@ -801,7 +859,8 @@ version = "2.1.0"
 
         let versions = LockfileParser::new()
             .parse_toml_lock(temp_file.path())
-            .unwrap();
+            .unwrap()
+            .versions;
         assert_eq!(versions.get("numpy").unwrap().to_string(), "1.26.4");
         // The project's own entry is not one of its dependencies.
         assert!(!versions.contains_key("myproject"));
@@ -834,7 +893,8 @@ version = "2.1.0"
 
         let versions = LockfileParser::new()
             .parse_toml_lock(temp_file.path())
-            .unwrap();
+            .unwrap()
+            .versions;
         // Highest-satisfying alone would report 2.1.0.
         assert_eq!(versions.get("numpy").unwrap().to_string(), "1.26.4");
     }
@@ -855,7 +915,8 @@ version = "1.24.3"
 
         let versions = LockfileParser::new()
             .parse_toml_lock(temp_file.path())
-            .unwrap();
+            .unwrap()
+            .versions;
         assert_eq!(versions.get("numpy").unwrap().to_string(), "1.26.4");
     }
 
@@ -875,7 +936,8 @@ version = "1.2.3"
 
         let versions = LockfileParser::new()
             .parse_toml_lock(temp_file.path())
-            .unwrap();
+            .unwrap()
+            .versions;
         assert!(!versions.contains_key("broken"));
         assert_eq!(versions.get("fine").unwrap().to_string(), "1.2.3");
     }
@@ -892,7 +954,8 @@ version = "4.12.2"
 
         let versions = LockfileParser::new()
             .parse_toml_lock(temp_file.path())
-            .unwrap();
+            .unwrap()
+            .versions;
         assert_eq!(
             versions
                 .get(&pep508::normalize_name("typing-extensions"))
@@ -922,7 +985,8 @@ version = "0.2.8"
 
         let versions = LockfileParser::new()
             .parse_toml_lock(temp_file.path())
-            .unwrap();
+            .unwrap()
+            .versions;
         assert_eq!(versions.get("zope-interface").unwrap().to_string(), "6.1");
         assert_eq!(
             versions.get("ruamel-yaml-clib").unwrap().to_string(),

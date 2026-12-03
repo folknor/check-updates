@@ -2,6 +2,7 @@ use check_updates_core::PackageInfo;
 use check_updates_core::fetch::{
     FetchClient, Registry, Release, classify_status, classify_transport, package_info,
 };
+use check_updates_core::types::{PackageId, Source};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
@@ -73,7 +74,18 @@ impl NpmClient {
     /// user-visible feature for bandwidth. Conditional requests need a cache
     /// store this workspace does not have; see
     /// `ccu/src/cratesio.rs::get_package`.
-    pub async fn get_package(&self, name: &str) -> std::result::Result<PackageInfo, FetchError> {
+    pub async fn get_package(
+        &self,
+        package: PackageId<Source, &str>,
+    ) -> std::result::Result<PackageInfo, FetchError> {
+        let name = package.name;
+        if package.source != Source::Npm {
+            return Err(FetchError::new(
+                name,
+                FetchErrorKind::UnsupportedRegistry,
+                "package source does not match this registry client",
+            ));
+        }
         let url = format!("{}/{}", self.base_url, encode_package_name(name));
 
         let response = self
@@ -173,10 +185,10 @@ impl NpmClient {
     /// Get multiple packages concurrently with progress callback and rate limiting
     pub async fn get_packages(
         &self,
-        names: &[String],
+        packages: &[PackageId<Source, String>],
         progress_callback: impl Fn(usize, usize) + Send + Sync + 'static,
     ) -> Vec<(String, std::result::Result<PackageInfo, FetchError>)> {
-        let total = names.len();
+        let total = packages.len();
         let progress_callback = Arc::new(progress_callback);
         let semaphore = Arc::new(Semaphore::new(Registry::Npm.concurrency()));
         // Completions arrive out of order under the semaphore, so
@@ -185,27 +197,33 @@ impl NpmClient {
 
         let mut tasks = Vec::new();
 
-        for name in names {
+        for package in packages {
             let client = self.clone();
-            let name = name.clone();
+            let package = package.clone();
             let semaphore = Arc::clone(&semaphore);
             let callback = Arc::clone(&progress_callback);
             let completed = Arc::clone(&completed);
 
             let task = tokio::spawn(async move {
                 let _permit = semaphore.acquire().await.expect("semaphore closed");
-                let result = client.get_package(&name).await;
+                let result = client
+                    .get_package(PackageId {
+                        source: package.source,
+                        name: &package.name,
+                    })
+                    .await;
                 callback(completed.fetch_add(1, Ordering::SeqCst) + 1, total);
-                (name, result)
+                (package.name, result)
             });
 
             tasks.push(task);
         }
 
-        // Zipping with `names` keeps the package name available even when the
+        // Zipping with the requests keeps the package name available even when the
         // task panicked (this used to be the literal "unknown").
         let mut results = Vec::new();
-        for (name, task) in names.iter().zip(tasks) {
+        for (package, task) in packages.iter().zip(tasks) {
+            let name = &package.name;
             match task.await {
                 Ok(result) => results.push(result),
                 Err(e) => results.push((
@@ -221,6 +239,16 @@ impl NpmClient {
 
         results
     }
+}
+
+/// The known public npm endpoints used by npm and Yarn.
+pub(crate) fn is_public_registry_host(url: &reqwest::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && matches!(
+            url.host_str(),
+            Some("registry.npmjs.org" | "registry.yarnpkg.com")
+        )
+        && url.port().is_none()
 }
 
 #[cfg(test)]
@@ -244,7 +272,13 @@ mod tests {
             .await;
         let client = NpmClient::new(false).with_base_url(&format!("{}/packages/", server.uri()));
 
-        let info = client.get_package("demo").await.unwrap();
+        let info = client
+            .get_package(PackageId {
+                source: Source::Npm,
+                name: "demo",
+            })
+            .await
+            .unwrap();
         assert_eq!(info.name, "demo");
         assert_eq!(info.latest.original, "1.5.0");
     }
@@ -260,7 +294,13 @@ mod tests {
             .await;
         let client = NpmClient::new(false).with_base_url(&format!("{}/packages", server.uri()));
 
-        let error = client.get_package("missing").await.unwrap_err();
+        let error = client
+            .get_package(PackageId {
+                source: Source::Npm,
+                name: "missing",
+            })
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::NotFound);
         assert_eq!(error.package, "missing");
         assert!(error.detail.contains("without credentials"));

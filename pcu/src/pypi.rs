@@ -3,6 +3,7 @@ use check_updates_core::PackageInfo;
 use check_updates_core::fetch::{
     FetchClient, Registry, Release, classify_status, classify_transport, package_info,
 };
+use check_updates_core::types::{PackageId, Source};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -65,7 +66,18 @@ impl PyPiClient {
     /// times, which is what `published_at` needs, and conditional requests
     /// would need a cache store this workspace does not have. See the note on
     /// `ccu/src/cratesio.rs::get_package`.
-    pub async fn get_package(&self, name: &str) -> std::result::Result<PackageInfo, FetchError> {
+    pub async fn get_package(
+        &self,
+        package: PackageId<Source, &str>,
+    ) -> std::result::Result<PackageInfo, FetchError> {
+        let name = package.name;
+        if package.source != Source::PyPi {
+            return Err(FetchError::new(
+                name,
+                FetchErrorKind::UnsupportedRegistry,
+                "package source does not match this registry client",
+            ));
+        }
         let url = format!("{}/{}/json", self.base_url, name);
 
         let response = self.client.get(name)?.get(&url).send().await.map_err(|e| {
@@ -141,10 +153,10 @@ impl PyPiClient {
     /// Fetch multiple packages concurrently
     pub async fn get_packages(
         &self,
-        names: &[String],
+        requests: &[PackageId<Source, String>],
         progress_callback: impl Fn(usize, usize) + Send + Sync + 'static,
     ) -> Result<GetPackagesResult> {
-        let total = names.len();
+        let total = requests.len();
         let progress_callback = Arc::new(progress_callback);
 
         // Limit concurrent requests to avoid overwhelming the server
@@ -155,9 +167,9 @@ impl PyPiClient {
 
         let mut tasks = Vec::new();
 
-        for name in names {
+        for package in requests {
             let client = self.clone();
-            let name = name.clone();
+            let package = package.clone();
             let callback = Arc::clone(&progress_callback);
             let semaphore = Arc::clone(&semaphore);
             let completed = Arc::clone(&completed);
@@ -166,24 +178,30 @@ impl PyPiClient {
                 // Acquire semaphore permit
                 let _permit = semaphore.acquire().await.expect("semaphore closed");
 
-                let result = client.get_package(&name).await;
+                let result = client
+                    .get_package(PackageId {
+                        source: package.source,
+                        name: &package.name,
+                    })
+                    .await;
 
                 // Call progress callback
                 callback(completed.fetch_add(1, Ordering::SeqCst) + 1, total);
 
-                (name, result)
+                (package.name, result)
             });
 
             tasks.push(task);
         }
 
-        // Wait for all tasks to complete. Zipping with `names` keeps the
+        // Wait for all tasks to complete. Zipping with the requests keeps the
         // package name available even when the task itself panicked
         // (this used to be recorded as the literal "unknown").
         let mut packages = HashMap::new();
         let mut failures: Vec<FetchError> = Vec::new();
 
-        for (name, task) in names.iter().zip(tasks) {
+        for (package, task) in requests.iter().zip(tasks) {
+            let name = &package.name;
             match task.await {
                 Ok((name, Ok(package_info))) => {
                     packages.insert(name, package_info);
@@ -246,7 +264,13 @@ mod tests {
             .await;
         let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi/", server.uri()));
 
-        let info = client.get_package("demo").await.unwrap();
+        let info = client
+            .get_package(PackageId {
+                source: Source::PyPi,
+                name: "demo",
+            })
+            .await
+            .unwrap();
         assert_eq!(info.name, "demo");
         assert_eq!(info.latest.original, "1.0.0");
     }
@@ -262,7 +286,13 @@ mod tests {
             .await;
         let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
 
-        let error = client.get_package("missing").await.unwrap_err();
+        let error = client
+            .get_package(PackageId {
+                source: Source::PyPi,
+                name: "missing",
+            })
+            .await
+            .unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::NotFound);
         assert_eq!(error.package, "missing");
     }
@@ -361,7 +391,13 @@ mod tests {
                 .await;
         }
         let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
-        let packages = vec!["demo".to_string(), "other".to_string()];
+        let packages = vec!["demo".to_string(), "other".to_string()]
+            .into_iter()
+            .map(|name| PackageId {
+                source: Source::PyPi,
+                name,
+            })
+            .collect::<Vec<_>>();
         let progress_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&progress_calls);
 
@@ -376,7 +412,7 @@ mod tests {
         assert!(results.failures.is_empty());
         assert_eq!(results.packages.len(), 2);
         for name in packages {
-            assert_eq!(results.packages[&name].latest.original, "1.0.0");
+            assert_eq!(results.packages[&name.name].latest.original, "1.0.0");
         }
         assert_eq!(progress_calls.load(Ordering::SeqCst), 2);
     }
@@ -394,12 +430,18 @@ mod tests {
 
         let stable = PyPiClient::new(false)
             .with_index_url(&url)
-            .get_package("demo")
+            .get_package(PackageId {
+                source: Source::PyPi,
+                name: "demo",
+            })
             .await
             .unwrap();
         let prerelease = PyPiClient::new(true)
             .with_index_url(&url)
-            .get_package("demo")
+            .get_package(PackageId {
+                source: Source::PyPi,
+                name: "demo",
+            })
             .await
             .unwrap();
 

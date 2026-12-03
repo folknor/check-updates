@@ -236,39 +236,21 @@ Reported by: installed, version-model.
 
 # Asking registries
 
-## BUG-053 - pcu looks up packages on PyPI that do not come from PyPI
+## BUG-053 - pcu cannot see index choices made outside the parsed files
 
-- `[tool.uv.sources]` is deliberately not read, on the grounds that there is nothing to compare. The
-  dependency is still read from `project.dependencies` and compared with PyPI's package of that name,
-  at the declared floor, writable by `-u`. The `editable` lock record is skipped as the root project,
-  so a workspace member looks never locked.
-- Poetry entries with `source`, `path` or `git` beside `version` are read for the version only.
-- `--index-url` and `--extra-index-url` are skipped, though they decide where every requirement in the
-  file comes from. Where an index is only supplementary, the hunter's answer is "cannot tell".
-
-Reporting "not checked" is already correct. `PyPiClient::with_index_url` exists and only a test calls
-it.
+Project files now gate PyPI lookups (uv sources, Poetry sources, pip index options, lock record sources), but
+pip settings outside the parsed files (`pip.conf`, `PIP_INDEX_URL`) and historical index choices that left no
+trace in metadata are still unseen, so such packages are compared with PyPI.
 
 Reported by: installed, manifests, registries.
 
-## BUG-054 - ncu looks up private packages on npmjs.org
+## BUG-054 - ncu cannot see registry choices made outside the project
 
-`registry=` and `@scope:registry=` in `.npmrc`, and the yarn and bun equivalents, are ignored, though
-the detector already reads `.npmrc`. `is_registry_tarball` accepts any host, so a version installed
-from a private registry is proof about the public package. Plain host equality would be wrong because
-mirrors are normal. **[external]** GitHub Packages does not use the `/-/` URL shape the comment says
-every registry uses.
+Project `.npmrc`, yarn, bun and pnpm selectors now gate npm lookups, and unverified tarballs are not public
+proof. User-level settings (`~/.npmrc`, environment), historical install flags, and package-level tarball
+metadata in pnpm and bun locks are still unseen. Global installs with no recorded origin still go to npmjs.org.
 
 Reported by: installed, manifests, registries.
-
-## BUG-055 - ccu does not recognise crates.io under other spellings
-
-`registry = "crates-io"` is reported as "not configured"; **[external]** Cargo accepts it for crates.io.
-A named registry pointing at `sparse+https://index.crates.io/` is a different identity, and
-`matches_lock_source` rejects the `registry+https://github.com/...` spelling, so the installed version is
-unknown.
-
-Reported by: installed, registries.
 
 ## BUG-059 - A newer pre-release of an installed pre-release is reported as up to date
 
@@ -293,13 +275,6 @@ Reported by: version-model, registries.
 ## BUG-064 - Alternative Cargo registries are queried one crate at a time with no progress
 
 The sparse client runs after the progress bar is cleared, so a project with many private crates looks frozen.
-
-Reported by: registries, orchestration.
-
-## BUG-065 - A ccu lookup failure can be attributed to the wrong registry alias
-
-Two aliases of one index share one lookup and the error carries whichever alias came first. A row under the other
-alias has `check_failed: true` and no matching error.
 
 Reported by: registries, orchestration.
 
@@ -431,13 +406,6 @@ Reported by: global, orchestration.
 
 # Global mode
 
-## BUG-085 - `ccu -g` compares private crates with crates.io and drops sparse installs
-
-`parse_crate_key` treats any `registry+` source as crates.io. If a public crate shares the name, ccu prints
-`cargo install NAME`, which installs the unrelated crate. `sparse+` installs match no branch and leave no row and no error.
-
-Reported by: version-model, registries, global, orchestration.
-
 ## BUG-094 - `ccu -g` can give one install another's status
 
 Git and path results are joined back by crate name. **[external]** Cargo can hold two installs of one name from different
@@ -498,4 +466,11 @@ Reported by: a wave fixer, while fixing path-install checks.
 `verdict.status` says `not_checked`.
 
 Reported by: a wave fixer, while marking npm linked installs not checked.
+
+## BUG-115 - ccu handles Cargo config `include` differently in global and project mode
+
+Global install-root discovery in `ccu/src/cargo_home.rs` follows config `include`, while project-mode registry
+discovery in `ccu/src/registry.rs` reports a config using `include` as unsupported. One of them is wrong.
+
+Reported by: a wave fixer, while unifying Cargo source identity.
 

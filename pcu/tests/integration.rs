@@ -133,6 +133,104 @@ fn test_json_conda_channel_dependency() {
     assert_eq!(errors[0]["kind"], "registry_unsupported");
 }
 
+#[test]
+fn skips_alternate_sources_before_fetch_or_write() {
+    let project = common::TempProject::new();
+    let requirements = "-r included.txt\n--extra-index-url https://private.example/simple\n";
+    let included = "included==1.0.0\n";
+    let manifest = r#"[project]
+name = "sample"
+version = "1.0.0"
+dependencies = ["uv-pkg==1.0.0", "member==1.0.0", "private-locked==1.0.0"]
+
+[tool.uv.sources]
+uv_pkg = { index = "private" }
+
+[[tool.uv.index]]
+name = "private"
+url = "https://private.example/simple"
+explicit = true
+
+"#;
+    project.create_file("requirements.txt", requirements);
+    project.create_file("included.txt", included);
+    project.create_file("pyproject.toml", manifest);
+    project.create_file(
+        "uv.lock",
+        r#"version = 1
+
+[[package]]
+name = "member"
+version = "1.0.0"
+source = { editable = "packages/member" }
+
+[[package]]
+name = "private-locked"
+version = "1.0.0"
+source = { registry = "https://private.example/simple" }
+"#,
+    );
+
+    let report = project_json(
+        Command::cargo_bin("pcu")
+            .unwrap()
+            .arg(project.path())
+            .arg("--update"),
+    );
+    assert_eq!(report["checks"], serde_json::json!([]));
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 4);
+    for name in ["included", "uv-pkg", "member", "private-locked"] {
+        assert!(
+            errors.iter().any(|error| {
+                error["package"] == name && error["kind"] == "registry_unsupported"
+            }),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.file_path("included.txt")).unwrap(),
+        included
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.file_path("pyproject.toml")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn skips_poetry_index_and_git_sources() {
+    let project = common::TempProject::new();
+    let manifest = r#"[project]
+name = "sample"
+version = "1.0.0"
+dependencies = ["poetry-pkg==1.0.0"]
+
+[tool.poetry.dependencies]
+poetry-pkg = { source = "private" }
+git-pkg = { version = "1.0.0", git = "https://git.example/git-pkg" }
+"#;
+    project.create_file("pyproject.toml", manifest);
+    let report = project_json(
+        Command::cargo_bin("pcu")
+            .unwrap()
+            .arg(project.path())
+            .arg("--update"),
+    );
+    assert_eq!(report["checks"], serde_json::json!([]));
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3);
+    assert!(
+        errors
+            .iter()
+            .all(|error| error["kind"] == "registry_unsupported")
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.file_path("pyproject.toml")).unwrap(),
+        manifest
+    );
+}
+
 #[tokio::test]
 async fn resolves_stubbed_release_and_writes_requirements() {
     use wiremock::matchers::{method, path};
@@ -158,7 +256,13 @@ async fn resolves_stubbed_release_and_writes_requirements() {
         .await;
 
     let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
-    let info = client.get_package(&dependency.name).await.unwrap();
+    let info = client
+        .get_package(check_updates_core::types::PackageId {
+            source: dependency.source.clone(),
+            name: &dependency.name,
+        })
+        .await
+        .unwrap();
     project.create_file("uv.lock", common::sample_uv_lock());
     let versions = LockfileParser::new()
         .find_and_parse(project.path())

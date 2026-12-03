@@ -26,6 +26,10 @@ impl GlobalTableRenderer {
             .iter()
             .filter(|c| matches!(c.package.origin, Origin::Registry))
             .collect();
+        let other_registry_checks: Vec<&GlobalCheck> = checks
+            .iter()
+            .filter(|c| matches!(c.package.origin, Origin::OtherRegistry))
+            .collect();
         let git_checks: Vec<&GlobalCheck> = checks
             .iter()
             .filter(|c| matches!(c.package.origin, Origin::Git { .. }))
@@ -40,6 +44,14 @@ impl GlobalTableRenderer {
         if !registry_checks.is_empty() {
             first_group = false;
             self.render_registry_group("crates.io:", &registry_checks);
+        }
+
+        if !other_registry_checks.is_empty() {
+            if !first_group {
+                println!();
+            }
+            first_group = false;
+            self.render_registry_group("alternate registries:", &other_registry_checks);
         }
 
         if !git_checks.is_empty() {
