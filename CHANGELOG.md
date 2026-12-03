@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **JSON:** every check carries `installed_status` (`locked`, `declared` or `unknown`) and, when unknown, `installed_unknown_reason`. `ncu --json` adds a top-level `warnings` array.
 
 ### Changed
+- `ccu -g` GitHub requests use the shared HTTP client, current tool version, and 30-second timeout.
 - Registry requests from `ccu`, `pcu`, and `ncu` identify the tool and its current version in the user agent.
 - `ncu` uses the same progress bar as `ccu` and `pcu`, so it now shows elapsed time and ETA.
 - `ncu` reads each dependency's installed version from its own workspace member's entry in the lock file, never from a copy installed for another member or range. When the lock file cannot prove a dependency's installed version, the row shows `?`, is compared against latest, is marked `[not updatable: installed unknown]`, and a warning says why.
@@ -21,7 +22,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `ncu` treats peer declarations as consumer constraints when reading locks, so a separate dev install cannot make the peer range look stale.
+- `ncu` reads registry aliases and peer suffixes in older pnpm lock files.
+- `ncu` reports malformed npm and Bun lock records and unsupported lock format versions as unreadable.
+- Project updates preserve ceiling-only constraints, exclusions and strict lower bounds.
+- Only `-uf` can raise a range's upper bound. Forced Python range rewrites retain the target's epoch.
+- Project updates report a blocker when a replacement would exclude its target, including prereleases. With `-uf`, project JSON reports the forced target and its blocker when one applies.
+- `ccu` strips build metadata from individual version literals when writing a requirement, preserving the rest of the constraint.
+- `ccu` treats sparse index responses 410 and 451 as absent crate entries.
+- `ncu` reports unpublished npm packages and describes 404s as responses to unauthenticated lookups.
+- `ncu` excludes deprecated npm releases from update targets.
+- `ncu` selects update targets from published npm releases regardless of the `latest` dist-tag.
+- `ncu -g` keeps usable package listings from failed npm commands and reports npm discovery errors on stderr.
+- `ccu -g` reports upstream commits when an installed GitHub revision and the remote have diverged.
+- `ccu -g` reports specific reasons for failed GitHub comparisons and marks path checks unknown when `git fetch` fails.
+- The `pcu` pipx fallback matches the exact normalized distribution name, so a similarly named dependency cannot supply the installed version.
+- `pcu` keeps each Python series' copy of pip user packages and sorts Python series numerically in global discovery and tables.
 - `pcu` reports missing pins and unreadable Python locks as unknown installed versions and blocks writes for those dependencies. Project-local uv resolution settings also block the declared floor when no lock is found.
+- `pcu` ignores unrecognized uv Python listing rows and requires an explicit download row before reporting the latest release.
+- `pcu` reports Python releases as unknown for PyPy and other interpreters that cannot be verified as CPython.
 - Project JSON from all three tools includes `installed_unknown_kind` alongside the human-readable reason when an installed version is unknown.
 - `ncu` reports dependency lines from the correct top-level section, including inline entries in `package.json`.
 - `pcu` locates Conda environment dependencies inside the dependency list, even when a channel has the same name.

@@ -1,4 +1,4 @@
-use crate::global::{GlobalCheck, Origin};
+use crate::global::{GlobalCheck, Origin, python_series_key};
 use crate::uv_python::UvPythonCheck;
 use check_updates_core::output::render_global_versions;
 use colored::Colorize;
@@ -26,7 +26,7 @@ impl GlobalTableRenderer {
         // Group ALL checks by source (not just those with updates)
         let mut uv_checks: Vec<&GlobalCheck> = Vec::new();
         let mut pipx_checks: Vec<&GlobalCheck> = Vec::new();
-        let mut pip_by_python: BTreeMap<String, Vec<&GlobalCheck>> = BTreeMap::new();
+        let mut pip_by_python = BTreeMap::new();
 
         for check in checks {
             match &check.package.origin {
@@ -34,8 +34,8 @@ impl GlobalTableRenderer {
                 Origin::Pipx => pipx_checks.push(check),
                 Origin::PipUser { python_version } => {
                     pip_by_python
-                        .entry(python_version.clone())
-                        .or_default()
+                        .entry(python_series_key(python_version))
+                        .or_insert_with(Vec::new)
                         .push(check);
                 }
             }
@@ -62,7 +62,7 @@ impl GlobalTableRenderer {
         }
 
         // Render pip --user grouped by Python version
-        for (py_version, pip_checks) in &pip_by_python {
+        for ((_, py_version), pip_checks) in &pip_by_python {
             if !first_group {
                 println!();
             }
@@ -98,7 +98,7 @@ impl UvPythonTableRenderer {
         }
 
         // Filter to only versions with updates
-        let updates: Vec<&UvPythonCheck> = checks.iter().filter(|c| c.has_update).collect();
+        let mut updates: Vec<&UvPythonCheck> = checks.iter().filter(|c| c.has_update).collect();
 
         println!("uv-managed Python installations:");
 
@@ -121,10 +121,9 @@ impl UvPythonTableRenderer {
             .unwrap_or(0);
 
         // Print rows sorted by series
-        let mut sorted = updates.clone();
-        sorted.sort_by(|a, b| a.series.cmp(&b.series));
+        updates.sort_by_key(|check| (check.installed_version.major, check.installed_version.minor));
 
-        for check in sorted {
+        for check in updates {
             let severity_str = if self.show_colors {
                 if check.is_patch_update() {
                     "patch".green().to_string()

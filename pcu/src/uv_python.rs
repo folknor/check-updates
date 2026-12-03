@@ -95,6 +95,58 @@ pub struct UvPythonInfo {
     pub implementation: String,
 }
 
+// Rows with unrecognised status are excluded before release data is built.
+#[derive(Debug)]
+pub(crate) enum UvPythonRow {
+    Installed(UvPythonInfo),
+    Downloadable(Version),
+}
+
+type PythonSeries = (u64, u64);
+
+fn series_of(version: &Version) -> PythonSeries {
+    (version.major, version.minor)
+}
+
+/// CPython release data from a listing with at least one explicit download row.
+pub(crate) struct PythonReleases {
+    latest_by_series: HashMap<PythonSeries, Version>,
+}
+
+impl PythonReleases {
+    pub(crate) fn from_listing(rows: &[UvPythonRow]) -> Result<Self, UvPythonError> {
+        if !rows
+            .iter()
+            .any(|row| matches!(row, UvPythonRow::Downloadable(_)))
+        {
+            return Err(UvPythonError::NoDownloadBaseline);
+        }
+
+        let mut latest_by_series = HashMap::new();
+        for row in rows {
+            let version = match row {
+                UvPythonRow::Installed(info) => &info.version,
+                UvPythonRow::Downloadable(version) => version,
+            };
+            let latest = latest_by_series
+                .entry(series_of(version))
+                .or_insert_with(|| version.clone());
+            if version > &*latest {
+                *latest = version.clone();
+            }
+        }
+        Ok(Self { latest_by_series })
+    }
+
+    pub(crate) fn latest_in_series(&self, version: &Version) -> Option<&Version> {
+        self.latest_by_series.get(&series_of(version))
+    }
+
+    pub(crate) fn latest_overall(&self) -> Option<&Version> {
+        self.latest_by_series.values().max()
+    }
+}
+
 /// Does this column look like an interpreter path rather than a status marker?
 fn is_path_like(s: &str) -> bool {
     s.starts_with('/') || s.starts_with('~') || s.contains(std::path::MAIN_SEPARATOR)
@@ -172,90 +224,51 @@ impl UvPythonDiscovery {
         Self {}
     }
 
-    /// Parse `uv python list` output to find installed Python versions
-    pub(crate) fn parse_uv_python_list(&self, output: &str) -> Result<Vec<UvPythonInfo>> {
+    /// Parse recognised CPython rows from `uv python list`.
+    pub(crate) fn parse_uv_python_list(&self, output: &str) -> Vec<UvPythonRow> {
         let mut versions = Vec::new();
 
         for line in output.lines() {
-            let line = line.trim();
-            if line.is_empty() {
+            let Some((full_name, details)) = line.trim().split_once(char::is_whitespace) else {
+                continue;
+            };
+
+            // Skip other implementations and free-threaded variants.
+            let Some(name) = full_name.strip_prefix("cpython-") else {
+                continue;
+            };
+            if name.contains("+freethreaded") {
                 continue;
             }
-
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.is_empty() {
+            let Some(version) = name
+                .split('-')
+                .next()
+                .and_then(|v| Version::from_str(v).ok())
+            else {
                 continue;
-            }
+            };
 
-            let full_name = parts[0];
-
-            // Installed rows carry an interpreter path; download rows carry the
-            // "<download available>" marker instead.
-            let is_installed = !line.contains("<download available>")
-                && parts.get(1).is_some_and(|p| is_path_like(p));
-
-            // Parse: "cpython-3.11.5-linux-x86_64-gnu"
-            let name_parts: Vec<&str> = full_name.split('-').collect();
-            if name_parts.len() < 2 {
-                continue;
-            }
-
-            let implementation = name_parts[0]; // "cpython", "pypy", etc.
-            let version_str = name_parts[1]; // "3.11.5"
-
-            // Skip freethreaded variants for simplicity
-            if full_name.contains("+freethreaded") {
-                continue;
-            }
-
-            // Skip non-cpython for now (can extend later)
-            if implementation != "cpython" {
-                continue;
-            }
-
-            if let Ok(version) = Version::from_str(version_str) {
-                // Only treat the second column as a path when it looks like one.
-                // Taking `parts[1]` unconditionally stored whatever uv happened
-                // to print there (a marker, a `->` arrow) in a field that is
-                // serialised into the JSON envelope.
-                let path = if is_installed {
-                    parts
-                        .get(1)
-                        .filter(|p| is_path_like(p))
-                        .map(|p| PathBuf::from(*p))
-                } else {
-                    None
-                };
-                let is_uv_managed = path.as_deref().is_some_and(path_is_uv_managed);
-
-                versions.push(UvPythonInfo {
+            if details.trim() == "<download available>" {
+                versions.push(UvPythonRow::Downloadable(version));
+            } else if let Some(path) = details
+                .split_whitespace()
+                .next()
+                .filter(|p| is_path_like(p))
+            {
+                let path = PathBuf::from(path);
+                let is_uv_managed = path_is_uv_managed(&path);
+                versions.push(UvPythonRow::Installed(UvPythonInfo {
                     full_name: full_name.to_string(),
                     version,
-                    path,
-                    is_installed,
+                    path: Some(path),
+                    is_installed: true,
                     is_uv_managed,
-                    implementation: implementation.to_string(),
-                });
+                    implementation: "cpython".to_string(),
+                }));
             }
         }
 
-        Ok(versions)
-    }
-
-    /// Build latest available versions per series from uv python list output
-    fn latest_versions_from_uv_list(
-        &self,
-        all_versions: &[UvPythonInfo],
-    ) -> HashMap<String, Version> {
-        let mut latest: HashMap<String, Version> = HashMap::new();
-        for info in all_versions {
-            let series = format!("{}.{}", info.version.major, info.version.minor);
-            let entry = latest.entry(series).or_insert_with(|| info.version.clone());
-            if info.version > *entry {
-                *entry = info.version.clone();
-            }
-        }
-        latest
+        versions
     }
 
     /// Build the per-series checks from an already parsed listing.
@@ -264,26 +277,18 @@ impl UvPythonDiscovery {
     /// testable from a fixture without running `uv`.
     fn checks_from_versions(
         &self,
-        all_versions: Vec<UvPythonInfo>,
+        all_versions: Vec<UvPythonRow>,
     ) -> std::result::Result<Vec<UvPythonCheck>, UvPythonError> {
-        // The "latest available" baseline is only meaningful if the listing
-        // actually contains not-yet-installed builds. uv includes those by
-        // default, but `--only-installed`, `UV_PYTHON_DOWNLOADS=never` and
-        // `--offline` all suppress them - and then latest always equals
-        // installed and every Python silently reports as up to date. Refuse to
-        // report rather than emit that false negative.
-        if !all_versions.iter().any(|v| !v.is_installed) {
-            return Err(UvPythonError::NoDownloadBaseline);
-        }
+        let releases = PythonReleases::from_listing(&all_versions)?;
 
-        let latest_versions = self.latest_versions_from_uv_list(&all_versions);
-
-        // Pick the *newest* installed build per series, not the first row uv
-        // happened to print. Where two builds share a version, prefer the
-        // uv-managed one so the reported path and name describe uv's copy.
-        let mut best_installed: HashMap<String, UvPythonInfo> = HashMap::new();
-        for python in all_versions.into_iter().filter(|v| v.is_installed) {
-            let series = format!("{}.{}", python.version.major, python.version.minor);
+        // Pick the newest installed build per series and prefer the uv-managed
+        // copy when two builds share a version.
+        let mut best_installed: HashMap<PythonSeries, UvPythonInfo> = HashMap::new();
+        for row in all_versions {
+            let UvPythonRow::Installed(python) = row else {
+                continue;
+            };
+            let series = series_of(&python.version);
             match best_installed.get(&series) {
                 Some(existing)
                     if existing.version > python.version
@@ -297,9 +302,9 @@ impl UvPythonDiscovery {
         let mut checks: Vec<UvPythonCheck> = best_installed
             .into_iter()
             .filter_map(|(series, python)| {
-                let latest = latest_versions.get(&series)?;
+                let latest = releases.latest_in_series(&python.version)?;
                 Some(UvPythonCheck {
-                    series: series.clone(),
+                    series: format!("{}.{}", series.0, series.1),
                     installed_version: python.version.clone(),
                     latest_version: latest.clone(),
                     has_update: latest > &python.version,
@@ -318,7 +323,7 @@ impl UvPythonDiscovery {
     /// longer reported as "no Pythons found".
     pub async fn discover_and_check(&self) -> Result<Vec<UvPythonCheck>> {
         let stdout = uv_python_list()?;
-        let all_versions = self.parse_uv_python_list(stdout)?;
+        let all_versions = self.parse_uv_python_list(stdout);
         Ok(self.checks_from_versions(all_versions)?)
     }
 }
@@ -372,23 +377,24 @@ mod tests {
 cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
 cpython-3.13.0-linux-x86_64-gnu     <download available>
 "#;
-        let versions = discovery.parse_uv_python_list(output).unwrap();
+        let versions = discovery.parse_uv_python_list(output);
 
-        // Should have 3 versions total (2 installed, 1 download available)
-        assert_eq!(versions.len(), 3);
-
-        assert_eq!(versions[0].version.to_string(), "3.11.5");
-        assert_eq!(versions[0].implementation, "cpython");
-        assert!(versions[0].is_installed);
-        assert!(versions[0].path.is_some());
-
-        assert_eq!(versions[1].version.to_string(), "3.12.2");
-        assert!(versions[1].is_installed);
-        assert!(versions[1].path.is_some());
-
-        assert_eq!(versions[2].version.to_string(), "3.13.0");
-        assert!(!versions[2].is_installed);
-        assert!(versions[2].path.is_none());
+        let [
+            UvPythonRow::Installed(first),
+            UvPythonRow::Installed(second),
+            UvPythonRow::Downloadable(download),
+        ] = versions.as_slice()
+        else {
+            panic!("expected two installed rows and one download");
+        };
+        assert_eq!(first.version.to_string(), "3.11.5");
+        assert_eq!(first.implementation, "cpython");
+        assert!(first.is_installed);
+        assert!(first.path.is_some());
+        assert_eq!(second.version.to_string(), "3.12.2");
+        assert!(second.is_installed);
+        assert!(second.path.is_some());
+        assert_eq!(download.to_string(), "3.13.0");
     }
 
     #[test]
@@ -397,11 +403,14 @@ cpython-3.13.0-linux-x86_64-gnu     <download available>
         let output = r#"cpython-3.13.0+freethreaded-linux-x86_64-gnu     /path/to/python
 cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
 "#;
-        let versions = discovery.parse_uv_python_list(output).unwrap();
+        let versions = discovery.parse_uv_python_list(output);
 
         // Should only have 1 version (freethreaded skipped)
         assert_eq!(versions.len(), 1);
-        assert_eq!(versions[0].version.to_string(), "3.12.2");
+        let UvPythonRow::Installed(info) = &versions[0] else {
+            panic!("expected an installed row");
+        };
+        assert_eq!(info.version.to_string(), "3.12.2");
     }
 
     #[test]
@@ -410,12 +419,14 @@ cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
         let output = r#"pypy-3.10.14-linux-x86_64-gnu     /path/to/pypy
 cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
 "#;
-        let versions = discovery.parse_uv_python_list(output).unwrap();
+        let versions = discovery.parse_uv_python_list(output);
 
         // Should only have cpython version
         assert_eq!(versions.len(), 1);
-        assert_eq!(versions[0].implementation, "cpython");
-        assert_eq!(versions[0].version.to_string(), "3.12.2");
+        let UvPythonRow::Installed(info) = &versions[0] else {
+            panic!("expected an installed row");
+        };
+        assert_eq!(info.version.to_string(), "3.12.2");
     }
 
     /// A listing with two installed builds in one series, ascending, plus a
@@ -425,7 +436,7 @@ cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
     #[test]
     fn reports_newest_installed_in_series_not_first_row() {
         let discovery = UvPythonDiscovery::new();
-        let versions = discovery.parse_uv_python_list(ASCENDING_LISTING).unwrap();
+        let versions = discovery.parse_uv_python_list(ASCENDING_LISTING);
         let checks = discovery.checks_from_versions(versions).unwrap();
 
         assert_eq!(checks.len(), 1);
@@ -437,7 +448,7 @@ cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
     fn system_interpreter_is_not_reported_as_uv_managed() {
         let discovery = UvPythonDiscovery::new();
         let output = "cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\ncpython-3.12.12-linux-x86_64-gnu    <download available>\n";
-        let versions = discovery.parse_uv_python_list(output).unwrap();
+        let versions = discovery.parse_uv_python_list(output);
         let checks = discovery.checks_from_versions(versions).unwrap();
 
         assert_eq!(checks.len(), 1);
@@ -452,35 +463,30 @@ cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
     #[test]
     fn uv_managed_path_is_recognised() {
         let discovery = UvPythonDiscovery::new();
-        let versions = discovery.parse_uv_python_list(ASCENDING_LISTING).unwrap();
-        assert!(
-            versions
-                .iter()
-                .filter(|v| v.is_installed)
-                .all(|v| v.is_uv_managed)
-        );
+        let versions = discovery.parse_uv_python_list(ASCENDING_LISTING);
+        assert!(versions.iter().all(|row| match row {
+            UvPythonRow::Installed(info) => info.is_uv_managed,
+            UvPythonRow::Downloadable(_) => true,
+        }));
     }
 
     #[test]
     fn listing_without_download_rows_is_an_error_not_up_to_date() {
         let discovery = UvPythonDiscovery::new();
-        let output = "cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\n";
-        let versions = discovery.parse_uv_python_list(output).unwrap();
+        let output = "cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\ncpython-3.12.99-linux-x86_64-gnu    some-marker\n";
+        let versions = discovery.parse_uv_python_list(output);
         let err = discovery.checks_from_versions(versions).unwrap_err();
         assert!(matches!(err, UvPythonError::NoDownloadBaseline));
     }
 
     #[test]
-    fn non_path_second_column_is_not_stored_as_a_path() {
+    fn unrecognised_rows_do_not_influence_latest() {
         let discovery = UvPythonDiscovery::new();
-        let output = "cpython-3.13.0-linux-x86_64-gnu    <download available>\ncpython-3.12.2-linux-x86_64-gnu    some-marker\n";
-        let versions = discovery.parse_uv_python_list(output).unwrap();
-        let marker_row = versions
-            .iter()
-            .find(|v| v.version.to_string() == "3.12.2")
-            .unwrap();
-        assert!(marker_row.path.is_none());
-        assert!(!marker_row.is_installed);
+        let output = "cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\ncpython-3.12.4-linux-x86_64-gnu    <download available>\ncpython-3.12.99-linux-x86_64-gnu    some-marker\n";
+        let versions = discovery.parse_uv_python_list(output);
+        let checks = discovery.checks_from_versions(versions).unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].latest_version.to_string(), "3.12.4");
     }
 
     #[test]

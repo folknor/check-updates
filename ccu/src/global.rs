@@ -1,5 +1,8 @@
 use anyhow::Result;
 use check_updates_core::Version;
+use check_updates_core::fetch::{
+    FetchClient, FetchError, FetchErrorKind, classify_status, classify_transport,
+};
 use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -162,14 +165,21 @@ pub async fn check_git_updates<F>(
 where
     F: Fn(usize) + Send + Sync + 'static,
 {
+    check_git_updates_with_failures(packages, progress).await.0
+}
+
+/// Check GitHub installs and retain classified failures for error reporting.
+pub async fn check_git_updates_with_failures<F>(
+    packages: &[GlobalPackage],
+    progress: F,
+) -> (HashMap<String, Verdict>, Vec<FetchError>)
+where
+    F: Fn(usize) + Send + Sync + 'static,
+{
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let client = reqwest::Client::builder()
-        .user_agent("cargo-check-updates/0.1.0")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = FetchClient::github();
 
     let semaphore = Arc::new(tokio::sync::Semaphore::new(GIT_CHECK_CONCURRENCY));
     let done = Arc::new(AtomicUsize::new(0));
@@ -194,33 +204,42 @@ where
             let _permit = semaphore.acquire().await;
 
             let status = match (installed_hash, parse_github_url(&url)) {
-                (None, _) => Verdict::NotChecked {
+                (None, _) => Ok(Verdict::NotChecked {
                     reason: "installed commit unavailable",
-                },
-                (_, None) => Verdict::NotChecked {
+                }),
+                (_, None) => Ok(Verdict::NotChecked {
                     reason: "unsupported git remote",
-                },
+                }),
                 (Some(hash), Some((owner, repo))) => {
-                    check_github_repo(&client, &owner, &repo, &hash)
-                        .await
-                        .unwrap_or_else(|| Verdict::unknown("GitHub comparison failed"))
+                    let url = format!(
+                        "https://api.github.com/repos/{owner}/{repo}/compare/{hash}...HEAD"
+                    );
+                    check_github_repo(&client, &name, &url, &hash).await
                 }
             };
 
-            // Arc<F> is not itself callable; deref to F.
             (*progress)(done.fetch_add(1, Ordering::Relaxed) + 1);
             (name, status)
         });
     }
 
     let mut results = HashMap::new();
+    let mut failures = Vec::new();
     while let Some(joined) = tasks.join_next().await {
         if let Ok((name, status)) = joined {
-            results.insert(name, status);
+            let verdict = match status {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    let verdict = github_failure_verdict(error.kind);
+                    failures.push(error);
+                    verdict
+                }
+            };
+            results.insert(name, verdict);
         }
     }
 
-    results
+    (results, failures)
 }
 
 /// Extract owner/repo from a GitHub URL
@@ -259,52 +278,100 @@ fn parse_github_url(url: &str) -> Option<(String, String)> {
     Some((owner.to_string(), repo.to_string()))
 }
 
-/// Query GitHub API to check if a commit is behind HEAD
-///
-/// `None` means indeterminate: transport error, non-success status (404 for a
-/// private or renamed repo, 403/429 for the unauthenticated rate limit), or a
-/// response we could not parse. Callers must not read that as "up to date".
+fn github_failure_verdict(kind: FetchErrorKind) -> Verdict {
+    // Verdict stores a static reason. The batch also retains the typed error
+    // and its details for callers that build a separate error list.
+    Verdict::unknown(match kind {
+        FetchErrorKind::NotFound => "GitHub repository or comparison ref unavailable (404)",
+        FetchErrorKind::RateLimited => "GitHub API rate limit exceeded",
+        FetchErrorKind::ServerError => "GitHub API server error",
+        FetchErrorKind::HttpStatus => "GitHub comparison returned an HTTP error",
+        FetchErrorKind::Timeout => "GitHub comparison timed out",
+        FetchErrorKind::Network => "GitHub comparison network or HTTP client failure",
+        FetchErrorKind::Parse => "invalid GitHub comparison response",
+        _ => "GitHub comparison failed",
+    })
+}
+
 async fn check_github_repo(
-    client: &reqwest::Client,
-    owner: &str,
-    repo: &str,
+    client: &FetchClient,
+    package: &str,
+    url: &str,
     installed_hash: &str,
-) -> Option<Verdict> {
-    // Use the compare API: compare installed_hash...HEAD
-    let url =
-        format!("https://api.github.com/repos/{owner}/{repo}/compare/{installed_hash}...HEAD");
+) -> Result<Verdict, FetchError> {
+    let transport_error = |error: reqwest::Error| {
+        FetchError::new(
+            package,
+            classify_transport(&error),
+            format!("GitHub comparison: {}", error.without_url()),
+        )
+    };
+    let response = client
+        .get(package)?
+        .get(url)
+        .send()
+        .await
+        .map_err(transport_error)?;
 
-    let response = client.get(&url).send().await.ok()?;
-
-    if !response.status().is_success() {
-        return None;
+    let status = response.status();
+    if !status.is_success() {
+        let mut kind = classify_status(status, &[reqwest::StatusCode::NOT_FOUND]);
+        if status == reqwest::StatusCode::FORBIDDEN {
+            let headers = response.headers();
+            let limit_header = headers.contains_key(reqwest::header::RETRY_AFTER)
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|remaining| remaining.as_bytes() == b"0");
+            if limit_header
+                || response
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|body| body.get("message")?.as_str().map(str::to_ascii_lowercase))
+                    .is_some_and(|message| message.contains("rate limit"))
+            {
+                kind = FetchErrorKind::RateLimited;
+            }
+        }
+        return Err(FetchError::new(
+            package,
+            kind,
+            format!("GitHub comparison returned HTTP {status}"),
+        ));
     }
 
-    let json: serde_json::Value = response.json().await.ok()?;
+    let json = response.json().await.map_err(transport_error)?;
+    github_comparison_verdict(&json, installed_hash).ok_or_else(|| {
+        FetchError::new(
+            package,
+            FetchErrorKind::Parse,
+            "Missing or inconsistent GitHub comparison status or ahead_by count",
+        )
+    })
+}
 
+fn github_comparison_verdict(json: &serde_json::Value, installed_hash: &str) -> Option<Verdict> {
     let status = json.get("status")?.as_str()?;
-    // The compare is `base...head` = `installed_hash...HEAD`, so GitHub's
-    // `ahead_by` counts the commits HEAD has that the *installed* hash lacks.
-    // Named from the base's point of view that is exactly how far behind the
-    // installed version is, which is why it lands in `commits_behind`. The two
-    // names invert each other only because they are measured from opposite
-    // ends; `behind_by` here would be commits the installed hash has that
-    // upstream does not, which is not what we report.
+    // For installed_hash...HEAD, ahead_by counts commits only upstream has.
     let ahead_by = json.get("ahead_by")?.as_u64()?;
 
-    if status == "ahead" && ahead_by > 0 {
-        // Get the latest commit hash from the compare response
-        let latest_hash = json
-            .pointer("/commits")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.last())
-            .and_then(|c| c.get("sha"))
-            .and_then(|s| s.as_str())
-            .map(str::to_string);
-
-        Some(Verdict::source(ahead_by, latest_hash, false))
-    } else {
-        Some(Verdict::source(0, Some(installed_hash.to_string()), false))
+    match (status, ahead_by) {
+        ("ahead" | "diverged", 1..) => {
+            // GitHub documents that the last commit in the unpaginated
+            // comparison is the newest, including when it caps the list.
+            let latest_hash = json
+                .get("commits")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|commits| commits.last())
+                .and_then(|commit| commit.get("sha"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|sha| !sha.is_empty())
+                .map(str::to_string);
+            Some(Verdict::source(ahead_by, latest_hash, false))
+        }
+        ("identical", 0) => Some(Verdict::source(0, Some(installed_hash.to_string()), false)),
+        ("behind", 0) => Some(Verdict::source(0, None, false)),
+        _ => None,
     }
 }
 
@@ -389,7 +456,16 @@ fn check_local_git_repo(path: &std::path::Path) -> Verdict {
         return Verdict::unknown("git status failed");
     };
 
-    let _ = git_fetch_command().current_dir(path).output();
+    if !git_fetch_command()
+        .current_dir(path)
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return Verdict::Unknown {
+            reason: "git fetch failed",
+            dirty: Some(dirty),
+        };
+    }
 
     let commits_behind = Command::new("git")
         .args(["rev-list", "--count", "HEAD..@{upstream}"])
@@ -605,6 +681,82 @@ mod tests {
                 binaries: vec!["local".to_string()],
             },
             verdict,
+        }
+    }
+
+    #[test]
+    fn diverged_github_comparison_reports_upstream_commits() {
+        let head = "bb8254426dc8cf8e3a46f281865ce6e3c7c81c6d";
+        let response = serde_json::json!({
+            "status": "diverged",
+            "ahead_by": 729,
+            "behind_by": 59,
+            "commits": [{"sha": head}],
+        });
+        let verdict = github_comparison_verdict(&response, "installed").unwrap();
+        assert!(matches!(
+            verdict,
+            Verdict::SourceDrift { commits_behind: 729, latest_hash: Some(hash), .. }
+                if hash == head
+        ));
+    }
+
+    #[tokio::test]
+    async fn github_failures_keep_their_kind_and_serialize_as_unknown() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let client = FetchClient::github();
+        let cases = [
+            (
+                ResponseTemplate::new(404),
+                FetchErrorKind::NotFound,
+                "GitHub repository or comparison ref unavailable (404)",
+            ),
+            (
+                ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"),
+                FetchErrorKind::RateLimited,
+                "GitHub API rate limit exceeded",
+            ),
+            (
+                ResponseTemplate::new(403),
+                FetchErrorKind::HttpStatus,
+                "GitHub comparison returned an HTTP error",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "unrecognized",
+                    "ahead_by": 0,
+                })),
+                FetchErrorKind::Parse,
+                "invalid GitHub comparison response",
+            ),
+        ];
+
+        for (index, (response, kind, reason)) in cases.into_iter().enumerate() {
+            let endpoint = format!("/compare/{index}");
+            Mock::given(path(endpoint.as_str()))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let url = format!("{}{endpoint}", server.uri());
+            let error = check_github_repo(&client, "example", &url, "installed")
+                .await
+                .unwrap_err();
+            assert_eq!(error.package, "example");
+            assert_eq!(error.kind, kind);
+
+            let mut check = path_check(github_failure_verdict(error.kind));
+            check.package.origin = Origin::Git {
+                git_url: "https://github.com/owner/repo".to_string(),
+                git_hash: Some("installed".to_string()),
+            };
+            let json = serde_json::to_value(check).unwrap();
+            assert_eq!(json["verdict"]["status"], "unknown");
+            assert_eq!(json["verdict"]["reason"], reason);
+            assert!(json["commits_behind"].is_null());
+            assert!(json["latest_hash"].is_null());
         }
     }
 

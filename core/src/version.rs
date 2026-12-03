@@ -1,3 +1,4 @@
+use crate::types::UpdateMode;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
@@ -697,6 +698,44 @@ pub enum VersionSpec {
     Any,
 }
 
+/// Requirement syntax used by a project writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequirementSyntax {
+    Cargo,
+    Npm,
+    Python,
+}
+
+/// A replacement requirement validated against its target before rendering.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct WritableSpec {
+    spec: VersionSpec,
+    #[serde(skip)]
+    target: String,
+    #[serde(skip)]
+    requirement: String,
+    #[serde(skip)]
+    syntax: RequirementSyntax,
+}
+
+impl WritableSpec {
+    pub(crate) fn targets(&self, version: &Version) -> bool {
+        self.target == version.original
+    }
+
+    /// Get the validated text for a writer using this syntax.
+    pub fn requirement(&self, syntax: RequirementSyntax) -> Option<&str> {
+        (self.syntax == syntax).then_some(self.requirement.as_str())
+    }
+}
+
+impl fmt::Display for WritableSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.spec, f)
+    }
+}
+
 /// Parse a `*`-bearing specifier into a [`VersionSpec::Wildcard`].
 ///
 /// Returns `None` when the text left of the `*` is not a numeric prefix - a
@@ -775,6 +814,9 @@ fn with_long_precision(v: &Version, precision: usize, keep_suffix: bool) -> Vers
         ""
     };
     rendered.original = format!("{epoch}{release_text}{suffix}");
+    rendered.major = release.first().copied().unwrap_or_default();
+    rendered.minor = release.get(1).copied().unwrap_or_default();
+    rendered.patch = release.get(2).copied().unwrap_or_default();
     rendered.release = release;
     rendered
 }
@@ -1079,51 +1121,139 @@ impl VersionSpec {
         }
     }
 
-    /// Serialize to Cargo.toml requirement syntax.
-    /// Cargo conventions: bare version = caret, `=` for exact pin, `~` for tilde, etc.
-    pub fn to_cargo_string(&self) -> Option<String> {
-        match self {
-            VersionSpec::Caret(v) => Some(v.to_string()), // bare = caret in Cargo
-            VersionSpec::Tilde(v) => Some(format!("~{v}")),
-            VersionSpec::Pinned(v) => Some(format!("={v}")), // Cargo uses single =
-            VersionSpec::Minimum(v) => Some(format!(">={v}")),
-            VersionSpec::Maximum(v) => Some(format!("<={v}")),
-            VersionSpec::GreaterThan(v) => Some(format!(">{v}")),
-            VersionSpec::LessThan(v) => Some(format!("<{v}")),
-            VersionSpec::Range { min, max } => Some(format!(">={min}, <{max}")),
-            VersionSpec::Wildcard { prefix, .. } => Some(format!("{prefix}.*")),
-            VersionSpec::NotEqual(v) => Some(format!("!={v}")),
-            VersionSpec::Compatible(v) => Some(v.to_string()), // not a Cargo concept, treat as bare
-            VersionSpec::Complex(s) => Some(s.clone()),
-            VersionSpec::Any => Some("*".to_string()),
-        }
-    }
-
-    /// Returns true if this spec can be safely rewritten by an updater
+    /// Returns true if this constraint has a form that can carry a new floor.
     pub fn is_rewritable(&self) -> bool {
-        !matches!(self, VersionSpec::Complex(_) | VersionSpec::Any)
+        matches!(
+            self,
+            Self::Pinned(_)
+                | Self::Minimum(_)
+                | Self::Range { .. }
+                | Self::Caret(_)
+                | Self::Tilde(_)
+                | Self::Compatible(_)
+                | Self::Wildcard { .. }
+        )
     }
 
-    /// Create a new version spec with updated version but same constraint type
-    pub fn with_version(&self, new_version: &Version) -> VersionSpec {
-        match self {
+    /// Construct a replacement that admits the requested target in the writer's syntax.
+    pub fn rewrite(
+        &self,
+        target: &Version,
+        mode: UpdateMode,
+        syntax: RequirementSyntax,
+    ) -> Option<WritableSpec> {
+        let cargo = syntax == RequirementSyntax::Cargo;
+        let normalized_target;
+        let candidate_target = if cargo {
+            normalized_target = without_build(target);
+            &normalized_target
+        } else {
+            target
+        };
+        let spec = self.rewrite_candidate(candidate_target, mode, cargo)?;
+        if !spec.satisfies(candidate_target) {
+            return None;
+        }
+
+        if let Self::Range { max, .. } = &spec {
+            // PEP 440 exclusive final bounds exclude prereleases of that release.
+            // Use distinct release tuples for semver bounds, whose partial
+            // comparators and prerelease ordering differ from the shared model.
+            let release_order = compare_release(&target.release, &max.release);
+            let admits_target = match syntax {
+                RequirementSyntax::Python => {
+                    !(target.epoch == max.epoch
+                        && release_order.is_eq()
+                        && target.is_prerelease()
+                        && !max.is_prerelease())
+                }
+                RequirementSyntax::Cargo | RequirementSyntax::Npm => {
+                    release_order.is_lt()
+                        || (release_order.is_eq()
+                            && max.release.len() == 3
+                            && has_semver_prerelease(target)
+                            && !has_semver_prerelease(max))
+                }
+            };
+            if !admits_target {
+                return None;
+            }
+        }
+
+        let base = spec.base_version()?;
+        if syntax != RequirementSyntax::Python {
+            if matches!(spec, Self::Compatible(_))
+                || !is_semver_literal(base)
+                || matches!(spec, Self::Wildcard { .. } if base.release.len() > 2)
+                || matches!(&spec, Self::Range { max, .. } if !is_semver_literal(max))
+            {
+                return None;
+            }
+            // Cargo and npm require an explicit prerelease comparator for
+            // this release tuple. A wildcard or truncated floor cannot opt in.
+            if has_semver_prerelease(target)
+                && (!has_semver_prerelease(base) || base.release != target.release)
+            {
+                return None;
+            }
+        } else if (matches!(spec, Self::Wildcard { .. }) && target.is_prerelease())
+            || (matches!(
+                spec,
+                Self::Minimum(_) | Self::Compatible(_) | Self::Range { .. }
+            ) && (base.local.is_some()
+                || matches!(&spec, Self::Range { max, .. } if max.local.is_some())))
+            || matches!(&spec, Self::Compatible(v) if v.release.len() < 2)
+        {
+            return None;
+        }
+
+        let requirement = match (&spec, syntax) {
+            (Self::Caret(v), RequirementSyntax::Cargo) => v.to_string(),
+            (Self::Pinned(v), RequirementSyntax::Cargo) => format!("={v}"),
+            (Self::Pinned(v), RequirementSyntax::Npm) => v.to_string(),
+            (Self::Range { min, max }, RequirementSyntax::Cargo) => format!(">={min}, <{max}"),
+            (Self::Range { min, max }, RequirementSyntax::Npm) => format!(">={min} <{max}"),
+            (Self::Wildcard { prefix, .. }, RequirementSyntax::Cargo | RequirementSyntax::Npm) => {
+                format!("{prefix}.*")
+            }
+            _ => spec.to_string(),
+        };
+        Some(WritableSpec {
+            spec,
+            target: target.original.clone(),
+            requirement,
+            syntax,
+        })
+    }
+
+    fn rewrite_candidate(
+        &self,
+        new_version: &Version,
+        mode: UpdateMode,
+        strip_build: bool,
+    ) -> Option<VersionSpec> {
+        Some(match self {
             VersionSpec::Pinned(_) => VersionSpec::Pinned(new_version.clone()),
             VersionSpec::Minimum(_) => VersionSpec::Minimum(new_version.clone()),
-            VersionSpec::Maximum(_) => VersionSpec::Maximum(new_version.clone()),
-            VersionSpec::GreaterThan(_) => VersionSpec::GreaterThan(new_version.clone()),
-            VersionSpec::LessThan(_) => VersionSpec::LessThan(new_version.clone()),
             VersionSpec::Range { max, .. } => {
-                // If new min would exceed max, update max to next major
-                if new_version >= max {
-                    VersionSpec::Range {
-                        min: new_version.clone(),
-                        max: Version::new(new_version.major + 1, 0, 0),
-                    }
+                let mut max = if strip_build {
+                    without_build(max)
                 } else {
-                    VersionSpec::Range {
-                        min: new_version.clone(),
-                        max: max.clone(),
+                    max.clone()
+                };
+                if new_version >= &max {
+                    if mode != UpdateMode::Latest {
+                        return None;
                     }
+                    max = Version::new(new_version.major.checked_add(1)?, 0, 0);
+                    max.epoch = new_version.epoch;
+                    if max.epoch != 0 {
+                        max.original = format!("{}!{}", max.epoch, max.original);
+                    }
+                }
+                VersionSpec::Range {
+                    min: new_version.clone(),
+                    max,
                 }
             }
             VersionSpec::Caret(_) => VersionSpec::Caret(new_version.clone()),
@@ -1149,21 +1279,63 @@ impl VersionSpec {
                 // "1.*" -> "2.*", "1.2.*" -> "1.3.*", "1.24.0.*" -> "1.26.0.*".
                 // Capping at two segments widened the user's declared precision.
                 let precision = prefix.split('.').count();
-                let base = if precision > 3 {
-                    with_long_precision(new_version, precision, false)
-                } else {
-                    with_precision(new_version, precision)
-                };
+                let base = with_long_precision(new_version, precision, false);
                 VersionSpec::Wildcard {
                     prefix: base.original.clone(),
                     base,
                 }
             }
-            VersionSpec::NotEqual(_) => VersionSpec::NotEqual(new_version.clone()),
-            VersionSpec::Complex(s) => VersionSpec::Complex(s.clone()),
-            VersionSpec::Any => VersionSpec::Any,
-        }
+            // Moving an exclusion or an upper bound changes what is
+            // forbidden. Moving a strict lower bound excludes the target.
+            _ => return None,
+        })
     }
+}
+
+fn without_build(version: &Version) -> Version {
+    let mut version = version.clone();
+    if let Some(index) = version.original.find('+') {
+        version.original.truncate(index);
+        version.local = None;
+    }
+    version
+}
+
+fn has_semver_prerelease(version: &Version) -> bool {
+    let public = version.original.split('+').next().unwrap_or_default();
+    !split_release(public).1.is_empty()
+}
+
+fn is_semver_literal(version: &Version) -> bool {
+    if version.epoch != 0 || version.release.len() > 3 {
+        return false;
+    }
+    let (public, build) = version
+        .original
+        .split_once('+')
+        .map_or((version.original.as_str(), None), |(public, build)| {
+            (public, Some(build))
+        });
+    let valid_identifiers = |text: &str, prerelease: bool| {
+        text.split('.').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !(prerelease
+                    && part.len() > 1
+                    && part.starts_with('0')
+                    && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    let (release, suffix) = split_release(public);
+    release
+        .split('.')
+        .all(|part| part.len() == 1 || !part.starts_with('0'))
+        && (suffix.is_empty()
+            || (version.release.len() == 3
+                && suffix
+                    .strip_prefix('-')
+                    .is_some_and(|pre| valid_identifiers(pre, true))))
+        && build.is_none_or(|build| valid_identifiers(build, false))
 }
 
 impl fmt::Display for VersionSpec {
@@ -1196,6 +1368,109 @@ impl Serialize for VersionSpec {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrites_leave_one_sided_ceilings_exclusions_and_strict_floors_alone() {
+        let cases = [
+            ("!=8.0.0", "8.1.3"),
+            ("<3.0", "2.1.4"),
+            (">1.0", "1.0.5"),
+            ("<=2.0", "1.9.3"),
+        ];
+        for (declared, target) in cases {
+            let spec = VersionSpec::parse(declared).unwrap();
+            let target = target.parse().unwrap();
+            for syntax in [
+                RequirementSyntax::Cargo,
+                RequirementSyntax::Npm,
+                RequirementSyntax::Python,
+            ] {
+                for mode in [UpdateMode::Patch, UpdateMode::Minor, UpdateMode::Latest] {
+                    assert!(spec.rewrite(&target, mode, syntax).is_none(), "{declared}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn patch_and_minor_keep_the_ceiling_and_forced_rewrites_keep_the_epoch() {
+        let spec = VersionSpec::parse(">=1!2.0,<1!2.2").unwrap();
+        let target = "1!2.3.0".parse().unwrap();
+        for mode in [UpdateMode::Patch, UpdateMode::Minor] {
+            assert!(
+                spec.rewrite(&target, mode, RequirementSyntax::Python)
+                    .is_none()
+            );
+        }
+        let forced = spec
+            .rewrite(&target, UpdateMode::Latest, RequirementSyntax::Python)
+            .unwrap();
+        assert_eq!(
+            forced.requirement(RequirementSyntax::Python),
+            Some(">=1!2.3.0,<1!3.0.0")
+        );
+        assert!(forced.spec.satisfies(&target));
+    }
+
+    #[test]
+    fn unsuitable_prerelease_rewrites_are_refused() {
+        let cases = [
+            ("~=1.4", "2.0rc1", RequirementSyntax::Python),
+            (">=1.0,<1.5", "1.5.0rc1", RequirementSyntax::Python),
+            ("~1.4", "2.0.1-rc.1", RequirementSyntax::Cargo),
+            ("1.*", "2.0.1-rc.1", RequirementSyntax::Npm),
+        ];
+        for (declared, target, syntax) in cases {
+            let spec = VersionSpec::parse(declared).unwrap();
+            let target = target.parse().unwrap();
+            assert!(
+                spec.rewrite(&target, UpdateMode::Latest, syntax).is_none(),
+                "{declared}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_strips_build_metadata_from_each_literal_and_keeps_the_cap() {
+        let spec = VersionSpec::parse(">=0.16,<0.18").unwrap();
+        let target = "0.17.0+1.8.1".parse().unwrap();
+        let writable = spec
+            .rewrite(&target, UpdateMode::Minor, RequirementSyntax::Cargo)
+            .unwrap();
+        assert_eq!(
+            writable.requirement(RequirementSyntax::Cargo),
+            Some(">=0.17.0, <0.18")
+        );
+        assert_eq!(writable.requirement(RequirementSyntax::Npm), None);
+    }
+
+    #[test]
+    fn npm_uses_npm_spelling_for_pins_ranges_and_wildcards() {
+        let cases = [
+            ("4.18.0", "4.18.2", "4.18.2"),
+            (">=1.0.0,<2.0.0", "1.1.0", ">=1.1.0 <2.0.0"),
+            ("1.2.*", "1.3.0", "1.3.*"),
+            ("^1.2.2", "1.2.3", "^1.2.3"),
+            ("~1.2.2", "1.2.3", "~1.2.3"),
+        ];
+        for (declared, target, expected) in cases {
+            let spec = VersionSpec::parse(declared).unwrap();
+            let target = target.parse().unwrap();
+            let writable = spec
+                .rewrite(&target, UpdateMode::Patch, RequirementSyntax::Npm)
+                .unwrap();
+            assert_eq!(writable.requirement(RequirementSyntax::Npm), Some(expected));
+        }
+        let target = Version::new(1, 3, 0);
+        for declared in ["~=1.2.3", "*", "^1 || ^2"] {
+            let spec = VersionSpec::parse(declared)
+                .unwrap_or_else(|_| VersionSpec::Complex(declared.into()));
+            assert!(
+                spec.rewrite(&target, UpdateMode::Latest, RequirementSyntax::Npm)
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn test_parse_version() {
@@ -1494,7 +1769,8 @@ mod tests {
         let bump = |spec: &str, to: &str| {
             VersionSpec::parse(spec)
                 .unwrap()
-                .with_version(&Version::from_str(to).unwrap())
+                .rewrite_candidate(&Version::from_str(to).unwrap(), UpdateMode::Latest, false)
+                .unwrap()
                 .to_string()
         };
 
@@ -1514,7 +1790,13 @@ mod tests {
         let spec = VersionSpec::parse("~=1.4").unwrap();
         assert!(spec.satisfies(&Version::from_str("1.9.0").unwrap()));
 
-        let rewritten = spec.with_version(&Version::from_str("2.0.0").unwrap());
+        let rewritten = spec
+            .rewrite_candidate(
+                &Version::from_str("2.0.0").unwrap(),
+                UpdateMode::Latest,
+                false,
+            )
+            .unwrap();
         assert!(
             rewritten.satisfies(&Version::from_str("2.9.0").unwrap()),
             "rewriting ~=1.4 must not start locking the minor"
@@ -1555,7 +1837,10 @@ mod tests {
             ("==1.2.3.4.5.*", "==2!3.4.5.0.0.*"),
         ];
         for (spec, expected) in cases {
-            let rewritten = VersionSpec::parse(spec).unwrap().with_version(&candidate);
+            let rewritten = VersionSpec::parse(spec)
+                .unwrap()
+                .rewrite_candidate(&candidate, UpdateMode::Latest, false)
+                .unwrap();
             assert_eq!(rewritten.to_string(), expected);
             assert_eq!(VersionSpec::parse(expected).unwrap(), rewritten);
         }

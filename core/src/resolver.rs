@@ -1,5 +1,7 @@
-use crate::types::{Dependency, DependencyCheck, Installed, PackageInfo, UpdateSeverity};
-use crate::version::{Version, VersionSpec};
+use crate::types::{
+    Dependency, DependencyCheck, Installed, PackageInfo, UpdateMode, UpdateSeverity,
+};
+use crate::version::{RequirementSyntax, Version, VersionSpec};
 
 /// Resolves dependencies and determines what updates are available
 pub struct DependencyResolver;
@@ -15,6 +17,7 @@ impl DependencyResolver {
         dependency: &Dependency,
         package_info: &PackageInfo,
         installed: &Installed,
+        syntax: RequirementSyntax,
     ) -> DependencyCheck {
         let latest = package_info.latest.clone();
 
@@ -29,14 +32,29 @@ impl DependencyResolver {
         // when resolution is unknown (see `Installed`).
         let current = installed.current(&dependency.version_spec);
 
-        let (target, target_spec) =
-            self.calculate_target(&dependency.version_spec, &in_range, &latest, current);
+        let target = match current {
+            Some(current) => in_range
+                .as_ref()
+                .filter(|version| *version > current)
+                .or_else(|| (&latest > current).then_some(&latest))
+                .cloned(),
+            None => Some(latest.clone()),
+        };
+        let target_spec = current.and(target.as_ref()).and_then(|target| {
+            dependency
+                .version_spec
+                .rewrite(target, UpdateMode::Patch, syntax)
+        });
 
         // Calculate severity based on current → target
         let severity = Self::calculate_severity(current, target.as_ref());
 
         // Calculate force spec (to absolute latest)
-        let force_spec = self.calculate_force_spec(&dependency.version_spec, &latest, current);
+        let force_spec = current.filter(|current| &latest > *current).and_then(|_| {
+            dependency
+                .version_spec
+                .rewrite(&latest, UpdateMode::Latest, syntax)
+        });
 
         // Look up registry-published dates for the three versions a consumer
         // might care about. Missing entries stay as None so the JSON stays
@@ -64,63 +82,6 @@ impl DependencyResolver {
             // case is `DependencyCheck::unchecked`, which the CLIs build
             // when no `PackageInfo` ever arrived for a dependency.
             check_failed: false,
-        }
-    }
-
-    /// Calculate the target version and spec for display
-    fn calculate_target(
-        &self,
-        current_spec: &VersionSpec,
-        in_range: &Option<Version>,
-        latest: &Version,
-        current: Option<&Version>,
-    ) -> (Option<Version>, Option<VersionSpec>) {
-        let current = match current {
-            Some(c) => c,
-            // No current version (no lockfile, no base_version for Complex specs).
-            // Still report latest as target so the dependency shows up in review,
-            // but with no spec (can't determine severity or offer a rewrite).
-            None => return (Some(latest.clone()), None),
-        };
-
-        // Check if in_range is an update
-        if let Some(ir) = in_range
-            && ir > current
-        {
-            let spec = if current_spec.is_rewritable() {
-                Some(current_spec.with_version(ir))
-            } else {
-                None
-            };
-            return (Some(ir.clone()), spec);
-        }
-
-        // No in-range update, check if latest is an update
-        if latest > current {
-            let spec = if current_spec.is_rewritable() {
-                Some(current_spec.with_version(latest))
-            } else {
-                None
-            };
-            return (Some(latest.clone()), spec);
-        }
-
-        (None, None)
-    }
-
-    /// Calculate force spec (to absolute latest)
-    fn calculate_force_spec(
-        &self,
-        current_spec: &VersionSpec,
-        latest: &Version,
-        current: Option<&Version>,
-    ) -> Option<VersionSpec> {
-        let current = current?;
-
-        if latest > current && current_spec.is_rewritable() {
-            Some(current_spec.with_version(latest))
-        } else {
-            None
         }
     }
 
@@ -265,13 +226,50 @@ mod tests {
     }
 
     #[test]
+    fn a_minor_target_past_the_cap_requires_force() {
+        let resolver = DependencyResolver::new();
+        let dep = create_test_dependency("pandas", ">=2.0,<2.2");
+        let info = create_package_info("pandas", &["2.1.4", "2.3.0"]);
+        let installed = Installed::Locked("2.1.4".parse().unwrap());
+        let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
+
+        assert_eq!(check.target, Some("2.3.0".parse().unwrap()));
+        assert_eq!(check.severity, Some(UpdateSeverity::Minor));
+        assert!(!check.will_update(UpdateMode::Minor));
+        assert!(check.will_update(UpdateMode::Latest));
+        assert_eq!(check.update_blocker(), None);
+    }
+
+    #[test]
+    fn an_excluded_prerelease_has_a_no_writable_target_blocker() {
+        let resolver = DependencyResolver::new();
+        let dep = create_test_dependency("foo", ">=1.0,<1.5");
+        let info = create_package_info("foo", &["1.4.0", "1.5.0rc1"]);
+        let installed = Installed::Locked(Version::new(1, 4, 0));
+        let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
+
+        assert_eq!(check.target, Some("1.5.0rc1".parse().unwrap()));
+        assert!(!check.will_update(UpdateMode::Minor));
+        assert!(!check.will_update(UpdateMode::Latest));
+        assert_eq!(
+            check.update_blocker(),
+            Some(crate::types::UpdateBlocker::NoWritableTarget)
+        );
+    }
+
+    #[test]
     fn test_in_range_update() {
         let resolver = DependencyResolver::new();
         let dep = create_test_dependency("requests", ">=2.28.0,<3.0.0");
         let pkg_info = create_package_info("requests", &["2.28.0", "2.32.3", "3.1.0"]);
 
         let installed = Version::from_str("2.28.0").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
+        let result = resolver.resolve(
+            &dep,
+            &pkg_info,
+            &Installed::Locked(installed),
+            RequirementSyntax::Python,
+        );
 
         // Target should be 2.32.3 (in-range update)
         assert!(result.target.is_some());
@@ -290,7 +288,12 @@ mod tests {
 
         // Installed at latest in-range (2.3.3)
         let installed = Version::from_str("2.3.3").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
+        let result = resolver.resolve(
+            &dep,
+            &pkg_info,
+            &Installed::Locked(installed),
+            RequirementSyntax::Python,
+        );
 
         // Target should be 3.0.0 (no in-range update, so force)
         assert!(result.target.is_some());
@@ -310,13 +313,18 @@ mod tests {
         let dep = create_test_dependency("numpy", "==1.24.*");
         let pkg_info = create_package_info("numpy", &["1.24.0", "1.24.4", "1.26.0"]);
 
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::without_lock(Ok(())));
+        let result = resolver.resolve(
+            &dep,
+            &pkg_info,
+            &Installed::without_lock(Ok(())),
+            RequirementSyntax::Python,
+        );
 
         assert_eq!(result.in_range.as_ref().unwrap().to_string(), "1.24.4");
         assert_eq!(result.target.as_ref().unwrap().to_string(), "1.24.4");
         assert_eq!(result.severity, Some(UpdateSeverity::Patch));
         assert_eq!(result.target_spec.as_ref().unwrap().to_string(), "==1.24.*");
-        assert!(result.will_update(false, false));
+        assert!(result.will_update(UpdateMode::Patch));
     }
 
     // An unbounded floor is satisfied by every version ever published, so
@@ -331,11 +339,16 @@ mod tests {
         let pkg_info = create_package_info("requests", &["2.28.0", "2.32.3", "3.1.0"]);
 
         let installed = Version::from_str("2.28.0").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
+        let result = resolver.resolve(
+            &dep,
+            &pkg_info,
+            &Installed::Locked(installed),
+            RequirementSyntax::Python,
+        );
 
         assert_eq!(result.in_range.as_ref().unwrap().to_string(), "2.32.3");
         assert_eq!(result.severity, Some(UpdateSeverity::Minor));
-        assert!(result.will_update(true, false));
+        assert!(result.will_update(UpdateMode::Minor));
 
         // The major release is still reachable, and still visible.
         assert!(result.has_newer_available());
@@ -352,7 +365,12 @@ mod tests {
         let pkg_info = create_package_info("serde", &["1.0.9", "2.1.0", "2.4.2", "3.0.0"]);
 
         let installed = Version::from_str("2.1.0").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
+        let result = resolver.resolve(
+            &dep,
+            &pkg_info,
+            &Installed::Locked(installed),
+            RequirementSyntax::Python,
+        );
 
         assert_eq!(result.in_range.as_ref().unwrap().to_string(), "2.4.2");
     }
@@ -407,11 +425,16 @@ mod tests {
         let pkg_info = create_package_info("flask", &["1.2.0-rc1", "1.2.0"]);
 
         let installed = Version::from_str("1.2.0-rc1").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
+        let result = resolver.resolve(
+            &dep,
+            &pkg_info,
+            &Installed::Locked(installed),
+            RequirementSyntax::Python,
+        );
 
         assert_eq!(result.target.as_ref().unwrap().to_string(), "1.2.0");
         assert_eq!(result.severity, Some(UpdateSeverity::Patch));
-        assert!(result.will_update(false, false));
+        assert!(result.will_update(UpdateMode::Patch));
     }
 
     // Unknown resolution must never hide a release: with `^3.0.0` declared and
@@ -426,11 +449,11 @@ mod tests {
         let unknown = Installed::Unknown(crate::installed::UnknownReason::Redirected(
             "override not modelled".to_string(),
         ));
-        let result = resolver.resolve(&dep, &pkg_info, &unknown);
+        let result = resolver.resolve(&dep, &pkg_info, &unknown, RequirementSyntax::Python);
 
         assert_eq!(result.target.as_ref().unwrap().to_string(), "3.0.0");
         assert_eq!(result.severity, None);
-        assert!(!result.will_update(true, true));
+        assert!(!result.will_update(UpdateMode::Latest));
     }
 
     #[test]
@@ -440,7 +463,12 @@ mod tests {
         let pkg_info = create_package_info("flask", &["2.0.0", "2.3.3"]);
 
         let installed = Version::from_str("2.3.3").unwrap();
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::Locked(installed));
+        let result = resolver.resolve(
+            &dep,
+            &pkg_info,
+            &Installed::Locked(installed),
+            RequirementSyntax::Python,
+        );
 
         // No update needed
         assert!(result.target.is_none());

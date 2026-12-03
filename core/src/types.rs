@@ -1,5 +1,5 @@
 pub use crate::installed::Installed;
-use crate::version::{Version, VersionSpec};
+use crate::version::{Version, VersionSpec, WritableSpec};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -85,16 +85,27 @@ pub enum UpdateSeverity {
     Patch,
 }
 
-/// Why `-u` cannot write a row, whatever flags the user passes.
-///
-/// This is deliberately *not* the same question as "did the severity filter
-/// exclude this row". A major update under plain `-u` is withheld on purpose
-/// and `-uf` will write it; the variants here survive `--force`, because the
-/// obstacle is the declaration itself, not the policy. `resolution-principles`
-/// rule 3 requires such a row to be shown and to say so - dropping it, or
-/// rendering it identically to a row `-uf` would happily write, is the failure
-/// mode: the user is told nothing is available when in fact something is, and
-/// the reason it cannot be written is invisible.
+/// Update policy selected by the command-line flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMode {
+    Patch,
+    Minor,
+    Latest,
+}
+
+impl UpdateMode {
+    pub fn from_flags(minor: bool, force: bool) -> Self {
+        if force {
+            Self::Latest
+        } else if minor {
+            Self::Minor
+        } else {
+            Self::Patch
+        }
+    }
+}
+
+/// Why a reported target has no writable replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateBlocker {
@@ -141,7 +152,7 @@ impl UpdateBlocker {
                 "the declaration pins no version, so there is nothing for -u to rewrite"
             }
             UpdateBlocker::NoWritableTarget => {
-                "no target could be expressed in this declaration's own syntax, so -u leaves it alone even with --force"
+                "the target could not be expressed in this declaration's own syntax, so the update leaves it alone"
             }
             UpdateBlocker::UnknownInstalled => {
                 "the installed version could not be read from the lock file, so the row is compared against latest and -u leaves it alone; reinstall to refresh the lock file"
@@ -170,12 +181,13 @@ pub struct DependencyCheck {
     pub latest: Version,
     /// The target version for display (in_range if available, else latest)
     pub target: Option<Version>,
-    /// The VersionSpec to write when updating to target
-    pub target_spec: Option<VersionSpec>,
+    /// The validated replacement that admits `target` under the patch and
+    /// minor policies (which keep a range's upper bound)
+    pub target_spec: Option<WritableSpec>,
     /// The severity of the update (based on installed -> target)
     pub severity: Option<UpdateSeverity>,
-    /// The VersionSpec to write when force updating to latest
-    pub force_spec: Option<VersionSpec>,
+    /// The validated replacement that admits `latest` under `--force`
+    pub force_spec: Option<WritableSpec>,
     /// ISO-8601 publish date of the installed version (registry data).
     ///
     /// Omitted from the report when absent; the omission is implemented by the
@@ -317,52 +329,44 @@ impl DependencyCheck {
         self.target.is_some()
     }
 
-    /// Check whether an update run with the given severity filter will actually
-    /// rewrite this dependency. Mirrors the filtering in each crate's `FileUpdater`,
-    /// so callers can display exactly what gets written.
-    ///
-    /// - `include_minor`: false = patch only, true = patch + minor
-    /// - `force`: true = all severities, written at the absolute latest version
-    pub fn will_update(&self, include_minor: bool, force: bool) -> bool {
-        let spec = if force {
-            self.force_spec.as_ref()
-        } else {
-            match self.severity {
-                Some(UpdateSeverity::Patch) => self.target_spec.as_ref(),
-                Some(UpdateSeverity::Minor) if include_minor => self.target_spec.as_ref(),
-                _ => None,
-            }
-        };
-
-        spec.is_some_and(VersionSpec::is_rewritable)
-    }
-
-    /// Why `-u` cannot write this row at all, or `None` when some combination
-    /// of flags would write it.
-    ///
-    /// Defined as "not writable under the most permissive flags": if
-    /// `will_update(true, true)` is false, no lesser mode can be true, so the
-    /// row is unactionable and the user is owed a reason. A row the severity
-    /// filter merely excluded returns `None` here and stays in the existing
-    /// "skipped, run -uf" count, which is a different and recoverable thing.
-    ///
-    /// Computed, not stored: `DependencyCheck` is built in several places and
-    /// a blocker is a function of the spec and the resolved specs the check
-    /// already carries, so there is nothing a field could record that this
-    /// cannot derive.
-    pub fn update_blocker(&self) -> Option<UpdateBlocker> {
-        // A failed check is not a blocked update: nothing was withheld from
-        // it, because nothing was resolved for it in the first place. It must
-        // not land in the "cannot be written even with --force" count, which
-        // the user is told to act on.
+    /// Select the validated replacement for this update policy.
+    pub fn writable_spec(&self, mode: UpdateMode) -> Option<&WritableSpec> {
         if self.check_failed {
             return None;
         }
+        match (mode, self.severity) {
+            (UpdateMode::Latest, _) => self
+                .force_spec
+                .as_ref()
+                .filter(|spec| spec.targets(&self.latest)),
+            (_, Some(UpdateSeverity::Patch)) | (UpdateMode::Minor, Some(UpdateSeverity::Minor)) => {
+                let target = self.target.as_ref()?;
+                self.target_spec
+                    .as_ref()
+                    .filter(|spec| spec.targets(target))
+            }
+            _ => None,
+        }
+    }
 
-        // A row with no update to offer has nothing to be blocked about: "up
-        // to date" is already an honest answer, and flagging it would bury the
-        // rows that do show a target `-u` will silently refuse to write.
-        if !self.has_update() || self.will_update(true, true) {
+    /// Whether this policy selects a validated replacement.
+    pub fn will_update(&self, mode: UpdateMode) -> bool {
+        self.writable_spec(mode).is_some()
+    }
+
+    /// Explain why the displayed target has no writable replacement.
+    ///
+    /// A force-only rewrite of the same target is a policy restriction,
+    /// because the declaration can express that target under `--force`.
+    pub fn update_blocker(&self) -> Option<UpdateBlocker> {
+        let target = self.target.as_ref()?;
+        if self.check_failed
+            || self
+                .target_spec
+                .as_ref()
+                .is_some_and(|spec| spec.targets(target))
+            || (target.original == self.latest.original && self.will_update(UpdateMode::Latest))
+        {
             return None;
         }
 
@@ -377,7 +381,7 @@ impl DependencyCheck {
         })
     }
 
-    /// True when at least one flag combination would rewrite this dependency.
+    /// Whether the displayed target has no rewrite blocker.
     pub fn is_actionable(&self) -> bool {
         self.update_blocker().is_none()
     }
@@ -402,6 +406,7 @@ impl DependencyCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::RequirementSyntax;
 
     fn check(severity: UpdateSeverity) -> DependencyCheck {
         let target = Version::new(7, 0, 0);
@@ -420,9 +425,17 @@ mod tests {
             in_range: None,
             latest: target.clone(),
             target: Some(target.clone()),
-            target_spec: Some(VersionSpec::Caret(target.clone())),
+            target_spec: VersionSpec::Caret(target.clone()).rewrite(
+                &target,
+                UpdateMode::Patch,
+                RequirementSyntax::Cargo,
+            ),
             severity: Some(severity),
-            force_spec: Some(VersionSpec::Caret(target)),
+            force_spec: VersionSpec::Caret(target.clone()).rewrite(
+                &target,
+                UpdateMode::Latest,
+                RequirementSyntax::Cargo,
+            ),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -431,24 +444,44 @@ mod tests {
     }
 
     #[test]
+    fn force_takes_precedence_over_minor() {
+        assert_eq!(UpdateMode::from_flags(false, false), UpdateMode::Patch);
+        assert_eq!(UpdateMode::from_flags(true, false), UpdateMode::Minor);
+        assert_eq!(UpdateMode::from_flags(false, true), UpdateMode::Latest);
+        assert_eq!(UpdateMode::from_flags(true, true), UpdateMode::Latest);
+    }
+
+    #[test]
+    fn a_replacement_for_another_target_is_not_writable() {
+        let mut check = check(UpdateSeverity::Patch);
+        check.target = Some(Version::new(7, 0, 1));
+        assert!(!check.will_update(UpdateMode::Patch));
+        assert_eq!(
+            check.update_blocker(),
+            Some(UpdateBlocker::NoWritableTarget)
+        );
+        assert!(check.will_update(UpdateMode::Latest));
+    }
+
+    #[test]
     fn major_update_is_skipped_unless_forced() {
         let major = check(UpdateSeverity::Major);
-        assert!(!major.will_update(false, false));
-        assert!(!major.will_update(true, false));
-        assert!(major.will_update(false, true));
+        assert!(!major.will_update(UpdateMode::Patch));
+        assert!(!major.will_update(UpdateMode::Minor));
+        assert!(major.will_update(UpdateMode::Latest));
     }
 
     #[test]
     fn minor_update_needs_include_minor() {
         let minor = check(UpdateSeverity::Minor);
-        assert!(!minor.will_update(false, false));
-        assert!(minor.will_update(true, false));
+        assert!(!minor.will_update(UpdateMode::Patch));
+        assert!(minor.will_update(UpdateMode::Minor));
     }
 
     #[test]
     fn patch_update_always_applies() {
         let patch = check(UpdateSeverity::Patch);
-        assert!(patch.will_update(false, false));
+        assert!(patch.will_update(UpdateMode::Patch));
     }
 
     /// The distinction the whole entry is about: a major update is withheld by
@@ -457,7 +490,7 @@ mod tests {
     #[test]
     fn severity_filtering_is_not_a_blocker() {
         let major = check(UpdateSeverity::Major);
-        assert!(!major.will_update(false, false));
+        assert!(!major.will_update(UpdateMode::Patch));
         assert_eq!(major.update_blocker(), None);
         assert!(major.is_actionable());
     }
@@ -471,7 +504,7 @@ mod tests {
 
         assert!(complex.has_update(), "the row still shows a target");
         assert!(
-            !complex.will_update(true, true),
+            !complex.will_update(UpdateMode::Latest),
             "and -uf will not write it"
         );
         assert_eq!(
@@ -484,8 +517,8 @@ mod tests {
     fn unconstrained_spec_is_its_own_reason() {
         let mut any = check(UpdateSeverity::Patch);
         any.dependency.version_spec = VersionSpec::Any;
-        any.target_spec = Some(VersionSpec::Any);
-        any.force_spec = Some(VersionSpec::Any);
+        any.target_spec = None;
+        any.force_spec = None;
 
         assert_eq!(any.update_blocker(), Some(UpdateBlocker::UnconstrainedSpec));
     }
@@ -551,7 +584,7 @@ mod tests {
 
         assert!(failed.check_failed);
         assert!(!failed.has_update());
-        assert!(!failed.will_update(true, true));
+        assert!(!failed.will_update(UpdateMode::Latest));
         assert_eq!(failed.update_blocker(), None, "not a blocked update");
         assert!(!failed.has_newer_available());
         assert_eq!(failed.reported_latest(), None, "no registry answer to give");
@@ -614,7 +647,8 @@ mod tests {
     #[test]
     fn unrewritable_spec_never_updates() {
         let mut major = check(UpdateSeverity::Major);
-        major.force_spec = Some(VersionSpec::Any);
-        assert!(!major.will_update(true, true));
+        major.force_spec =
+            VersionSpec::Any.rewrite(&major.latest, UpdateMode::Latest, RequirementSyntax::Cargo);
+        assert!(!major.will_update(UpdateMode::Latest));
     }
 }

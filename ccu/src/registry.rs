@@ -536,7 +536,16 @@ impl SparseClient {
             ));
         }
         if !status.is_success() {
-            let kind = classify_status(status, &[StatusCode::NOT_FOUND]);
+            // Cargo's sparse protocol uses all three statuses for absent crate
+            // entries. A failure to read config.json is a registry failure.
+            let kind = classify_status(
+                status,
+                &[
+                    StatusCode::NOT_FOUND,
+                    StatusCode::GONE,
+                    StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                ],
+            );
             return RegistryCheck::Failed(FetchError::new(
                 name,
                 kind,
@@ -565,6 +574,49 @@ impl SparseClient {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn sparse_absence_statuses_apply_only_to_crate_entries() {
+        let server = MockServer::start().await;
+        for status in [404, 410, 451] {
+            Mock::given(method("GET"))
+                .and(path(format!("/entry-{status}/config.json")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"dl": "https://example.com/crates"})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/entry-{status}/3/f/foo")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/config-{status}/config.json")))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+        }
+        let client = SparseClient::new(false);
+        let names = ["foo".to_string()];
+        for status in [404, 410, 451] {
+            for (endpoint, expected) in [
+                ("entry", FetchErrorKind::NotFound),
+                ("config", FetchErrorKind::HttpStatus),
+            ] {
+                let index = format!("sparse+{}/{endpoint}-{status}/", server.uri());
+                let registry = RegistryId::sparse(&index).unwrap();
+                let results = client.check_all("demo", &registry, &names).await;
+                assert!(
+                    matches!(&results["foo"], RegistryCheck::Failed(error) if error.kind == expected),
+                    "{endpoint} {status}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn index_paths_follow_the_cargo_layout() {

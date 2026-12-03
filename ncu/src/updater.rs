@@ -1,62 +1,12 @@
 use anyhow::{Context, Result};
-use check_updates_core::{DependencyCheck, UpdateSeverity, Version, VersionSpec, write_atomically};
+use check_updates_core::types::UpdateMode;
+use check_updates_core::version::{RequirementSyntax, WritableSpec};
+use check_updates_core::{DependencyCheck, write_atomically};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
 use crate::parsers::package_json::SECTIONS;
-
-/// Render a `VersionSpec` as npm range syntax, or `None` when npm has no
-/// equivalent and we must refuse to write.
-///
-/// `VersionSpec`'s `Display` impl is PEP 440 flavoured: it renders `Pinned` as
-/// `==4.18.2`, `Compatible` as `~=1.2.3` and `Range` with a comma separator.
-/// npm accepts none of those, and a bare `"express": "4.18.2"` - the single
-/// most common form in a package.json - parses to `Pinned`, so using `Display`
-/// here corrupted exact pins on every run. This is the npm-side counterpart to
-/// ccu's `to_cargo_string()`.
-fn to_npm_string(spec: &VersionSpec) -> Option<String> {
-    fn v(version: &Version) -> String {
-        version.to_string()
-    }
-
-    let rendered = match spec {
-        // npm's exact match is the bare version, with no operator.
-        VersionSpec::Pinned(ver) => v(ver),
-        VersionSpec::Caret(ver) => format!("^{}", v(ver)),
-        VersionSpec::Tilde(ver) => format!("~{}", v(ver)),
-        VersionSpec::Minimum(ver) => format!(">={}", v(ver)),
-        VersionSpec::Maximum(ver) => format!("<={}", v(ver)),
-        VersionSpec::GreaterThan(ver) => format!(">{}", v(ver)),
-        VersionSpec::LessThan(ver) => format!("<{}", v(ver)),
-        // npm intersects with a space, not a comma.
-        VersionSpec::Range { min, max } => format!(">={} <{}", v(min), v(max)),
-        // `1.2.*` is valid npm. Render from `prefix`, which `with_version`
-        // advances. `==1.2.*` is a Python spelling that never reaches ncu,
-        // and the bare form is what npm accepts anyway.
-        VersionSpec::Wildcard { prefix, .. } => {
-            let prefix = prefix.trim();
-            if prefix.is_empty() || !prefix.starts_with(|c: char| c.is_ascii_digit()) {
-                return None;
-            }
-            format!("{prefix}.*")
-        }
-        // npm has no `!=` operator, no `~=`, and we will not guess at the
-        // meaning of a spec our parser itself gave up on.
-        VersionSpec::Compatible(_)
-        | VersionSpec::NotEqual(_)
-        | VersionSpec::Complex(_)
-        | VersionSpec::Any => return None,
-    };
-
-    // A JSON string value we splice in unescaped must not contain characters
-    // that would need escaping. No legal npm range does.
-    if rendered.contains(['"', '\\']) {
-        return None;
-    }
-
-    Some(rendered)
-}
 
 /// Updates package.json with new versions
 pub struct FileUpdater;
@@ -70,34 +20,22 @@ impl FileUpdater {
     pub fn apply_updates(
         &self,
         checks: &[DependencyCheck],
-        include_minor: bool,
-        force: bool,
+        mode: UpdateMode,
     ) -> Result<UpdateResult> {
         let mut modified_files = HashSet::new();
 
         // Group checks by file, filtering by severity
-        let mut file_updates: std::collections::HashMap<PathBuf, Vec<(&DependencyCheck, String)>> =
-            std::collections::HashMap::new();
+        let mut file_updates: std::collections::HashMap<
+            PathBuf,
+            Vec<(&DependencyCheck, &WritableSpec)>,
+        > = std::collections::HashMap::new();
 
         for check in checks {
-            let version_spec = if force {
-                check.force_spec.as_ref()
-            } else {
-                match check.severity {
-                    Some(UpdateSeverity::Patch) => check.target_spec.as_ref(),
-                    Some(UpdateSeverity::Minor) if include_minor => check.target_spec.as_ref(),
-                    _ => None,
-                }
-            };
-
-            if let Some(spec) = version_spec
-                && spec.is_rewritable()
-                && let Some(new_version) = to_npm_string(spec)
-            {
+            if let Some(spec) = check.writable_spec(mode) {
                 file_updates
                     .entry(check.dependency.source_file.clone())
                     .or_default()
-                    .push((check, new_version));
+                    .push((check, spec));
             }
         }
 
@@ -127,7 +65,7 @@ impl FileUpdater {
     fn update_file(
         &self,
         file_path: &PathBuf,
-        updates: &[(&DependencyCheck, String)],
+        updates: &[(&DependencyCheck, &WritableSpec)],
     ) -> Result<bool> {
         let original = fs::read_to_string(file_path)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
@@ -139,7 +77,10 @@ impl FileUpdater {
 
         let mut content = original.clone();
 
-        for (check, new_version) in updates {
+        for (check, spec) in updates {
+            let Some(new_version) = spec.requirement(RequirementSyntax::Npm) else {
+                continue;
+            };
             // The table key, which for an `npm:` alias is the local name
             // (`"lodash4": "npm:lodash@^4.17.0"`) and not `dependency.name`,
             // which by contract holds the upstream registry name.
@@ -329,7 +270,7 @@ impl UpdateResult {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use check_updates_core::{Dependency, Version, VersionSpec};
+    use check_updates_core::{Dependency, UpdateSeverity, Version, VersionSpec};
     use std::io::Write;
     use std::str::FromStr;
     use tempfile::NamedTempFile;
@@ -360,10 +301,11 @@ mod tests {
         severity: UpdateSeverity,
     ) -> DependencyCheck {
         let target = Version::from_str(target_version).unwrap();
+        let spec = VersionSpec::parse(spec_str).unwrap();
         DependencyCheck {
             dependency: Dependency {
                 name: name.to_string(),
-                version_spec: VersionSpec::parse(spec_str).unwrap(),
+                version_spec: spec.clone(),
                 source_file: path,
                 line_number: Some(2),
                 original_line: format!("\"{name}\": \"{spec_str}\""),
@@ -378,9 +320,9 @@ mod tests {
             in_range: Some(target.clone()),
             latest: target.clone(),
             target: Some(target.clone()),
-            target_spec: Some(VersionSpec::parse(&format!("^{target_version}")).unwrap()),
+            target_spec: spec.rewrite(&target, UpdateMode::Patch, RequirementSyntax::Npm),
             severity: Some(severity),
-            force_spec: Some(VersionSpec::parse(&format!("^{target_version}")).unwrap()),
+            force_spec: spec.rewrite(&target, UpdateMode::Latest, RequirementSyntax::Npm),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -422,7 +364,7 @@ mod tests {
         ];
 
         let updater = FileUpdater::new();
-        updater.apply_updates(&checks, false, false)?;
+        updater.apply_updates(&checks, UpdateMode::Patch)?;
 
         let content = fs::read_to_string(&temp_path)?;
         assert!(
@@ -435,44 +377,6 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    #[test]
-    fn pinned_spec_is_written_as_a_bare_npm_version() {
-        let spec = VersionSpec::parse("4.18.2").unwrap();
-        assert!(matches!(spec, VersionSpec::Pinned(_)), "{spec:?}");
-        assert_eq!(to_npm_string(&spec).as_deref(), Some("4.18.2"));
-    }
-
-    #[test]
-    fn ranges_use_npm_space_intersection_and_python_forms_are_refused() {
-        let range = VersionSpec::parse(">=1.0.0,<2.0.0").unwrap();
-        assert_eq!(to_npm_string(&range).as_deref(), Some(">=1.0.0 <2.0.0"));
-
-        assert_eq!(to_npm_string(&VersionSpec::parse("~=1.2.3").unwrap()), None);
-        assert_eq!(to_npm_string(&VersionSpec::Any), None);
-        assert_eq!(
-            to_npm_string(&VersionSpec::Complex("^1 || ^2".to_string())),
-            None
-        );
-
-        assert_eq!(
-            to_npm_string(&VersionSpec::parse("^1.2.3").unwrap()).as_deref(),
-            Some("^1.2.3")
-        );
-        assert_eq!(
-            to_npm_string(&VersionSpec::parse("~1.2.3").unwrap()).as_deref(),
-            Some("~1.2.3")
-        );
-    }
-
-    #[test]
-    fn wildcard_is_rendered_from_the_advanced_prefix() {
-        let spec = VersionSpec::parse("1.2.*").unwrap();
-        assert_eq!(to_npm_string(&spec).as_deref(), Some("1.2.*"));
-
-        let bumped = spec.with_version(&Version::from_str("1.3.0").unwrap());
-        assert_eq!(to_npm_string(&bumped).as_deref(), Some("1.3.*"));
     }
 
     #[test]
@@ -491,7 +395,7 @@ mod tests {
             UpdateSeverity::Patch,
         )];
 
-        FileUpdater::new().apply_updates(&checks, false, false)?;
+        FileUpdater::new().apply_updates(&checks, UpdateMode::Patch)?;
 
         let content = fs::read_to_string(&path)?;
         assert_eq!(
@@ -525,7 +429,7 @@ mod tests {
             UpdateSeverity::Patch,
         )];
 
-        FileUpdater::new().apply_updates(&checks, false, false)?;
+        FileUpdater::new().apply_updates(&checks, UpdateMode::Patch)?;
 
         let content = fs::read_to_string(&path)?;
         assert!(content.contains("\"react\": \"^18.0.1\""), "{content}");
@@ -554,7 +458,7 @@ mod tests {
         );
         check.dependency.manifest_key = Some("lodash4".to_string());
 
-        let result = FileUpdater::new().apply_updates(&[check], false, false)?;
+        let result = FileUpdater::new().apply_updates(&[check], UpdateMode::Patch)?;
         assert_eq!(result.modified_files.len(), 1);
 
         let content = fs::read_to_string(&path)?;
@@ -582,7 +486,7 @@ mod tests {
             "4.18.2",
             UpdateSeverity::Patch,
         )];
-        FileUpdater::new().apply_updates(&checks, false, false)?;
+        FileUpdater::new().apply_updates(&checks, UpdateMode::Patch)?;
 
         assert!(fs::read_to_string(&path)?.contains("^4.18.2"));
         let leftovers: Vec<_> = fs::read_dir(dir.path())?
@@ -611,7 +515,7 @@ mod tests {
             UpdateSeverity::Patch,
         )];
 
-        let result = FileUpdater::new().apply_updates(&checks, false, false)?;
+        let result = FileUpdater::new().apply_updates(&checks, UpdateMode::Patch)?;
         assert!(result.modified_files.is_empty());
         assert_eq!(fs::read_to_string(&path)?, source);
 

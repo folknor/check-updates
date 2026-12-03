@@ -1,8 +1,9 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use check_updates_core::Version;
 use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
 use serde::Serialize;
-use std::process::Command;
+use std::io::ErrorKind;
+use std::process::{Command, Output};
 use std::str::FromStr;
 
 /// Source of a globally installed package
@@ -42,30 +43,60 @@ impl GlobalPackageDiscovery {
 
     /// Discover all globally installed packages
     pub fn discover(&self) -> Vec<GlobalPackage> {
-        self.discover_npm_packages().unwrap_or_default()
+        match self.try_discover() {
+            Ok(packages) => packages,
+            Err(error) => {
+                eprintln!("Global npm discovery failed: {error:#}");
+                Vec::new()
+            }
+        }
     }
 
-    /// Discover npm global packages using `npm list -g --json --depth=0`
-    fn discover_npm_packages(&self) -> Result<Vec<GlobalPackage>> {
+    /// Discover npm packages, returning failures to the caller.
+    /// An absent npm executable yields an empty list.
+    pub fn try_discover(&self) -> Result<Vec<GlobalPackage>> {
         let output = Command::new("npm")
             .args(["list", "-g", "--json", "--depth=0"])
             .output();
 
         match output {
-            Ok(output) if output.status.success() => {
-                self.parse_npm_global_json(&String::from_utf8_lossy(&output.stdout))
-            }
-            _ => Ok(Vec::new()),
+            Ok(output) => self.read_npm_output(&output),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error).context("could not run npm list"),
         }
+    }
+
+    fn read_npm_output(&self, output: &Output) -> Result<Vec<GlobalPackage>> {
+        let packages = self.parse_npm_global_json(&String::from_utf8_lossy(&output.stdout));
+        if output.status.success() {
+            return packages.context("could not read npm list JSON");
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diagnostic = format!("npm list exited with {}\n{}", output.status, stderr.trim());
+        let packages = packages.with_context(|| diagnostic.trim_end().to_owned())?;
+        if packages.is_empty() {
+            bail!("{}", diagnostic.trim_end());
+        }
+
+        // npm can emit the installed tree before returning ELSPROBLEMS.
+        eprintln!("Warning: {}", diagnostic.trim_end());
+        Ok(packages)
     }
 
     /// Parse `npm list -g --json --depth=0` output
     /// Format: {"dependencies": {"pkg": {"version": "X.Y.Z"}, ...}}
     fn parse_npm_global_json(&self, json_str: &str) -> Result<Vec<GlobalPackage>> {
         let data: serde_json::Value = serde_json::from_str(json_str)?;
+        if !data.is_object() {
+            bail!("expected an npm listing object");
+        }
         let mut packages = Vec::new();
 
-        if let Some(deps) = data.get("dependencies").and_then(|v| v.as_object()) {
+        if let Some(deps) = data.get("dependencies") {
+            let deps = deps
+                .as_object()
+                .context("expected an npm dependencies object")?;
             for (name, dep_data) in deps {
                 let installed_version = dep_data
                     .get("version")
@@ -77,6 +108,8 @@ impl GlobalPackageDiscovery {
                     origin: Origin::Npm,
                 });
             }
+        } else if let Some(error) = data.get("error") {
+            bail!("npm returned an error: {error}");
         }
 
         Ok(packages)
@@ -153,6 +186,33 @@ mod tests {
         let json = r#"{"version": "10.2.0", "name": "lib"}"#;
         let packages = discovery.parse_npm_global_json(json).expect("should parse");
         assert!(packages.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_npm_list_keeps_packages_and_reports_unusable_output() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let discovery = GlobalPackageDiscovery::new();
+        let mut output = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: br#"{"dependencies":{"example":{"version":"1.2.3"}},"error":{"code":"ELSPROBLEMS"}}"#
+                .to_vec(),
+            stderr: b"npm error code ELSPROBLEMS\n".to_vec(),
+        };
+        let packages = discovery.read_npm_output(&output).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "example");
+
+        output.stdout = br#"{"name":"lib"}"#.to_vec();
+        let error = discovery.read_npm_output(&output).unwrap_err();
+        assert!(error.to_string().contains("ELSPROBLEMS"));
+
+        output.status = ExitStatus::from_raw(0);
+        output.stdout = b"invalid JSON".to_vec();
+        let error = discovery.read_npm_output(&output).unwrap_err();
+        assert_eq!(error.to_string(), "could not read npm list JSON");
     }
 
     #[test]

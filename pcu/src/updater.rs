@@ -1,6 +1,8 @@
 use crate::detector::PackageManager;
 use anyhow::{Context, Result};
-use check_updates_core::{DependencyCheck, UpdateSeverity, write_atomically};
+use check_updates_core::types::UpdateMode;
+use check_updates_core::version::{RequirementSyntax, WritableSpec};
+use check_updates_core::{DependencyCheck, write_atomically};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,43 +45,25 @@ impl FileUpdater {
     }
 
     /// Apply updates to dependency files based on severity filter
-    /// - include_minor: false = patch only, true = patch + minor
-    /// - force: true = all severities AND use absolute latest version
     pub fn apply_updates(
         &self,
         checks: &[DependencyCheck],
-        include_minor: bool,
-        force: bool,
+        mode: UpdateMode,
     ) -> Result<UpdateResult> {
         let mut modified_files = HashSet::new();
         let mut package_file_map: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut package_managers = HashSet::new();
 
         // Group checks by file, filtering by severity
-        let mut file_updates: HashMap<PathBuf, Vec<(&DependencyCheck, String)>> = HashMap::new();
+        let mut file_updates: HashMap<PathBuf, Vec<(&DependencyCheck, &WritableSpec)>> =
+            HashMap::new();
 
         for check in checks {
-            // Determine which version spec to use
-            let version_spec = if force {
-                // Force mode: use absolute latest for all packages
-                check.force_spec.as_ref()
-            } else {
-                // Normal mode: filter by severity and use target_spec
-                match check.severity {
-                    Some(UpdateSeverity::Patch) => check.target_spec.as_ref(),
-                    Some(UpdateSeverity::Minor) if include_minor => check.target_spec.as_ref(),
-                    _ => None, // Skip major updates and minor (if not included)
-                }
-            };
-
-            if let Some(spec) = version_spec
-                && spec.is_rewritable()
-            {
-                let new_version = spec.to_string();
+            if let Some(spec) = check.writable_spec(mode) {
                 file_updates
                     .entry(check.dependency.source_file.clone())
                     .or_default()
-                    .push((check, new_version));
+                    .push((check, spec));
             }
         }
 
@@ -154,7 +138,7 @@ impl FileUpdater {
     fn update_file(
         &self,
         file_path: &Path,
-        updates: &[(&DependencyCheck, String)],
+        updates: &[(&DependencyCheck, &WritableSpec)],
     ) -> Result<FileOutcome> {
         // Read the entire file
         let content = fs::read_to_string(file_path)
@@ -181,7 +165,10 @@ impl FileUpdater {
         };
 
         // Apply each update
-        for (check, new_version) in sorted_updates {
+        for (check, spec) in sorted_updates {
+            let Some(new_version) = spec.requirement(RequirementSyntax::Python) else {
+                continue;
+            };
             // A parser that could not prove where the declaration lives hands
             // us `None`. There is nothing safe to do with that but leave the
             // file alone: guessing a line is how the wave-1 findings got
@@ -626,8 +613,18 @@ impl UpdateResult {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use check_updates_core::UpdateSeverity;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn writable_pin(version: check_updates_core::Version) -> Option<WritableSpec> {
+        check_updates_core::VersionSpec::Pinned(version.clone()).rewrite(
+            &version,
+            UpdateMode::Patch,
+            RequirementSyntax::Python,
+        )
+    }
 
     #[test]
     fn test_replace_in_requirements() {
@@ -882,9 +879,9 @@ mod tests {
             in_range: Some(Version::new(2, 32, 3)),
             latest: Version::new(2, 32, 3),
             target: Some(Version::new(2, 32, 3)),
-            target_spec: Some(VersionSpec::Pinned(Version::new(2, 32, 3))),
+            target_spec: writable_pin(Version::new(2, 32, 3)),
             severity: Some(UpdateSeverity::Minor),
-            force_spec: Some(VersionSpec::Pinned(Version::new(2, 32, 3))),
+            force_spec: writable_pin(Version::new(2, 32, 3)),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -892,7 +889,7 @@ mod tests {
         };
 
         let updater = FileUpdater::new();
-        updater.update_file(&temp_path, &[(&check, "==2.32.3".to_string())])?;
+        updater.apply_updates(&[check], UpdateMode::Minor)?;
 
         let content = fs::read_to_string(&temp_path)?;
         assert_eq!(content, "# deps\r\nrequests==2.32.3\r\nnumpy==1.24.0\r\n");
@@ -927,9 +924,9 @@ mod tests {
             in_range: Some(Version::new(2, 28, 1)),
             latest: Version::new(2, 28, 1),
             target: Some(Version::new(2, 28, 1)),
-            target_spec: Some(VersionSpec::Pinned(Version::new(2, 28, 1))),
+            target_spec: writable_pin(Version::new(2, 28, 1)),
             severity: Some(UpdateSeverity::Patch),
-            force_spec: Some(VersionSpec::Pinned(Version::new(2, 28, 1))),
+            force_spec: writable_pin(Version::new(2, 28, 1)),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -937,7 +934,7 @@ mod tests {
         };
 
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&[check], false, false)?;
+        let result = updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         assert!(
             result.modified_files.is_empty(),
@@ -980,9 +977,17 @@ mod tests {
             in_range: Some(Version::new(1, 0, 1)),
             latest: Version::new(1, 0, 1),
             target: Some(Version::new(1, 0, 1)),
-            target_spec: Some(VersionSpec::parse(">=1.0.1,<2.0").context("target spec")?),
+            target_spec: VersionSpec::parse(">=1.0.1,<2.0")?.rewrite(
+                &Version::new(1, 0, 1),
+                UpdateMode::Patch,
+                RequirementSyntax::Python,
+            ),
             severity: Some(UpdateSeverity::Patch),
-            force_spec: Some(VersionSpec::parse(">=1.0.1,<2.0").context("force spec")?),
+            force_spec: VersionSpec::parse(">=1.0.1,<2.0")?.rewrite(
+                &Version::new(1, 0, 1),
+                UpdateMode::Latest,
+                RequirementSyntax::Python,
+            ),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -990,7 +995,7 @@ mod tests {
         };
 
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&[check], false, false)?;
+        let result = updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         assert!(result.modified_files.is_empty());
         assert_eq!(result.not_applied.len(), 1, "{:?}", result.not_applied);
@@ -1031,9 +1036,9 @@ mod tests {
             in_range: Some(Version::new(2, 28, 1)),
             latest: Version::new(2, 28, 1),
             target: Some(Version::new(2, 28, 1)),
-            target_spec: Some(VersionSpec::Pinned(Version::new(2, 28, 1))),
+            target_spec: writable_pin(Version::new(2, 28, 1)),
             severity: Some(UpdateSeverity::Patch),
-            force_spec: Some(VersionSpec::Pinned(Version::new(2, 28, 1))),
+            force_spec: writable_pin(Version::new(2, 28, 1)),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -1041,7 +1046,7 @@ mod tests {
         };
 
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&[check], false, false)?;
+        let result = updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         assert_eq!(result.not_applied.len(), 1, "{:?}", result.not_applied);
         assert!(
@@ -1137,9 +1142,9 @@ mod tests {
             in_range: Some(Version::new(2, 32, 3)),
             latest: Version::new(2, 32, 3),
             target: Some(Version::new(2, 32, 3)),
-            target_spec: Some(VersionSpec::Pinned(Version::new(2, 32, 3))),
+            target_spec: writable_pin(Version::new(2, 32, 3)),
             severity: Some(UpdateSeverity::Minor),
-            force_spec: Some(VersionSpec::Pinned(Version::new(2, 32, 3))),
+            force_spec: writable_pin(Version::new(2, 32, 3)),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -1160,23 +1165,16 @@ mod tests {
             in_range: Some(Version::new(2, 3, 3)),
             latest: Version::new(2, 3, 3),
             target: Some(Version::new(2, 3, 3)),
-            target_spec: Some(VersionSpec::Pinned(Version::new(2, 3, 3))),
+            target_spec: writable_pin(Version::new(2, 3, 3)),
             severity: Some(UpdateSeverity::Minor),
-            force_spec: Some(VersionSpec::Pinned(Version::new(2, 3, 3))),
+            force_spec: writable_pin(Version::new(2, 3, 3)),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
             check_failed: false,
         };
 
-        // Create updates with version strings
-        let updates: Vec<(&DependencyCheck, String)> = vec![
-            (&check1, "==2.32.3".to_string()),
-            (&check2, "==2.3.3".to_string()),
-        ];
-
-        // Apply updates
-        updater.update_file(&temp_path, &updates)?;
+        updater.apply_updates(&[check1, check2], UpdateMode::Minor)?;
 
         // Read the updated file
         let updated_content = fs::read_to_string(&temp_path)?;
@@ -1218,9 +1216,9 @@ mod tests {
                 in_range: Some(Version::new(1, 0, 200)),
                 latest: Version::new(1, 0, 200),
                 target: Some(Version::new(1, 0, 200)),
-                target_spec: Some(VersionSpec::Pinned(Version::new(1, 0, 200))),
+                target_spec: writable_pin(Version::new(1, 0, 200)),
                 severity: Some(UpdateSeverity::Patch),
-                force_spec: Some(VersionSpec::Pinned(Version::new(1, 0, 200))),
+                force_spec: writable_pin(Version::new(1, 0, 200)),
                 installed_released_at: None,
                 target_released_at: None,
                 latest_released_at: None,
@@ -1241,9 +1239,9 @@ mod tests {
                 in_range: Some(Version::new(1, 5, 0)),
                 latest: Version::new(1, 5, 0),
                 target: Some(Version::new(1, 5, 0)),
-                target_spec: Some(VersionSpec::Pinned(Version::new(1, 5, 0))),
+                target_spec: writable_pin(Version::new(1, 5, 0)),
                 severity: Some(UpdateSeverity::Minor),
-                force_spec: Some(VersionSpec::Pinned(Version::new(1, 5, 0))),
+                force_spec: writable_pin(Version::new(1, 5, 0)),
                 installed_released_at: None,
                 target_released_at: None,
                 latest_released_at: None,
@@ -1252,7 +1250,7 @@ mod tests {
         ];
 
         let updater = FileUpdater::new();
-        updater.apply_updates(&checks, false, false)?; // patch only
+        updater.apply_updates(&checks, UpdateMode::Patch)?; // patch only
 
         let content = fs::read_to_string(&temp_path)?;
         assert!(
@@ -1295,9 +1293,9 @@ mod tests {
                 in_range: Some(Version::new(1, 0, 200)),
                 latest: Version::new(1, 0, 200),
                 target: Some(Version::new(1, 0, 200)),
-                target_spec: Some(VersionSpec::Pinned(Version::new(1, 0, 200))),
+                target_spec: writable_pin(Version::new(1, 0, 200)),
                 severity: Some(UpdateSeverity::Patch),
-                force_spec: Some(VersionSpec::Pinned(Version::new(1, 0, 200))),
+                force_spec: writable_pin(Version::new(1, 0, 200)),
                 installed_released_at: None,
                 target_released_at: None,
                 latest_released_at: None,
@@ -1318,9 +1316,9 @@ mod tests {
                 in_range: Some(Version::new(1, 5, 0)),
                 latest: Version::new(1, 5, 0),
                 target: Some(Version::new(1, 5, 0)),
-                target_spec: Some(VersionSpec::Pinned(Version::new(1, 5, 0))),
+                target_spec: writable_pin(Version::new(1, 5, 0)),
                 severity: Some(UpdateSeverity::Minor),
-                force_spec: Some(VersionSpec::Pinned(Version::new(1, 5, 0))),
+                force_spec: writable_pin(Version::new(1, 5, 0)),
                 installed_released_at: None,
                 target_released_at: None,
                 latest_released_at: None,
@@ -1329,7 +1327,7 @@ mod tests {
         ];
 
         let updater = FileUpdater::new();
-        updater.apply_updates(&checks, true, false)?; // patch + minor
+        updater.apply_updates(&checks, UpdateMode::Minor)?; // patch + minor
 
         let content = fs::read_to_string(&temp_path)?;
         assert!(

@@ -59,6 +59,13 @@ fields removes a safe intermediate target *and* silences the hint about the
 version it was protecting the user from. See
 `DependencyResolver::calculate_in_range`.
 
+The patch and minor write policies preserve the upper bound of a modelled
+range. Only the latest policy (`-uf`) can raise that bound. Every rewrite
+must admit its target in the declaration's syntax. Ceiling-only constraints,
+exclusions and strict lower bounds remain as written. When updating to latest,
+JSON identifies that target and any blocker. Terminal summaries count blocked
+targets.
+
 **3. A row that cannot be written must still be shown, and must say so.** An
 unmodellable constraint, a registry that could not be reached, a dependency
 whose declaration could not be located - each is a thing the user should know

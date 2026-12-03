@@ -1,4 +1,4 @@
-//! Shared HTTP and release selection policy for registry clients.
+//! Shared HTTP policy and registry release selection.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use crate::{PackageInfo, Version};
 pub enum FetchErrorKind {
     /// The registry reported the package absent to this client.
     NotFound,
-    /// 429: the registry rate-limited the request.
+    /// The service rate-limited the request.
     RateLimited,
     /// 5xx: the registry is broken, the package may well exist.
     ServerError,
@@ -140,20 +140,17 @@ impl Registry {
     pub fn client(self) -> FetchClient {
         let version = env!("CARGO_PKG_VERSION");
         let user_agent = match self {
-            Self::CratesIo | Self::Sparse => {
-                format!("cargo-check-updates/{version} (https://github.com/folknor/check-updates)")
-            }
+            Self::CratesIo | Self::Sparse => cargo_user_agent(),
             Self::Npm => format!("node-check-updates/{version}"),
             Self::PyPi => format!("python-check-updates/{version}"),
         };
-        FetchClient(
-            reqwest::Client::builder()
-                .user_agent(user_agent)
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|error| error.without_url().to_string()),
-        )
+        FetchClient::new(user_agent)
     }
+}
+
+fn cargo_user_agent() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!("cargo-check-updates/{version} (https://github.com/folknor/check-updates)")
 }
 
 /// Retains a construction failure for callers with infallible constructors.
@@ -161,12 +158,26 @@ impl Registry {
 pub struct FetchClient(Result<reqwest::Client, String>);
 
 impl FetchClient {
+    pub fn github() -> Self {
+        Self::new(cargo_user_agent())
+    }
+
+    fn new(user_agent: String) -> Self {
+        Self(
+            reqwest::Client::builder()
+                .user_agent(user_agent)
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|error| error.without_url().to_string()),
+        )
+    }
+
     pub fn get(&self, package: &str) -> Result<&reqwest::Client, FetchError> {
         self.0.as_ref().map_err(|error| {
             FetchError::new(
                 package,
                 FetchErrorKind::Network,
-                format!("Could not initialize registry HTTP client: {error}"),
+                format!("Could not initialize HTTP client: {error}"),
             )
         })
     }

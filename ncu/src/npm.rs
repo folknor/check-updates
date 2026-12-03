@@ -4,6 +4,7 @@ use check_updates_core::fetch::{
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,13 +28,16 @@ fn encode_package_name(name: &str) -> String {
 #[derive(Debug, Deserialize)]
 struct NpmPackageResponse {
     name: String,
-    #[serde(rename = "dist-tags")]
-    dist_tags: HashMap<String, String>,
-    versions: HashMap<String, serde_json::Value>,
-    /// npm's registry response includes a `time` map keyed by version
-    /// (plus "created"/"modified" entries we ignore) with ISO-8601 dates.
+    versions: Option<HashMap<String, NpmRelease>>,
+    /// Release timestamps are strings. The package-wide `unpublished`
+    /// entry can be an object.
     #[serde(default)]
-    time: HashMap<String, String>,
+    time: HashMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NpmRelease {
+    deprecated: Option<String>,
 }
 
 #[derive(Clone)]
@@ -91,7 +95,9 @@ impl NpmClient {
         if !status.is_success() {
             let kind = classify_status(status, &[StatusCode::NOT_FOUND]);
             let detail = match kind {
-                FetchErrorKind::NotFound => format!("Package '{name}' not found on npm"),
+                FetchErrorKind::NotFound => {
+                    format!("The npm registry returned {status} for '{name}' without credentials")
+                }
                 FetchErrorKind::RateLimited => {
                     format!("The npm registry rate-limited the request for '{name}' ({status})")
                 }
@@ -130,19 +136,32 @@ impl NpmClient {
                 ),
             ));
         }
-        let releases = data.versions.keys().map(|version| Release {
-            version,
-            published_at: data.time.get(version).map(String::as_str),
-        });
-        // The latest tag can add a candidate, but never caps the release list.
-        // See reference/resolution-principles.md.
-        package_info(
-            name,
-            data.name,
-            releases,
-            data.dist_tags.get("latest").map(String::as_str),
-            self.include_prerelease,
-        )
+        if data.versions.as_ref().is_none_or(HashMap::is_empty)
+            && data.time.get("unpublished").is_some_and(Value::is_object)
+        {
+            return Err(FetchError::new(
+                name,
+                FetchErrorKind::NotFound,
+                format!("The npm registry reports '{name}' was unpublished"),
+            ));
+        }
+        let versions = data.versions.ok_or_else(|| {
+            FetchError::new(
+                name,
+                FetchErrorKind::Parse,
+                format!("npm response for '{name}' is missing the versions map"),
+            )
+        })?;
+        // npm uses an empty deprecation message to undo a deprecation.
+        let releases = versions
+            .iter()
+            .filter(|(_, release)| release.deprecated.as_deref().is_none_or(str::is_empty))
+            .map(|(version, _)| Release {
+                version,
+                published_at: data.time.get(version).and_then(Value::as_str),
+            });
+        // Only eligible entries in the versions map can supply update targets.
+        package_info(name, data.name, releases, None, self.include_prerelease)
     }
 
     /// Get multiple packages concurrently with progress callback and rate limiting
@@ -238,6 +257,7 @@ mod tests {
         let error = client.get_package("missing").await.unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::NotFound);
         assert_eq!(error.package, "missing");
+        assert!(error.detail.contains("without credentials"));
     }
 
     fn fixture(json: &str) -> NpmPackageResponse {
@@ -298,10 +318,7 @@ mod tests {
 
     #[test]
     fn stable_tag_does_not_cap_the_target_below_a_higher_stable_release() {
-        // `dist-tags.latest` is the most recent publish, not the highest
-        // version, so a backport after 2.1.0 leaves it pointing at 1.5.0. A
-        // user on ^1.4.0 is told 1.5.0 by `npm update` (range-bound) and 1.5.0
-        // by `npm outdated` (tag-bound); 2.1.0 goes unmentioned by both.
+        // A backport can leave the tag pointing below the highest stable release.
         let client = NpmClient::new(false);
         let json = r#"{
             "name": "demo",
@@ -314,6 +331,71 @@ mod tests {
             .expect("builds");
         assert_eq!(info.latest.original, "2.1.0");
         assert!(!info.latest.is_prerelease());
+    }
+
+    #[test]
+    fn dist_tags_are_ignored_for_update_targets() {
+        for tags in [
+            "",
+            r#""dist-tags": {"latest": "99.0.0"},"#,
+            r#""dist-tags": {"latest": "invalid version"},"#,
+        ] {
+            let json = format!(r#"{{"name": "demo", {tags} "versions": {{"1.0.0": {{}}}}}}"#);
+            let info = NpmClient::new(false)
+                .build_package_info("demo", fixture(&json))
+                .expect("published version");
+            assert_eq!(info.latest.original, "1.0.0");
+            assert!(info.versions.contains(&info.latest));
+        }
+    }
+
+    #[test]
+    fn deprecated_releases_are_excluded_from_update_candidates() {
+        let json = r#"{
+            "name": "demo",
+            "dist-tags": { "latest": "3.0.0" },
+            "versions": {
+                "1.0.0": {},
+                "1.1.0": {"deprecated": ""},
+                "2.0.0-rc.1": {"deprecated": "do not use"},
+                "3.0.0": {"deprecated": "accidental release"}
+            }
+        }"#;
+        for include_prerelease in [false, true] {
+            let info = NpmClient::new(include_prerelease)
+                .build_package_info("demo", fixture(json))
+                .expect("eligible releases");
+            assert_eq!(info.latest.original, "1.1.0");
+            assert_eq!(info.versions.len(), 2);
+        }
+
+        let only_deprecated = r#"{
+            "name": "demo",
+            "versions": {"3.0.0": {"deprecated": "accidental release"}}
+        }"#;
+        let error = NpmClient::new(false)
+            .build_package_info("demo", fixture(only_deprecated))
+            .expect_err("no eligible releases");
+        assert_eq!(error.kind, FetchErrorKind::NoUsableVersions);
+    }
+
+    #[test]
+    fn unpublished_packument_reports_unpublished() {
+        let json = r#"{
+            "name": "demo",
+            "time": {"unpublished": {"time": "2024-04-01T00:00:00Z"}}
+        }"#;
+        let client = NpmClient::new(false);
+        let error = client
+            .build_package_info("demo", fixture(json))
+            .expect_err("package was unpublished");
+        assert_eq!(error.kind, FetchErrorKind::NotFound);
+        assert!(error.detail.contains("was unpublished"));
+
+        let error = client
+            .build_package_info("demo", fixture(r#"{"name": "demo"}"#))
+            .expect_err("missing versions without an unpublish record");
+        assert_eq!(error.kind, FetchErrorKind::Parse);
     }
 
     #[test]

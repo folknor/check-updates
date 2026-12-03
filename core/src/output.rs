@@ -356,12 +356,17 @@ pub fn render_global_versions<'a, P: 'a>(
 #[cfg(test)]
 mod tests {
     use super::TableRenderer;
-    use crate::types::{Dependency, DependencyCheck, Installed, UpdateSeverity};
-    use crate::version::{Version, VersionSpec};
+    use crate::types::{Dependency, DependencyCheck, Installed, UpdateMode, UpdateSeverity};
+    use crate::version::{RequirementSyntax, Version, VersionSpec};
     use std::path::PathBuf;
 
     fn check(spec: VersionSpec, rewritable: bool) -> DependencyCheck {
         let target = Version::new(1, 9, 0);
+        let writable = if rewritable {
+            spec.rewrite(&target, UpdateMode::Latest, RequirementSyntax::Npm)
+        } else {
+            None
+        };
         DependencyCheck {
             dependency: Dependency {
                 name: "react".to_string(),
@@ -377,9 +382,9 @@ mod tests {
             in_range: None,
             latest: target.clone(),
             target: Some(target.clone()),
-            target_spec: rewritable.then(|| VersionSpec::Caret(target.clone())),
+            target_spec: writable.clone(),
             severity: Some(UpdateSeverity::Minor),
-            force_spec: rewritable.then_some(VersionSpec::Caret(target)),
+            force_spec: writable,
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,

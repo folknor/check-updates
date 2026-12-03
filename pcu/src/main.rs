@@ -4,6 +4,7 @@ use check_updates_core::installed::UnknownReason;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
+use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 use clap::Parser;
 use colored::Colorize;
 use pcu::cli::Args;
@@ -201,12 +202,11 @@ fn print_fetch_failures(failures: &[FetchError]) {
 /// `-f` is documented as "force update all to absolute latest", so the write is
 /// right and the row was wrong. This retargets the row onto `latest` and
 /// recomputes the severity from the same pair, for display only: `force_spec`
-/// is untouched, so `will_update` and `update_blocker` answer exactly as before
+/// is untouched, so the forced policy selects the same replacement
 /// and `apply_updates` still sees the original checks.
 fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
-    // Nothing to retarget onto: a failed lookup has no latest version, and
-    // `latest` holds a placeholder that must never become a displayed target.
-    if check.check_failed {
+    // Only rows with an available update can be retargeted.
+    if !check.has_update() {
         return check.clone();
     }
 
@@ -256,15 +256,16 @@ fn emit_json_global(
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let update_mode = UpdateMode::from_flags(args.minor, args.force);
 
     if args.global {
-        run_global_mode(&args).await
+        run_global_mode(&args, update_mode).await
     } else {
-        run_project_mode(&args).await
+        run_project_mode(&args, update_mode).await
     }
 }
 
-async fn run_global_mode(args: &Args) -> Result<()> {
+async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // Warn if -u flag is used
     if args.update && !args.json {
         println!(
@@ -363,7 +364,7 @@ async fn run_global_mode(args: &Args) -> Result<()> {
             let verdict = Verdict::registry(
                 package.installed_version.as_ref(),
                 package_infos.get(&package.name),
-                args.minor && !args.force,
+                update_mode == UpdateMode::Minor,
             );
             GlobalCheck { package, verdict }
         })
@@ -480,7 +481,7 @@ fn print_tool_errors(errors: &[String]) {
     }
 }
 
-async fn run_project_mode(args: &Args) -> Result<()> {
+async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let project_path = args.project_path();
 
     // Validate project path exists
@@ -625,7 +626,12 @@ async fn run_project_mode(args: &Args) -> Result<()> {
             );
         }
         let check = match package_infos.get(&dependency.name) {
-            Some(package_info) => resolver.resolve(dependency, package_info, &installed),
+            Some(package_info) => resolver.resolve(
+                dependency,
+                package_info,
+                &installed,
+                RequirementSyntax::Python,
+            ),
             None => DependencyCheck::unchecked(dependency, installed),
         };
         checks.push(check);
@@ -636,8 +642,9 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // Under `-uf` the rows are retargeted onto `latest` first, because that is
     // what `apply_updates` will write. The retargeting is a display copy; every
     // write below still goes through `checks`.
-    let forced_display: Option<Vec<DependencyCheck>> =
-        (args.update && args.force).then(|| checks.iter().map(retarget_forced).collect());
+    let forced_display: Option<Vec<DependencyCheck>> = (args.update
+        && update_mode == UpdateMode::Latest)
+        .then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -656,7 +663,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
             }
             // In update mode only list what the severity filter will actually write,
             // so -u/-um never claim to have applied a major bump they skipped.
-            if args.update && !c.will_update(args.minor, args.force) {
+            if args.update && !c.will_update(update_mode) {
                 return false;
             }
             let key = format!(
@@ -675,24 +682,21 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     if args.json {
         if args.update {
             let updater = FileUpdater::new();
-            let result = updater.apply_updates(&checks, args.minor, args.force)?;
+            let result = updater.apply_updates(&checks, update_mode)?;
             result.print_not_applied();
         }
-        emit_json_project(&checks, &fetch_failures, &unchecked)?;
+        emit_json_project(display_checks, &fetch_failures, &unchecked)?;
         return Ok(());
     }
 
-    // Updates that exist but fall outside the requested severity filter. A row
-    // `-uf` could not write either is counted separately: telling the user to
-    // "run -uf" for it would be false, and in update mode this count is the
-    // only place such a row surfaces at all.
-    let skipped: HashSet<&str> = checks
+    // Count policy skips and targets that have no writable replacement.
+    let skipped: HashSet<&str> = display_checks
         .iter()
-        .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(args.minor, args.force))
+        .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(update_mode))
         .map(|c| c.dependency.name.as_str())
         .collect();
     let skipped = skipped.len();
-    let blocked: HashSet<&str> = checks
+    let blocked: HashSet<&str> = display_checks
         .iter()
         .filter(|c| !c.is_actionable())
         .map(|c| c.dependency.name.as_str())
@@ -714,7 +718,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // 7. If --update, apply updates based on severity filter
     if args.update {
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&checks, args.minor, args.force)?;
+        let result = updater.apply_updates(&checks, update_mode)?;
         result.print_not_applied();
 
         println!();
@@ -727,17 +731,12 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 
         result.print_summary();
 
-        if skipped > 0 && !args.force {
-            println!(
-                "{skipped} update(s) outside the selected severity were skipped. Run {} to force upgrade all.",
-                "-uf".cyan()
-            );
+        if skipped > 0 && update_mode != UpdateMode::Latest {
+            println!("{skipped} update(s) skipped under the selected policy.");
         }
         if blocked > 0 {
             println!(
-                "{blocked} update(s) cannot be written by {} even with --force; run without {} to see them and why.",
-                "-u".cyan(),
-                "-u".cyan()
+                "{blocked} update(s) have no writable target under the selected policy. See --json for the reasons."
             );
         }
     } else if deduplicated.iter().any(|c| !c.check_failed) {
@@ -868,9 +867,17 @@ mod tests {
             in_range: Some(Version::new(2, 30, 0)),
             latest: Version::new(3, 0, 0),
             target: Some(Version::new(2, 30, 0)),
-            target_spec: Some(VersionSpec::Pinned(Version::new(2, 30, 0))),
+            target_spec: VersionSpec::Pinned(Version::new(2, 30, 0)).rewrite(
+                &Version::new(2, 30, 0),
+                UpdateMode::Patch,
+                RequirementSyntax::Python,
+            ),
             severity: Some(UpdateSeverity::Minor),
-            force_spec: Some(VersionSpec::Pinned(Version::new(3, 0, 0))),
+            force_spec: VersionSpec::Pinned(Version::new(3, 0, 0)).rewrite(
+                &Version::new(3, 0, 0),
+                UpdateMode::Latest,
+                RequirementSyntax::Python,
+            ),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: Some("2025-01-01".to_string()),
@@ -882,7 +889,7 @@ mod tests {
         assert_eq!(forced.target, Some(Version::new(3, 0, 0)));
         assert_eq!(forced.severity, Some(UpdateSeverity::Major));
         assert!(!forced.has_newer_available());
-        assert!(forced.will_update(false, true));
+        assert!(forced.will_update(UpdateMode::Latest));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
-use check_updates_core::{DependencyCheck, UpdateSeverity, write_atomically};
+use check_updates_core::types::UpdateMode;
+use check_updates_core::version::{RequirementSyntax, WritableSpec};
+use check_updates_core::{DependencyCheck, write_atomically};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -32,48 +34,25 @@ impl FileUpdater {
     }
 
     /// Apply updates to Cargo.toml based on severity filter
-    /// - include_minor: false = patch only, true = patch + minor
-    /// - force: true = all severities AND use absolute latest version
     pub fn apply_updates(
         &self,
         checks: &[DependencyCheck],
-        include_minor: bool,
-        force: bool,
+        mode: UpdateMode,
     ) -> Result<UpdateResult> {
         let mut modified_files = HashSet::new();
 
         // Group checks by file, filtering by severity
-        let mut file_updates: std::collections::HashMap<PathBuf, Vec<(&DependencyCheck, String)>> =
-            std::collections::HashMap::new();
+        let mut file_updates: std::collections::HashMap<
+            PathBuf,
+            Vec<(&DependencyCheck, &WritableSpec)>,
+        > = std::collections::HashMap::new();
 
         for check in checks {
-            // Determine which version spec to use
-            let version_spec = if force {
-                // Force mode: use absolute latest for all packages
-                check.force_spec.as_ref()
-            } else {
-                // Normal mode: filter by severity and use target_spec
-                match check.severity {
-                    Some(UpdateSeverity::Patch) => check.target_spec.as_ref(),
-                    Some(UpdateSeverity::Minor) if include_minor => check.target_spec.as_ref(),
-                    _ => None, // Skip major updates and minor (if not included)
-                }
-            };
-
-            if let Some(spec) = version_spec
-                && spec.is_rewritable()
-            {
-                // Use Cargo-specific serialization (bare version = caret, = for pin, etc.)
-                // Strip build metadata (+...) since it's not valid in Cargo.toml version requirements
-                let new_version = spec.to_cargo_string().unwrap_or_else(|| spec.to_string());
-                let new_version = match new_version.find('+') {
-                    Some(idx) => new_version[..idx].to_string(),
-                    None => new_version,
-                };
+            if let Some(spec) = check.writable_spec(mode) {
                 file_updates
                     .entry(check.dependency.source_file.clone())
                     .or_default()
-                    .push((check, new_version));
+                    .push((check, spec));
             }
         }
 
@@ -111,7 +90,7 @@ impl FileUpdater {
     fn update_file(
         &self,
         file_path: &PathBuf,
-        updates: &[(&DependencyCheck, String)],
+        updates: &[(&DependencyCheck, &WritableSpec)],
     ) -> Result<FileOutcome> {
         let content = fs::read_to_string(file_path)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
@@ -124,7 +103,10 @@ impl FileUpdater {
 
         // Apply each update. For renamed deps (`local = { package = "real", ... }`)
         // the table key is the local alias, not the upstream name.
-        for (check, new_version) in updates {
+        for (check, spec) in updates {
+            let Some(new_version) = spec.requirement(RequirementSyntax::Cargo) else {
+                continue;
+            };
             let lookup_key = check
                 .dependency
                 .manifest_key
@@ -339,7 +321,7 @@ impl UpdateResult {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use check_updates_core::{Dependency, Version, VersionSpec};
+    use check_updates_core::{Dependency, UpdateSeverity, Version, VersionSpec};
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -352,10 +334,11 @@ mod tests {
     ) -> DependencyCheck {
         use std::str::FromStr;
         let target = Version::from_str(target_version).unwrap();
+        let spec = VersionSpec::parse(&format!("^{spec_str}")).unwrap();
         DependencyCheck {
             dependency: Dependency {
                 name: name.to_string(),
-                version_spec: VersionSpec::parse(spec_str).unwrap(),
+                version_spec: spec.clone(),
                 source_file: path,
                 line_number: Some(2),
                 original_line: format!("{name} = \"{spec_str}\""),
@@ -367,14 +350,41 @@ mod tests {
             in_range: Some(target.clone()),
             latest: target.clone(),
             target: Some(target.clone()),
-            target_spec: Some(VersionSpec::parse(target_version).unwrap()),
+            target_spec: spec.rewrite(&target, UpdateMode::Patch, RequirementSyntax::Cargo),
             severity: Some(severity),
-            force_spec: Some(VersionSpec::parse(target_version).unwrap()),
+            force_spec: spec.rewrite(&target, UpdateMode::Latest, RequirementSyntax::Cargo),
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
             check_failed: false,
         }
+    }
+
+    #[test]
+    fn a_build_metadata_update_keeps_the_range_cap() -> Result<()> {
+        let mut file = NamedTempFile::new()?;
+        writeln!(file, "[dependencies]\nlibgit2-sys = \">=0.16, <0.18\"")?;
+        file.flush()?;
+
+        let mut check = create_check(
+            "libgit2-sys",
+            "0.16.0",
+            file.path().to_path_buf(),
+            "0.17.0+1.8.1",
+            UpdateSeverity::Minor,
+        );
+        check.dependency.version_spec = VersionSpec::parse(">=0.16, <0.18")?;
+        check.dependency.section = Some("dependencies".to_string());
+        check.target_spec = check.dependency.version_spec.rewrite(
+            &check.latest,
+            UpdateMode::Minor,
+            RequirementSyntax::Cargo,
+        );
+
+        let result = FileUpdater::new().apply_updates(&[check], UpdateMode::Minor)?;
+        assert_eq!(result.modified_files.len(), 1);
+        assert!(fs::read_to_string(file.path())?.contains("\">=0.17.0, <0.18\""));
+        Ok(())
     }
 
     /// A crate pinned at different versions in two tables must only have the
@@ -406,7 +416,7 @@ serde = "1.0.1"
         check.dependency.section = Some("dependencies".to_string());
 
         let updater = FileUpdater::new();
-        updater.apply_updates(&[check], false, false)?;
+        updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         let content = fs::read_to_string(&temp_path)?;
         assert!(content.contains("1.0.200"), "{content}");
@@ -450,7 +460,7 @@ libc = "0.2.2"
         check.dependency.section = Some("target.cfg(unix).dependencies".to_string());
 
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&[check], false, false)?;
+        let result = updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         assert!(result.not_applied.is_empty(), "{:?}", result.not_applied);
         assert_eq!(result.modified_files.len(), 1);
@@ -489,7 +499,7 @@ cc = "1.0.0"
         check.dependency.section = Some("target.cfg(windows).build-dependencies".to_string());
 
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&[check], false, false)?;
+        let result = updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         assert!(result.not_applied.is_empty(), "{:?}", result.not_applied);
         assert!(fs::read_to_string(&temp_path)?.contains("1.0.90"));
@@ -525,7 +535,7 @@ serde = "1.0.0"
         check.dependency.section = Some("dev-dependencies".to_string());
 
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&[check], false, false)?;
+        let result = updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         assert_eq!(result.not_applied.len(), 1, "{:?}", result.not_applied);
         assert_eq!(result.not_applied[0].name, "serde");
@@ -566,7 +576,7 @@ serde = "1.0.0"
         check.dependency.section = Some("dependencies".to_string());
 
         let updater = FileUpdater::new();
-        updater.apply_updates(&[check], false, false)?;
+        updater.apply_updates(&[check], UpdateMode::Patch)?;
 
         let mode = fs::metadata(&temp_path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "mode was {mode:o}");
@@ -607,7 +617,7 @@ tokio = "1.0.0"
         ];
 
         let updater = FileUpdater::new();
-        updater.apply_updates(&checks, false, false)?; // patch only
+        updater.apply_updates(&checks, UpdateMode::Patch)?; // patch only
 
         let content = fs::read_to_string(&temp_path)?;
         assert!(
@@ -654,7 +664,7 @@ tokio = "1.0.0"
         ];
 
         let updater = FileUpdater::new();
-        updater.apply_updates(&checks, true, false)?; // patch + minor
+        updater.apply_updates(&checks, UpdateMode::Minor)?; // patch + minor
 
         let content = fs::read_to_string(&temp_path)?;
         assert!(

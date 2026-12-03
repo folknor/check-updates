@@ -196,16 +196,6 @@ matcher that supports braces.
 
 Reported by: manifests.
 
-## CON-015 - The `ccu -g` GitHub client bypasses the shared fetch layer
-
-The registry clients build their HTTP client, timeout, user agent and error classification through `core/src/fetch.rs`.
-The GitHub client in `ccu/src/global.rs` still has its own 10s timeout, a hard-coded `0.1.0` user agent, a fallback to a
-bare client with no timeout, and no failure classification.
-
-**Owner:** `core/src/fetch.rs`.
-
-Reported by: registries.
-
 ## CON-016 - Is this lock entry a registry release of the package being checked? (ncu)
 
 Decided in `PnpmLock::lookup`, `NpmLock::classify_entry`, `NpmLock::lookup_legacy`, `BunLock::classify_descriptor` and both halves of

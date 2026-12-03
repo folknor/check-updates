@@ -1,3 +1,4 @@
+use crate::parsers::pep508::normalize_name;
 use anyhow::Result;
 use check_updates_core::Version;
 pub use check_updates_core::global::UpgradeCommand;
@@ -277,21 +278,14 @@ impl GlobalPackageDiscovery {
         }
 
         // Look for the dist-info directory
-        let normalized_name = package_name.to_lowercase().replace('-', "_");
+        let normalized_name = normalize_name(package_name);
         for entry in fs::read_dir(&actual_site_packages).ok()? {
             let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(".dist-info") {
-                let dist_name = name
-                    .strip_suffix(".dist-info")?
-                    .to_lowercase()
-                    .replace('-', "_");
-                // Check if this dist-info matches our package
-                if dist_name.starts_with(&normalized_name)
-                    && let Some((_, version)) = self.parse_dist_info_name(&name)
-                {
-                    return Some(version);
-                }
+            if let Some((dist_name, version)) =
+                self.parse_dist_info_name(&entry.file_name().to_string_lossy())
+                && normalize_name(&dist_name) == normalized_name
+            {
+                return Some(version);
             }
         }
 
@@ -307,43 +301,34 @@ impl GlobalPackageDiscovery {
             return Ok(Vec::new());
         };
 
+        self.discover_pip_user_from_directory(&user_lib)
+    }
+
+    fn discover_pip_user_from_directory(&self, user_lib: &Path) -> Result<Vec<GlobalPackage>> {
         if !user_lib.exists() {
             return Ok(Vec::new());
         }
 
         let mut packages = Vec::new();
-
-        // Find all python3.x directories and collect them sorted
-        let mut python_dirs: Vec<_> = fs::read_dir(&user_lib)?
+        let mut python_dirs: Vec<_> = fs::read_dir(user_lib)?
             .filter_map(std::result::Result::ok)
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                name.starts_with("python3.") || name.starts_with("python2.")
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let series = name.to_str()?.strip_prefix("python")?;
+                if !(series.starts_with("3.") || series.starts_with("2.")) {
+                    return None;
+                }
+                Some((series.to_owned(), entry.path()))
             })
             .collect();
 
-        // Sort by version descending so newer Python versions come first
-        python_dirs.sort_by(|a, b| {
-            let a_name = a.file_name().to_string_lossy().to_string();
-            let b_name = b.file_name().to_string_lossy().to_string();
-            b_name.cmp(&a_name)
-        });
+        // Visit newer Python series first.
+        python_dirs.sort_by(|(a, _), (b, _)| python_series_key(b).cmp(&python_series_key(a)));
 
-        // Track seen packages to avoid duplicates across Python versions
-        let mut seen_packages: HashSet<String> = HashSet::new();
-
-        for entry in python_dirs {
-            let dir_name = entry.file_name().to_string_lossy().to_string();
-            // Extract version like "3.11" from "python3.11"
-            let python_version = dir_name.strip_prefix("python").unwrap_or(&dir_name);
-
-            let site_packages = entry.path().join("site-packages");
+        for (python_version, path) in python_dirs {
+            let site_packages = path.join("site-packages");
             if site_packages.exists() {
-                packages.extend(self.parse_site_packages(
-                    &site_packages,
-                    python_version,
-                    &mut seen_packages,
-                )?);
+                packages.extend(self.parse_site_packages(&site_packages, &python_version)?);
             }
         }
 
@@ -355,35 +340,25 @@ impl GlobalPackageDiscovery {
         &self,
         site_packages: &Path,
         python_version: &str,
-        seen: &mut HashSet<String>,
     ) -> Result<Vec<GlobalPackage>> {
         let mut packages = Vec::new();
+        let mut seen = HashSet::new();
 
         // Look for .dist-info directories
         for entry in fs::read_dir(site_packages)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
 
-            if name.ends_with(".dist-info") {
-                // Parse: "package_name-1.2.3.dist-info"
-                if let Some((pkg_name, version)) = self.parse_dist_info_name(&name) {
-                    // Normalize package name for deduplication
-                    let normalized = pkg_name.to_lowercase().replace('-', "_");
-
-                    // Skip if we've already seen this package (from another Python version)
-                    if seen.contains(&normalized) {
-                        continue;
-                    }
-                    seen.insert(normalized);
-
-                    packages.push(GlobalPackage {
-                        name: pkg_name,
-                        installed_version: version,
-                        origin: Origin::PipUser {
-                            python_version: python_version.to_string(),
-                        },
-                    });
-                }
+            if let Some((pkg_name, version)) = self.parse_dist_info_name(&name)
+                && seen.insert(normalize_name(&pkg_name))
+            {
+                packages.push(GlobalPackage {
+                    name: pkg_name,
+                    installed_version: version,
+                    origin: Origin::PipUser {
+                        python_version: python_version.to_string(),
+                    },
+                });
             }
         }
 
@@ -419,6 +394,14 @@ impl GlobalPackageDiscovery {
         let version = Version::from_str(version_str).ok();
         Some((pkg_name.to_string(), version))
     }
+}
+
+/// Sort Python series numerically while preserving the original series label.
+pub(crate) fn python_series_key(series: &str) -> (Option<(u64, u64)>, &str) {
+    let numbers = series
+        .split_once('.')
+        .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)));
+    (numbers, series)
 }
 
 /// Check if a Python version is available on the system
@@ -566,6 +549,64 @@ ty v0.0.5
             "24.10.0"
         );
         assert_eq!(black.origin, Origin::Pipx);
+    }
+
+    #[test]
+    fn test_pipx_fallback_matches_normalized_distribution_name() {
+        let discovery = GlobalPackageDiscovery::new(false);
+        let venv = tempfile::tempdir_in(".").unwrap();
+        let site_packages = venv.path().join("lib/python3.12/site-packages");
+        fs::create_dir_all(site_packages.join("poetry_core-9.0.0.dist-info")).unwrap();
+
+        assert_eq!(
+            discovery.get_pipx_package_version(venv.path(), "poetry"),
+            None
+        );
+
+        fs::create_dir(site_packages.join("poetry-2.0.0.dist-info")).unwrap();
+        fs::create_dir(site_packages.join("zope_interface-7.0.0.dist-info")).unwrap();
+        for (name, expected) in [("poetry", "2.0.0"), ("Zope.Interface", "7.0.0")] {
+            let version = discovery
+                .get_pipx_package_version(venv.path(), name)
+                .flatten()
+                .unwrap();
+            assert_eq!(version.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn test_pip_user_keeps_packages_from_each_python_series() {
+        let discovery = GlobalPackageDiscovery::new(false);
+        let user_lib = tempfile::tempdir_in(".").unwrap();
+        for (series, version) in [("3.9", "1.0.0"), ("3.12", "2.0.0")] {
+            let site_packages = user_lib
+                .path()
+                .join(format!("python{series}/site-packages"));
+            for name in ["zope_interface", "zope.interface"] {
+                fs::create_dir_all(site_packages.join(format!("{name}-{version}.dist-info")))
+                    .unwrap();
+            }
+        }
+
+        let packages = discovery
+            .discover_pip_user_from_directory(user_lib.path())
+            .unwrap();
+        assert_eq!(packages.len(), 2);
+        for (package, (series, version)) in
+            packages.iter().zip([("3.12", "2.0.0"), ("3.9", "1.0.0")])
+        {
+            assert_eq!(normalize_name(&package.name), "zope-interface");
+            assert_eq!(
+                package.origin,
+                Origin::PipUser {
+                    python_version: series.to_string(),
+                }
+            );
+            assert_eq!(
+                package.installed_version.as_ref().unwrap().to_string(),
+                version
+            );
+        }
     }
 
     #[test]

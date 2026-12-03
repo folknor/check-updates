@@ -81,6 +81,8 @@ impl CratesIoClient {
 
         let status = response.status();
         if !status.is_success() {
+            // A 403 reports forbidden access and does not establish rate
+            // limiting. The shared policy recognizes an explicit 429.
             let kind = classify_status(status, &[StatusCode::NOT_FOUND]);
             let detail = match kind {
                 FetchErrorKind::NotFound => format!("Crate '{name}' not found on crates.io"),
@@ -352,6 +354,10 @@ mod tests {
         );
         assert_eq!(
             classify_status(StatusCode::UNAUTHORIZED, &[StatusCode::NOT_FOUND]),
+            FetchErrorKind::HttpStatus
+        );
+        assert_eq!(
+            classify_status(StatusCode::FORBIDDEN, &[StatusCode::NOT_FOUND]),
             FetchErrorKind::HttpStatus
         );
     }

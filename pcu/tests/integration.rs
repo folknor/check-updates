@@ -4,6 +4,7 @@ mod common;
 
 use assert_cmd::Command;
 use check_updates_core::Installed;
+use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 use pcu::DependencyResolver;
 use pcu::parsers::{DependencyParser, LockfileParser, RequirementsParser};
 use pcu::pypi::PyPiClient;
@@ -165,14 +166,15 @@ async fn resolves_stubbed_release_and_writes_requirements() {
         .expect("project lockfile");
     let installed = Installed::from(versions.lookup(&dependency.name));
     assert_eq!(installed.version().unwrap().original, "1.24.0");
-    let check = DependencyResolver::new().resolve(dependency, &info, &installed);
+    let check =
+        DependencyResolver::new().resolve(dependency, &info, &installed, RequirementSyntax::Python);
 
     assert_eq!(check.latest.original, "1.24.1");
     assert_eq!(check.target.as_ref().unwrap().original, "1.24.1");
     assert_eq!(fs::read_to_string(&requirements).unwrap(), original);
 
     let result = FileUpdater::new()
-        .apply_updates(&[check], false, false)
+        .apply_updates(&[check], UpdateMode::Patch)
         .unwrap();
     assert!(result.not_applied.is_empty());
     assert!(result.modified_files.contains(&requirements));

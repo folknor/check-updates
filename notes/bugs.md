@@ -20,62 +20,6 @@ finding arrived from.
 
 # Writing manifests
 
-## BUG-001 - `-u` moves one-sided bounds as if they were floors
-
-All three tools. `VersionSpec::with_version` keeps the operator and swaps the
-number for every variant:
-
-- `click!=8.0.0`, locked 8.1.0, latest 8.1.3: writes `click!=8.1.3`, dropping the
-  user's exclusion and excluding the target.
-- `django<3.0`, locked 2.1.0, newest 2.1.4: writes `django<2.1.4`, which excludes
-  the version it reports.
-- `foo>1.0`, latest 1.0.5: writes `foo>1.0.5`, which nothing published satisfies.
-- `<=2.0` becomes `<=1.9.3`, lowering the user's ceiling.
-
-Plain `-u` is enough. `is_rewritable` excludes only `Complex` and `Any`. With no
-lock file, `floor_version` is `None` for `<`, `<=` and `!=`, so those are spared;
-`>` is not.
-
-Suggested immediate fix: make the four operators non-rewritable. Both hunters want
-a bound the user wrote left alone while the target is already admitted, with a
-distinct "already allowed" outcome, and an explicit cap moved only under `-f`.
-
-Reported by: version-model, write-back.
-
-## BUG-002 - `-um` removes a range's upper cap without `-f`
-
-`pandas>=2.0,<2.2`, locked 2.1.4, latest 2.3.0, `-um` writes `>=2.3.0,<3.0.0`.
-`with_version` invents a new ceiling at the next major when the target is past
-`max`. The write policy filters by severity only and never looks at `in_range`, so
-a minor move inside the constraint and one that breaks it are treated alike.
-
-Reported by: version-model.
-
-## BUG-003 - Raising a range past its ceiling drops the epoch
-
-`with_version` builds the new maximum with `Version::new`, so `>=1!2.0,<1!3.0`
-gains an upper bound with no epoch and admits nothing.
-
-Reported by: version-model, write-back.
-
-## BUG-004 - Rewriting to a pre-release can write a constraint that excludes it
-
-- `~=1.4` to `2.0rc1` gives `~=2.0`, which `2.0rc1` does not satisfy. `Tilde`,
-  `Compatible` and `Wildcard` truncate the pre-release.
-- `pcu -p -um` with `foo>=1.0,<1.5` and newest `1.5.0rc1` writes
-  `>=1.5.0rc1,<1.5`, which is empty under PEP 440.
-
-Reported by: version-model.
-
-## BUG-005 - ccu deletes an upper bound when the target has build metadata
-
-ccu's updater renders the whole requirement and cuts it at the first `+`.
-`libgit2-sys = ">=0.16, <0.18"` with target `0.17.0+1.8.1` renders as
-`>=0.17.0+1.8.1, <0.18` and is written as `>=0.17.0`. Strip metadata from the
-version literal, not from the rendered requirement.
-
-Reported by: version-model, write-back.
-
 ## BUG-006 - ccu reports a permanent phantom update for build metadata
 
 `Version::cmp` orders by build metadata for every ecosystem, while
@@ -261,13 +205,6 @@ Under `--json` the whole result is discarded with `let _ =`.
 
 Reported by: version-model, registries, write-back, orchestration, manifests.
 
-## BUG-022 - `-uf --json` names a different version from the one written
-
-The human table is retargeted by `retarget_forced`; the JSON is not. It reports the
-constraint-capped `target` and `severity` for a file that now holds `latest`.
-
-Reported by: version-model, orchestration.
-
 ## BUG-023 - `ccu` run on one member rewrites the shared workspace line on that member's evidence
 
 `ccu member/ -u` writes the root's `[workspace.dependencies]` entry. `installed_versions`
@@ -438,30 +375,12 @@ and continue.
 
 Reported by: installed, orchestration.
 
-## BUG-047 - ncu calls a pnpm peer declaration stale when a dev dependency names the same package
+## BUG-047 - ncu credits a peer declaration with its declared floor when no lock governs
 
-A library declaring `react` in `devDependencies` (`^18.2.0`) and `peerDependencies` (`>=17`) gets
-"the lock file was written for a different range; run an install" for the peer row. No install
-fixes it. **[external]** This relies on pnpm recording only the dev specifier.
-
-yarn returns unknown for peers explicitly; npm and bun return the installed copy. "This row is a
-peer constraint" is a fact about the declaration, so the policy belongs before format dispatch.
-
-Reported by: installed.
-
-## BUG-048 - ncu misreads aliases and peer suffixes in old pnpm locks
-
-**[external]** v5 and v6 locks record an alias as `/foo@1.2.0` or `/foo/1.2.0`, which `is_source`
-treats as a local path. A v5 peer suffix `1.4.0_react@17.0.2` is reported as "alias of
-1.4.0_react". Both end as unknown.
-
-Reported by: installed.
-
-## BUG-049 - ncu reads a malformed lock as empty
-
-`NpmLock` and `BunLock` keep raw `serde_json` maps and interpret them on each lookup. A lock with
-the wrong shape reports "run an install" instead of "unreadable". Only bun checks a format version,
-and only `configVersion`. Parse typed records at load time.
+Lock readers now treat peer rows as unsupported before format dispatch, but with no lock the peer row can
+still get the declared floor. `LockSource::installed` in `ncu/src/main.rs` needs a section check before
+returning a declared baseline. Separately, `ncu/README.md` says binary bun locks fall back to range floors;
+the reader now reports them as unreadable.
 
 Reported by: installed.
 
@@ -527,20 +446,6 @@ unknown.
 
 Reported by: installed, registries.
 
-## BUG-057 - ncu can recommend a deprecated release
-
-`deprecated` is discarded with `HashMap<String, serde_json::Value>`. Since the `latest` tag is no longer a
-cap, a mistaken high version that was then deprecated is the reported target, and `-uf` writes it.
-
-Reported by: registries.
-
-## BUG-058 - npm's `dist-tags.latest` does nothing useful and can do harm
-
-`tag.max(newest)` exceeds `newest` only if the tag names an unpublished version. `dist_tags` is also a
-required field, so a response without it fails to parse for unused data.
-
-Reported by: version-model, registries.
-
 ## BUG-059 - A newer pre-release of an installed pre-release is reported as up to date
 
 Registry clients delete pre-releases before the declaration is known. Declared `^2.0.0-rc.1`, locked rc.1,
@@ -561,15 +466,11 @@ core.
 
 Reported by: version-model, registries.
 
-## BUG-063 - Some registry statuses are misdescribed
+## BUG-063 - Some registry statuses are still overstated
 
-- ccu documents `RateLimited` as covering a 403 with a rate-limit body; no code inspects a 403.
-- `NotFound` claims the package is not there. **[external]** npm answers 404 for private packages to anonymous
-  callers.
-- **[external]** Cargo's sparse protocol also uses 410 and 451 for absence; `registry.rs` files them under
-  `HttpStatus`.
-- **[external]** npm returns `time.unpublished` as an object for unpublished packages, which
-  `HashMap<String, String>` cannot deserialize, so "unpublished" becomes "unparseable response".
+- `ncu/src/main.rs` groups npm lookup failures under "Packages not found on npm", though each detail now says
+  what the registry returned (an unauthenticated 404, or unpublished).
+- ccu's sparse adapter treats every 403 as proof that authentication is required.
 
 Reported by: registries.
 
@@ -738,18 +639,10 @@ once per repository.
 
 Reported by: global.
 
-## BUG-088 - `ccu -g` trusts stale refs when `git fetch` fails
+## BUG-088 - `ccu -g` replaces the user's SSH command for `git fetch`
 
-`check_local_git_repo` discards the fetch result and counts against the old remote ref, so an offline path install reads as
-current. Its comment says the row becomes unknown. Setting `GIT_SSH_COMMAND` also replaces the user's own SSH command, which
-makes a silent failure more likely.
-
-Reported by: registries, global.
-
-## BUG-089 - `ccu -g` calls a diverged git install current
-
-`check_github_repo` accepts only `"ahead"`. **[external]** After a force-push GitHub answers `"diverged"` with a positive
-`ahead_by`.
+Setting `GIT_SSH_COMMAND` replaces the user's own SSH command. A failed fetch now marks the row unknown, but this makes
+such failures more likely.
 
 Reported by: registries, global.
 
@@ -768,11 +661,11 @@ reference has to be its own field. **[external]** for how Cargo records it.
 
 Reported by: global, orchestration.
 
-## BUG-093 - `ccu -g` gives no reason when a git or path check fails
+## BUG-093 - `ccu -g` failed git and path checks do not reach JSON `errors`
 
-`check_github_repo` returns `None` for a 404, a rate limit and a timeout alike, and nothing reaches `errors`. In JSON a failed
-git check emits `commits_behind: 0` and `latest_hash` set to the installed hash, while one that never ran emits `null` for both.
-`latest_hash` can also be the string `"unknown"`.
+Rows now carry a specific reason, but `run_global_mode` in `ccu/src/main.rs` should call
+`check_git_updates_with_failures` and extend its error list with the returned failures, and `emit_json_global` should add an
+entry (package, `kind: "git_check_failed"`, reason) for each path-origin `Verdict::Unknown`.
 
 Reported by: registries, global.
 
@@ -792,10 +685,10 @@ permission error into an empty machine. Owner: one `cargo_home.rs`.
 
 Reported by: version-model, registries, global.
 
-## BUG-096 - `ncu -g` reads a failed `npm list` as nothing installed
+## BUG-096 - `ncu -g` exits 0 after a fatal discovery error
 
-Any non-zero exit drops the output, and `unwrap_or_default()` drops parse errors. **[external]** npm exits non-zero for problems
-such as an invalid peer while still printing the full list.
+Usable `npm list` output is now kept on a non-zero exit, but `run_global_mode` in `ncu/src/main.rs` still calls
+`discovery.discover()`, prints an empty result and exits 0 when discovery fails outright. Use `discovery.try_discover()?`.
 
 Reported by: registries, global, orchestration.
 
@@ -826,14 +719,6 @@ could not be checked: uv python list: `uv` is not installed".
 
 Reported by: global, orchestration.
 
-## BUG-101 - pcu's pipx fallback can report another distribution's version
-
-`get_pipx_package_version` matches dist-info directories by `starts_with(name)`, so `poetry` can get `poetry_core`'s version, depending on
-directory order. `pcu/src/global.rs` also has its own name normalization, which disagrees with `pep508::normalize_name` on dotted names.
-Owner: `normalize_name` with an exact comparison, or a `PackageName` type built only through it.
-
-Reported by: version-model, global.
-
 ## BUG-102 - pcu misreads some pipx installs **[external]**
 
 `parse_pipx_json` uses the virtualenv name as the package name, which differs under `--suffix`. The fallback looks only in
@@ -842,31 +727,9 @@ installed.
 
 Reported by: global.
 
-## BUG-103 - pcu sorts Python versions as text and merges separate installs
-
-`python3.9` sorts above `python3.12` in `--user` discovery. Packages are then deduplicated across Pythons, so the older interpreter's copy is
-reported and the newer one's hidden. Each interpreter has its own site-packages, so the key should be series and name. The uv Python table also
-sorts series as text.
-
-Reported by: version-model, global.
-
-## BUG-104 - One unrecognised row counts as proof that uv listed Python downloads
-
-`UvPythonDiscovery::checks_from_versions` and `latest_from_listing` in `python.rs` each guard with `!is_installed`, which is true for a download
-row and for an unrecognised one. They are two copies kept in step by a comment and separate tests, and both compute the series maximum. Owner: one
-`PythonReleases` value whose rows are `Installed`, `Downloadable` or `Unrecognised`.
-
-Reported by: global.
-
 ## BUG-105 - pcu's Python release check ignores `--pre-release` **[external]**
 
 The toolchain code never receives the flag, so the header can advertise an alpha of the next Python if uv lists one.
-
-Reported by: global.
-
-## BUG-106 - pcu compares PyPy with CPython releases
-
-The interpreter's implementation is not recorded.
 
 Reported by: global.
 

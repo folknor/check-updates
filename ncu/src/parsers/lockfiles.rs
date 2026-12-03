@@ -17,6 +17,7 @@
 use anyhow::{Context, Result};
 use check_updates_core::Version;
 use check_updates_core::installed::UnknownReason;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -156,6 +157,13 @@ impl LockIndex {
     }
 
     pub fn lookup(&self, request: &Request<'_>) -> Resolution {
+        // A peer range constrains the consumer, even if this project installs
+        // a copy of the same package for development.
+        if request.section == "peerDependencies" {
+            return Err(UnknownReason::UnsupportedResolution(
+                "the peer range constrains what the consumer provides".to_string(),
+            ));
+        }
         match self {
             LockIndex::Pnpm(lock) => lock.lookup(request),
             LockIndex::Npm(lock) => lock.lookup(request),
@@ -203,29 +211,38 @@ fn split_name(descriptor: &str) -> Option<(&str, &str)> {
     Some((&descriptor[..at], &descriptor[at + 1..]))
 }
 
-/// Whether an importer record (npm `packages[k]`, bun `workspaces[k]`)
-/// declares this edge, and under the specifier the manifest still has.
-/// `None`: not declared at all. `Some(false)`: declared under another range.
-fn recorded_edge(
-    record: &serde_json::Value,
-    fields: &[&str],
-    request: &Request<'_>,
-) -> Option<bool> {
-    let mut declared = false;
-    for field in fields {
-        let Some(spec) = record
-            .get(field)
-            .and_then(|v| v.as_object())
-            .and_then(|m| m.get(request.local_key))
-        else {
-            continue;
-        };
-        declared = true;
-        if spec.as_str().map(str::trim) == Some(request.raw_spec.trim()) {
-            return Some(true);
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DeclaredEdges {
+    dependencies: HashMap<String, String>,
+    dev_dependencies: HashMap<String, String>,
+    optional_dependencies: HashMap<String, String>,
+    #[serde(rename = "peerDependencies")]
+    _peer_dependencies: HashMap<String, String>,
+}
+
+impl DeclaredEdges {
+    /// Check that the importer recorded the declaration under its current range.
+    fn check(&self, request: &Request<'_>) -> Result<(), UnknownReason> {
+        let mut declared = false;
+        for edges in [
+            &self.dependencies,
+            &self.dev_dependencies,
+            &self.optional_dependencies,
+        ] {
+            if let Some(spec) = edges.get(request.local_key) {
+                declared = true;
+                if spec.trim() == request.raw_spec.trim() {
+                    return Ok(());
+                }
+            }
+        }
+        if declared {
+            stale().map(|_| ())
+        } else {
+            edge_missing().map(|_| ())
         }
     }
-    declared.then_some(false)
 }
 
 /// Strip a pnpm/bun peer-dependency suffix: `1.2.3(react@18.0.0)` -> `1.2.3`.
@@ -243,10 +260,11 @@ fn strip_peer_suffix(raw: &str) -> &str {
 /// which is read as importer `"."`.
 pub struct PnpmLock {
     importers: HashMap<String, HashMap<String, PnpmEdge>>,
+    legacy_paths: bool,
 }
 
 struct PnpmEdge {
-    /// v9 records the declared specifier; older formats do not.
+    /// Newer formats store this inline; v5 stores it in a separate map.
     specifier: Option<String>,
     version: String,
 }
@@ -270,12 +288,24 @@ impl PnpmLock {
                 importers.insert(".".to_string(), Self::edges(&parsed));
             }
         }
-        Ok(Self { importers })
+        let legacy_paths = match parsed.get("lockfileVersion") {
+            Some(serde_yaml::Value::Number(version)) => {
+                matches!(version.to_string().split('.').next(), Some("5" | "6"))
+            }
+            Some(serde_yaml::Value::String(version)) => {
+                matches!(version.split('.').next(), Some("5" | "6"))
+            }
+            _ => false,
+        };
+        Ok(Self {
+            importers,
+            legacy_paths,
+        })
     }
 
     fn edges(importer: &serde_yaml::Value) -> HashMap<String, PnpmEdge> {
         let mut edges = HashMap::new();
-        // Before v9 the declared specifiers live in a separate map beside the
+        // In v5 the declared specifiers live in a separate map beside the
         // edges rather than inline in each one.
         let specifiers = importer.get("specifiers").and_then(|v| v.as_mapping());
         for field in Self::FIELDS {
@@ -284,7 +314,7 @@ impl PnpmLock {
             };
             for (name, entry) in map {
                 let Some(name) = name.as_str() else { continue };
-                // v9: { specifier, version }; v5/v6: a bare version string.
+                // v6/v9: { specifier, version }; v5: a bare version string.
                 let version = entry
                     .get("version")
                     .and_then(|v| v.as_str())
@@ -332,18 +362,89 @@ impl PnpmLock {
             }
         }
         let raw = strip_peer_suffix(&edge.version);
+        if let Some(path) = raw.strip_prefix('/')
+            && self.legacy_paths
+        {
+            // Registry-relative locators use /name/version in v5 and
+            // /name@version in v6. Require a package name and semver before
+            // interpreting a leading slash as anything other than a path.
+            let locator = path
+                .rsplit_once('/')
+                .filter(|(name, _)| valid_pnpm_name(name))
+                .or_else(|| split_name(path));
+            if let Some((name, version)) = locator
+                && valid_pnpm_name(name)
+                && let Some(version) = legacy_pnpm_version(strip_legacy_peer_suffix(version))
+            {
+                return pnpm_alias(name, request, Ok(version));
+            }
+        }
         if is_source(raw) {
             return other_source(raw.to_string());
         }
-        // An aliased edge records `<upstream>@<version>`; the alias target must
-        // be the package we are about to compare against.
+        // Check a bare legacy peer suffix before treating its @ as the
+        // separator in an alias. Underscores in package names are valid.
+        let bare = if self.legacy_paths {
+            strip_legacy_peer_suffix(raw)
+        } else {
+            raw
+        };
+        if bare != raw {
+            return pnpm_alias(request.local_key, request, classify_version(bare));
+        }
         if let Some((name, version)) = split_name(raw) {
-            if name != request.upstream {
-                return other_source(format!("alias of {name}"));
-            }
-            return classify_version(version);
+            return pnpm_alias(name, request, classify_version(version));
         }
         classify_version(raw)
+    }
+}
+
+fn valid_pnpm_name(name: &str) -> bool {
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'~'))
+    };
+    if let Some(scoped) = name.strip_prefix('@') {
+        scoped
+            .split_once('/')
+            .is_some_and(|(scope, name)| valid_part(scope) && valid_part(name))
+    } else {
+        valid_part(name)
+    }
+}
+
+// The shared Version parser also accepts Python syntax. A legacy registry
+// locator must have a three-component release and no path or protocol syntax.
+fn legacy_pnpm_version(raw: &str) -> Option<Version> {
+    let release = raw.split(['-', '+']).next()?;
+    if release.split('.').count() != 3
+        || !release.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        || !raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+    {
+        return None;
+    }
+    Version::from_str(raw).ok()
+}
+
+fn strip_legacy_peer_suffix(raw: &str) -> &str {
+    match raw.split_once('_') {
+        Some((version, suffix)) if !suffix.is_empty() && legacy_pnpm_version(version).is_some() => {
+            version
+        }
+        _ => raw,
+    }
+}
+
+fn pnpm_alias(name: &str, request: &Request<'_>, version: Resolution) -> Resolution {
+    if name == request.upstream {
+        version
+    } else {
+        other_source(format!("alias of {name}"))
     }
 }
 
@@ -360,41 +461,87 @@ impl PnpmLock {
 ///
 /// v1 (`dependencies` only) records the root project and nothing else, so
 /// members have no importer.
-pub enum NpmLock {
-    Packages(serde_json::Map<String, serde_json::Value>),
-    Legacy(serde_json::Map<String, serde_json::Value>),
+pub struct NpmLock(NpmRecords);
+
+enum NpmRecords {
+    Packages(HashMap<String, NpmPackage>),
+    Legacy(HashMap<String, NpmLegacyPackage>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NpmDocument {
+    lockfile_version: u64,
+    packages: Option<HashMap<String, NpmPackage>>,
+    #[serde(default)]
+    dependencies: HashMap<String, NpmLegacyPackage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NpmPackage {
+    #[serde(flatten)]
+    edges: DeclaredEdges,
+    name: Option<String>,
+    version: Option<String>,
+    resolved: Option<String>,
+    #[serde(default)]
+    link: bool,
+    #[serde(default)]
+    in_bundle: bool,
+}
+
+#[derive(Deserialize)]
+struct NpmLegacyPackage {
+    version: Option<String>,
+    resolved: Option<String>,
+    #[serde(default)]
+    bundled: bool,
+    #[serde(flatten)]
+    _children: NpmLegacyChildren,
+}
+
+#[derive(Deserialize)]
+struct NpmLegacyChildren {
+    #[serde(default, rename = "dependencies")]
+    _dependencies: HashMap<String, NpmLegacyPackage>,
 }
 
 impl NpmLock {
-    const EDGE_FIELDS: [&'static str; 4] = [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ];
-
     fn parse(content: &str) -> Result<Self> {
-        let parsed: serde_json::Value = serde_json::from_str(content)?;
-        if let Some(packages) = parsed.get("packages").and_then(|v| v.as_object()) {
-            return Ok(NpmLock::Packages(packages.clone()));
-        }
-        let deps = parsed
-            .get("dependencies")
-            .and_then(|v| v.as_object())
-            .cloned()
-            .unwrap_or_default();
-        Ok(NpmLock::Legacy(deps))
+        anyhow::ensure!(
+            content.trim_start().starts_with('{'),
+            "expected an npm lock object"
+        );
+        let parsed: NpmDocument = serde_json::from_str(content)?;
+        let records = match parsed.lockfile_version {
+            1 => {
+                anyhow::ensure!(
+                    parsed.packages.is_none(),
+                    "npm lockfileVersion 1 has no packages map"
+                );
+                NpmRecords::Legacy(parsed.dependencies)
+            }
+            2 | 3 => NpmRecords::Packages(
+                parsed
+                    .packages
+                    .context("npm lock is missing its packages map")?,
+            ),
+            // v4 introduced patched packages, which this reader cannot certify.
+            version => anyhow::bail!("unsupported npm lockfileVersion {version}"),
+        };
+        Ok(Self(records))
     }
 
     fn lookup(&self, request: &Request<'_>) -> Resolution {
-        match self {
-            NpmLock::Packages(packages) => Self::lookup_packages(packages, request),
-            NpmLock::Legacy(deps) => Self::lookup_legacy(deps, request),
+        match &self.0 {
+            NpmRecords::Packages(packages) => Self::lookup_packages(packages, request),
+            NpmRecords::Legacy(deps) => Self::lookup_legacy(deps, request),
         }
     }
 
     fn lookup_packages(
-        packages: &serde_json::Map<String, serde_json::Value>,
+        packages: &HashMap<String, NpmPackage>,
         request: &Request<'_>,
     ) -> Resolution {
         let importer = if request.importer == "." {
@@ -405,11 +552,7 @@ impl NpmLock {
         let Some(record) = packages.get(importer) else {
             return consumer_missing();
         };
-        match recorded_edge(record, &Self::EDGE_FIELDS, request) {
-            None => return edge_missing(),
-            Some(false) => return stale(),
-            Some(true) => {}
-        }
+        record.edges.check(request)?;
 
         // Node resolution: the importer's own node_modules, then each ancestor.
         let mut dir = importer;
@@ -429,40 +572,37 @@ impl NpmLock {
         }
     }
 
-    fn classify_entry(entry: &serde_json::Value, request: &Request<'_>) -> Resolution {
-        if entry.get("link").and_then(serde_json::Value::as_bool) == Some(true) {
-            let target = entry
-                .get("resolved")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
+    fn classify_entry(entry: &NpmPackage, request: &Request<'_>) -> Resolution {
+        if entry.link {
+            let target = entry.resolved.as_deref().unwrap_or("?");
             return other_source(format!("link to {target}"));
         }
         // A bundled copy ships inside its parent's tarball; its version is
         // informational and says nothing about a registry release.
-        if entry.get("inBundle").and_then(serde_json::Value::as_bool) == Some(true) {
+        if entry.in_bundle {
             return Err(UnknownReason::OtherSource(
                 "the installed copy is bundled inside another package".to_string(),
             ));
         }
-        if let Some(resolved) = entry.get("resolved").and_then(|v| v.as_str())
+        if let Some(resolved) = entry.resolved.as_deref()
             && !is_registry_tarball(resolved, request.upstream)
         {
             return other_source(resolved.to_string());
         }
         // An aliased install records the real package under `name`.
-        if let Some(name) = entry.get("name").and_then(|v| v.as_str())
+        if let Some(name) = entry.name.as_deref()
             && name != request.upstream
         {
             return other_source(format!("alias of {name}"));
         }
-        match entry.get("version").and_then(|v| v.as_str()) {
+        match entry.version.as_deref() {
             Some(version) => classify_version(version),
             None => unreadable_version("<no version>".to_string()),
         }
     }
 
     fn lookup_legacy(
-        deps: &serde_json::Map<String, serde_json::Value>,
+        deps: &HashMap<String, NpmLegacyPackage>,
         request: &Request<'_>,
     ) -> Resolution {
         if request.importer != "." {
@@ -471,16 +611,16 @@ impl NpmLock {
         let Some(entry) = deps.get(request.local_key) else {
             return edge_missing();
         };
-        let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
+        let Some(version) = entry.version.as_deref() else {
             return unreadable_version("<no version>".to_string());
         };
         // Source checks first: they apply to aliased entries too.
-        if entry.get("bundled").and_then(serde_json::Value::as_bool) == Some(true) {
+        if entry.bundled {
             return Err(UnknownReason::OtherSource(
                 "the installed copy is bundled inside another package".to_string(),
             ));
         }
-        if let Some(resolved) = entry.get("resolved").and_then(|v| v.as_str())
+        if let Some(resolved) = entry.resolved.as_deref()
             && !is_registry_tarball(resolved, request.upstream)
         {
             return other_source(resolved.to_string());
@@ -527,50 +667,89 @@ fn is_registry_tarball(resolved: &str, upstream: &str) -> bool {
 /// prefixes the member's paths with `./` so they do not collide; that case is
 /// recognized from `packages[<member name>]` not being the workspace itself.
 pub struct BunLock {
-    workspaces: serde_json::Map<String, serde_json::Value>,
-    packages: serde_json::Map<String, serde_json::Value>,
-    /// Set for a `configVersion` this reader has not been checked against.
-    unsupported: Option<String>,
+    workspaces: HashMap<String, BunWorkspace>,
+    packages: HashMap<String, BunPackage>,
+    unsupported_config: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BunDocument {
+    lockfile_version: u64,
+    #[serde(default)]
+    config_version: u64,
+    workspaces: HashMap<String, BunWorkspace>,
+    // Bun treats an omitted packages map as empty.
+    #[serde(default)]
+    packages: HashMap<String, BunPackage>,
+}
+
+#[derive(Deserialize)]
+struct BunWorkspace {
+    #[serde(flatten)]
+    edges: DeclaredEdges,
+    name: Option<String>,
+}
+
+struct BunPackage {
+    descriptor: String,
+}
+
+impl<'de> Deserialize<'de> for BunPackage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PackageVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PackageVisitor {
+            type Value = BunPackage;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Bun package array beginning with a descriptor string")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let descriptor = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                // The remaining tuple fields differ by source type.
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(BunPackage { descriptor })
+            }
+        }
+
+        deserializer.deserialize_seq(PackageVisitor)
+    }
 }
 
 impl BunLock {
-    const EDGE_FIELDS: [&'static str; 4] = [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ];
-
     fn parse(content: &str) -> Result<Self> {
-        let parsed: serde_json::Value = serde_json::from_str(&strip_jsonc(content))?;
-        let object = |key: &str| {
-            parsed
-                .get(key)
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default()
-        };
-        // `configVersion` 0 and 1 select install defaults (hoisted vs isolated
-        // linker) but serialize the same key scheme. A later value is not one
-        // this reader knows.
-        let unsupported = parsed
-            .get("configVersion")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|v| *v > 1)
-            .map(|v| format!("bun.lock configVersion {v} is newer than ncu understands"));
+        let content = strip_jsonc(content);
+        anyhow::ensure!(
+            content.trim_start().starts_with('{'),
+            "expected a Bun lock object"
+        );
+        let parsed: BunDocument = serde_json::from_str(&content)?;
+        // v2 keeps v1's layout. v3 introduces scoped overrides, which this
+        // reader does not model.
+        anyhow::ensure!(
+            parsed.lockfile_version <= 2,
+            "unsupported Bun lockfileVersion {}",
+            parsed.lockfile_version
+        );
+        // configVersion selects install defaults independently of the format.
         Ok(Self {
-            workspaces: object("workspaces"),
-            packages: object("packages"),
-            unsupported,
+            workspaces: parsed.workspaces,
+            packages: parsed.packages,
+            unsupported_config: (parsed.config_version > 1).then_some(parsed.config_version),
         })
     }
 
     fn descriptor(&self, key: &str) -> Option<&str> {
         self.packages
             .get(key)
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
+            .map(|package| package.descriptor.as_str())
     }
 
     fn lookup(&self, request: &Request<'_>) -> Resolution {
@@ -579,22 +758,20 @@ impl BunLock {
         } else {
             request.importer
         };
-        if let Some(reason) = &self.unsupported {
-            return Err(UnknownReason::UnsupportedResolution(reason.clone()));
+        if let Some(version) = self.unsupported_config {
+            return Err(UnknownReason::UnsupportedResolution(format!(
+                "bun.lock configVersion {version} is newer than ncu understands"
+            )));
         }
         let Some(workspace) = self.workspaces.get(importer) else {
             return consumer_missing();
         };
-        match recorded_edge(workspace, &Self::EDGE_FIELDS, request) {
-            None => return edge_missing(),
-            Some(false) => return stale(),
-            Some(true) => {}
-        }
+        workspace.edges.check(request)?;
 
         let local = request.local_key;
         let mut keys = Vec::new();
         if !importer.is_empty() {
-            let Some(name) = workspace.get("name").and_then(|v| v.as_str()) else {
+            let Some(name) = workspace.name.as_deref() else {
                 return Err(UnknownReason::UnclearOwnership(
                     "bun.lock records this workspace without a name".to_string(),
                 ));
@@ -755,13 +932,6 @@ impl YarnLock {
     }
 
     fn lookup(&self, request: &Request<'_>) -> Resolution {
-        // A peer range is a constraint on what the consumer provides, not a
-        // request yarn resolves, so no descriptor entry belongs to it.
-        if request.section == "peerDependencies" {
-            return Err(UnknownReason::UnsupportedResolution(
-                "yarn does not resolve peer declarations on their own".to_string(),
-            ));
-        }
         if self.berry && !self.workspaces.iter().any(|w| w == request.importer) {
             return consumer_missing();
         }
@@ -1118,6 +1288,88 @@ packages:
         assert!(lock.lookup(&req(".", "lodash", "^4.0.0")).is_err());
     }
 
+    #[test]
+    fn pnpm_legacy_registry_aliases_and_peer_suffixes() {
+        let v5 = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            r"lockfileVersion: 5.4
+specifiers:
+  old: npm:@scope/foo@^1
+  bar: ^1
+  path: ^1
+dependencies:
+  old: /@scope/foo/1.2.0_react@17.0.2
+  bar: 1.4.0_react@17.0.2
+  path: /opt/path/1.2.0
+",
+        );
+        let v6 = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            r"lockfileVersion: '6.0'
+dependencies:
+  old:
+    specifier: npm:@scope/foo@^1
+    version: /@scope/foo@1.2.0(react@17.0.2)
+",
+        );
+        let mut alias = req(".", "old", "npm:@scope/foo@^1");
+        alias.upstream = "@scope/foo";
+        assert_eq!(v5.lookup(&alias), resolved("1.2.0"));
+        assert_eq!(v6.lookup(&alias), resolved("1.2.0"));
+        assert_eq!(v5.lookup(&req(".", "bar", "^1")), resolved("1.4.0"));
+        assert!(matches!(
+            v5.lookup(&req(".", "path", "^1")),
+            Err(UnknownReason::OtherSource(_))
+        ));
+        alias.upstream = "@scope/other";
+        assert!(matches!(
+            v6.lookup(&alias),
+            Err(UnknownReason::OtherSource(_))
+        ));
+    }
+
+    #[test]
+    fn a_dev_install_cannot_supply_the_peer_declaration() {
+        let pnpm = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            r"lockfileVersion: '9.0'
+devDependencies:
+  react:
+    specifier: ^18.2.0
+    version: 18.2.0
+",
+        );
+        let npm = load(
+            ".json",
+            LockfileType::Npm,
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"devDependencies":{"react":"^18.2.0"},"peerDependencies":{"react":">=17"}},
+                "node_modules/react":{"version":"18.2.0"}
+            }}"#,
+        );
+        let bun = load(
+            ".lock",
+            LockfileType::Bun,
+            r#"{"lockfileVersion":1,"workspaces":{
+                "":{"devDependencies":{"react":"^18.2.0"},"peerDependencies":{"react":">=17"}}
+            },"packages":{"react":["react@18.2.0","",{},"sha512-test"]}}"#,
+        );
+        let mut peer = req(".", "react", ">=17");
+        peer.section = "peerDependencies";
+        let mut dev = req(".", "react", "^18.2.0");
+        dev.section = "devDependencies";
+        for lock in [pnpm, npm, bun] {
+            assert!(matches!(
+                lock.lookup(&peer),
+                Err(UnknownReason::UnsupportedResolution(_))
+            ));
+            assert_eq!(lock.lookup(&dev), resolved("18.2.0"));
+        }
+    }
+
     // --- npm ---
 
     const NPM_WORKSPACE: &str = r#"{
@@ -1308,6 +1560,7 @@ packages:
             ".lock",
             LockfileType::Bun,
             r#"{
+  "lockfileVersion": 1,
   "workspaces": {
     "": { "dependencies": { "foo": "^1.0.0" } },
     "packages/foo": { "name": "foo", "dependencies": { "bar": "^1.0.0" } }
@@ -1333,6 +1586,7 @@ packages:
             ".lock",
             LockfileType::Bun,
             r#"{
+  "lockfileVersion": 1,
   "configVersion": 1,
   "workspaces": {
     "": { "dependencies": { "foo": "^1.0.0" } },
@@ -1356,7 +1610,7 @@ packages:
         let lock = load(
             ".lock",
             LockfileType::Bun,
-            r#"{ "configVersion": 7, "workspaces": { "": { "dependencies": { "a": "^1" } } },
+            r#"{ "lockfileVersion": 1, "configVersion": 7, "workspaces": { "": { "dependencies": { "a": "^1" } } },
                  "packages": { "a": ["a@1.0.0", "", {}, "x"] } }"#,
         );
         assert!(lock.lookup(&req(".", "a", "^1")).is_err());
@@ -1369,6 +1623,56 @@ packages:
             lock.lookup(&req(".", "x", "^1")),
             Err(UnknownReason::UnreadableLock(_))
         ));
+    }
+
+    #[test]
+    fn malformed_or_unsupported_json_locks_fail_to_load() {
+        for body in [
+            "[]",
+            "{}",
+            r#"{"lockfileVersion":2,"dependencies":{}}"#,
+            r#"{"lockfileVersion":3,"packages":[]}"#,
+            r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"a":4}}}}"#,
+            r#"{"lockfileVersion":3,"packages":{"node_modules/a":{"link":"true"}}}"#,
+            r#"{"lockfileVersion":1,"dependencies":{"a":[]}}"#,
+            r#"{"lockfileVersion":99,"packages":{}}"#,
+        ] {
+            assert_lock_load_error(".json", LockfileType::Npm, body);
+        }
+        for body in [
+            "[]",
+            "{}",
+            r#"{"lockfileVersion":1,"workspaces":{"":[]}}"#,
+            r#"{"lockfileVersion":1,"workspaces":{},"packages":[]}"#,
+            r#"{"lockfileVersion":1,"workspaces":{},"packages":{"a":[]}}"#,
+            r#"{"lockfileVersion":1,"workspaces":{},"packages":{"a":[4]}}"#,
+            r#"{"lockfileVersion":1,"configVersion":"1","workspaces":{}}"#,
+            r#"{"lockfileVersion":99,"workspaces":{}}"#,
+        ] {
+            assert_lock_load_error(".lock", LockfileType::Bun, body);
+        }
+    }
+
+    fn assert_lock_load_error(suffix: &str, kind: LockfileType, body: &str) {
+        let mut file = NamedTempFile::with_suffix(suffix).unwrap();
+        write!(file, "{body}").unwrap();
+        assert!(
+            LockIndex::load(file.path(), kind, &LockContext::default()).is_err(),
+            "accepted {body}"
+        );
+    }
+
+    #[test]
+    fn valid_empty_json_locks_still_report_missing_edges() {
+        let npm = load(".json", LockfileType::Npm, r#"{"lockfileVersion":1}"#);
+        let bun = load(
+            ".lock",
+            LockfileType::Bun,
+            r#"{"lockfileVersion":2,"workspaces":{"":{}}}"#,
+        );
+        for lock in [npm, bun] {
+            assert_eq!(lock.lookup(&req(".", "a", "^1")), edge_missing());
+        }
     }
 
     // --- yarn ---

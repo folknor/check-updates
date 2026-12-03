@@ -102,25 +102,6 @@ also a legal specifier, and the lock lookup then says the lock file is stale.
 
 Reported by: installed, version-model, manifests, orchestration.
 
-## STR-004 - A rewrite must admit its target by construction
-
-`with_version` returns a spec for every input and cannot say no, and the updaters accept any `VersionSpec`.
-`target_spec` and `force_spec` carry no guarantee.
-
-**Move:** a fallible constructor that returns a distinct writable type only if the rewritten constraint admits the target
-version; updaters accept nothing else. `NoWritableTarget` then has a source.
-
-Reported by: version-model, write-back.
-
-## STR-005 - Replace `(include_minor, force)` with an enum
-
-Two adjacent bools travel through `will_update` and three `apply_updates`. Swapping them compiles and turns `-um` into
-`-uf`. Four combinations encode three policies. `-g` mode re-derives the precedence as `args.minor && !args.force`.
-
-**Move:** one enum (patch, minor, latest) built once from the flags.
-
-Reported by: version-model, write-back, orchestration.
-
 ## STR-006 - Type what happened to each write
 
 ccu's `NotApplied` has no reason, pcu's has a sentence its tests match fragments of, and ncu has none. `AtomicWriteError`
@@ -318,6 +299,7 @@ Reported by: installed, manifests, registries, global, orchestration.
 - **Core:** `Dependency::original_line` (no production reads), `PackageInfo::latest_stable` and `VersionSpec::version_string` (test-only reads).
 - **Test-only callers kept for pending work:** ccu `lockfile_path` (wanted by CON-006); `wiremock` in pcu (wanted by STR-032). Delete if those land without them.
 - **Files:** `examples/environment.yml` is referenced by nothing.
+- **Fetch:** every registry client passes `None` for `latest_tag` to `core/src/fetch.rs`, so the parameter and its tag parsing and selection can go.
 
 Reported by: installed, version-model, manifests, registries, write-back, global, orchestration.
 

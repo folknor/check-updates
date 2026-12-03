@@ -4,6 +4,7 @@ use check_updates_core::installed::UnknownReason;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
+use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 use clap::Parser;
 use colored::Colorize;
 use serde::Serialize;
@@ -138,12 +139,11 @@ fn print_fetch_failures(failures: &[FetchError]) {
 /// `-f` is documented as "force update all to absolute latest", so the write is
 /// right and the row was wrong. This retargets the row onto `latest` and
 /// recomputes the severity from the same pair, for display only: `force_spec`
-/// is untouched, so `will_update` and `update_blocker` answer exactly as before
+/// is untouched, so the forced policy selects the same replacement
 /// and `apply_updates` still sees the original checks.
 fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
-    // Nothing to retarget onto: a failed lookup has no latest version, and
-    // `latest` holds a placeholder that must never become a displayed target.
-    if check.check_failed {
+    // Only rows with an available update can be retargeted.
+    if !check.has_update() {
         return check.clone();
     }
 
@@ -306,15 +306,16 @@ fn emit_json_global(checks: &[GlobalCheck], errors: &[FetchError]) -> Result<()>
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let update_mode = UpdateMode::from_flags(args.minor, args.force);
 
     if args.global {
-        run_global_mode(&args).await
+        run_global_mode(&args, update_mode).await
     } else {
-        run_project_mode(&args).await
+        run_project_mode(&args, update_mode).await
     }
 }
 
-async fn run_global_mode(args: &Args) -> Result<()> {
+async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     if args.update && !args.json {
         println!(
             "Note: --update flag is ignored in global mode. Commands will be shown instead.\n"
@@ -372,7 +373,7 @@ async fn run_global_mode(args: &Args) -> Result<()> {
             let verdict = Verdict::registry(
                 package.installed_version.as_ref(),
                 package_infos.get(&package.name),
-                args.minor && !args.force,
+                update_mode == UpdateMode::Minor,
             );
             GlobalCheck { package, verdict }
         })
@@ -403,7 +404,7 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     Ok(())
 }
 
-async fn run_project_mode(args: &Args) -> Result<()> {
+async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let project_path = args.project_path();
 
     if !project_path.exists() {
@@ -589,23 +590,11 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         // rather than being dropped: the run was asked about it, and silence
         // about it reads as "up to date" in both the table and the JSON.
         let check = match package_infos.get(&dep.name) {
-            Some(info) => resolver.resolve(dep, info, &installed),
+            Some(info) => resolver.resolve(dep, info, &installed, RequirementSyntax::Npm),
             None => DependencyCheck::unchecked(dep, installed),
         };
         checks.push(check);
     }
-
-    if args.json {
-        // Apply updates as a side effect if requested, then emit JSON (no human text).
-        if args.update {
-            let updater = FileUpdater::new();
-            let _ = updater.apply_updates(&checks, args.minor, args.force)?;
-        }
-        emit_json_project(&checks, &errors, &warnings, &unchecked)?;
-        return Ok(());
-    }
-
-    print_warnings(&warnings);
 
     // In update mode only list what the severity filter will actually write,
     // so -u/-um never claim to have applied a major bump they skipped.
@@ -617,9 +606,22 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // Under `-uf` the rows are retargeted onto `latest` first, because that is
     // what `apply_updates` will write. The retargeting is a display copy; the
     // write below still goes through `checks`.
-    let forced_display: Option<Vec<DependencyCheck>> =
-        (args.update && args.force).then(|| checks.iter().map(retarget_forced).collect());
+    let forced_display: Option<Vec<DependencyCheck>> = (args.update
+        && update_mode == UpdateMode::Latest)
+        .then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
+
+    if args.json {
+        // Apply updates as a side effect if requested, then emit JSON (no human text).
+        if args.update {
+            let updater = FileUpdater::new();
+            let _ = updater.apply_updates(&checks, update_mode)?;
+        }
+        emit_json_project(display_checks, &errors, &warnings, &unchecked)?;
+        return Ok(());
+    }
+
+    print_warnings(&warnings);
 
     let to_render: Vec<&DependencyCheck> = display_checks
         .iter()
@@ -631,21 +633,18 @@ async fn run_project_mode(args: &Args) -> Result<()> {
             if c.check_failed {
                 return !args.update;
             }
-            c.has_update() && (!args.update || c.will_update(args.minor, args.force))
+            c.has_update() && (!args.update || c.will_update(update_mode))
         })
         .collect();
 
-    // Updates that exist but fall outside the requested severity filter. A row
-    // `-uf` could not write either is counted separately: telling the user to
-    // "run -uf" for it would be false, and in update mode this count is the
-    // only place such a row surfaces at all.
-    let skipped: HashSet<&str> = checks
+    // Count policy skips and targets that have no writable replacement.
+    let skipped: HashSet<&str> = display_checks
         .iter()
-        .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(args.minor, args.force))
+        .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(update_mode))
         .map(|c| c.dependency.name.as_str())
         .collect();
     let skipped = skipped.len();
-    let blocked: HashSet<&str> = checks
+    let blocked: HashSet<&str> = display_checks
         .iter()
         .filter(|c| !c.is_actionable())
         .map(|c| c.dependency.name.as_str())
@@ -668,7 +667,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // Apply updates if requested
     if args.update {
         let updater = FileUpdater::new();
-        let result = updater.apply_updates(&checks, args.minor, args.force)?;
+        let result = updater.apply_updates(&checks, update_mode)?;
         let mut commands: Vec<&str> = workspace
             .manifests
             .iter()
@@ -682,14 +681,12 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         commands.dedup();
         result.print_summary(&commands);
 
-        if skipped > 0 && !args.force {
-            println!(
-                "{skipped} update(s) outside the selected severity were skipped. Run -uf to force upgrade all."
-            );
+        if skipped > 0 && update_mode != UpdateMode::Latest {
+            println!("{skipped} update(s) skipped under the selected policy.");
         }
         if blocked > 0 {
             println!(
-                "{blocked} update(s) cannot be written by -u even with --force; run without -u to see them and why."
+                "{blocked} update(s) have no writable target under the selected policy. See --json for the reasons."
             );
         }
     } else if to_render.iter().any(|c| !c.check_failed) {

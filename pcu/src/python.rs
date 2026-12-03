@@ -1,4 +1,4 @@
-use crate::uv_python::{UvPythonDiscovery, UvPythonError, UvPythonInfo, uv_python_list};
+use crate::uv_python::{PythonReleases, UvPythonDiscovery, uv_python_list};
 use check_updates_core::Version;
 use std::path::PathBuf;
 use std::process::Command;
@@ -117,55 +117,67 @@ pub fn detect_python_version() -> Option<(Version, PythonSource)> {
     None
 }
 
-/// Latest versions uv knows about: (latest in `current`'s series, latest overall).
+/// Latest CPython versions uv knows about (in the given series, and overall).
 ///
-/// Uses uv's own list of available Python versions as the source of truth,
-/// since endoflife.date may report versions that uv hasn't built yet. The
-/// listing is fetched once per process and shared with `uv_python.rs`.
+/// Uses uv's own list of available builds, since endoflife.date may report
+/// versions that uv hasn't built yet.
 pub fn fetch_latest_python_versions(
     current: &Version,
 ) -> Result<(Option<Version>, Option<Version>), String> {
     let stdout = uv_python_list().map_err(|e| e.to_string())?;
-    let discovery = UvPythonDiscovery::new();
-    let all = discovery
-        .parse_uv_python_list(stdout)
-        .map_err(|e| e.to_string())?;
-
-    latest_from_listing(current, &all)
+    latest_from_listing(current, stdout)
 }
 
-/// The decision half of [`fetch_latest_python_versions`], split out so the
-/// baseline rule is testable from a fixture without running `uv`.
 fn latest_from_listing(
     current: &Version,
-    all: &[UvPythonInfo],
+    listing: &str,
 ) -> Result<(Option<Version>, Option<Version>), String> {
-    // Same guard global mode applies in `UvPythonDiscovery::checks_from_versions`.
-    // "Latest available" is only a fact if the listing contains builds that are
-    // not yet installed; `--only-installed`, `UV_PYTHON_DOWNLOADS=never` and
-    // `--offline` all suppress those rows, and then the maximum over the listing
-    // is just the installed interpreter reported back as the latest - a false
-    // negative that no failure count would ever show. The two code paths in this
-    // tool answer the same question, so they answer it the same way: say the
-    // latest is unknown rather than assert something we did not determine.
-    if !all.iter().any(|v| !v.is_installed) {
-        return Err(UvPythonError::NoDownloadBaseline.to_string());
+    let rows = UvPythonDiscovery::new().parse_uv_python_list(listing);
+    let releases = PythonReleases::from_listing(&rows).map_err(|e| e.to_string())?;
+    Ok((
+        releases.latest_in_series(current).cloned(),
+        releases.latest_overall().cloned(),
+    ))
+}
+
+/// Query the same interpreter that supplied the displayed version.
+fn implementation_of(source: &PythonSource) -> Option<String> {
+    let program = match source {
+        PythonSource::Venv(path) => path.as_os_str(),
+        PythonSource::Path(command) => std::ffi::OsStr::new(command),
+    };
+    // Older interpreters, including Python 2, lack sys.implementation.
+    // Remove the working directory from the import path before the fallback.
+    let script = concat!(
+        "import sys\n",
+        "if hasattr(sys, 'implementation'):\n",
+        "    print(sys.implementation.name)\n",
+        "else:\n",
+        "    sys.path = [path for path in sys.path if path]\n",
+        "    import platform\n",
+        "    print(platform.python_implementation().lower())",
+    );
+    let output = Command::new(program)
+        .args(["-E", "-S", "-c", script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
 
-    let current_series = format!("{}.{}", current.major, current.minor);
-    let mut in_series: Option<Version> = None;
-    let mut overall: Option<Version> = None;
-    for info in all {
-        let series = format!("{}.{}", info.version.major, info.version.minor);
-        if series == current_series && in_series.as_ref().is_none_or(|b| info.version > *b) {
-            in_series = Some(info.version.clone());
-        }
-        if overall.as_ref().is_none_or(|b| info.version > *b) {
-            overall = Some(info.version.clone());
-        }
+    let implementation = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if implementation.is_empty() {
+        return None;
     }
+    Some(implementation.to_string())
+}
 
-    Ok((in_series, overall))
+fn require_cpython(implementation: Option<&str>) -> Result<(), String> {
+    match implementation {
+        Some("cpython") => Ok(()),
+        Some(name) => Err(format!("Python release checks are unavailable for {name}")),
+        None => Err("could not determine the Python interpreter implementation".to_string()),
+    }
 }
 
 /// Get Python info (current version and optionally latest available)
@@ -173,7 +185,10 @@ pub fn get_python_info(check_latest: bool) -> Option<PythonInfo> {
     let (current, source) = detect_python_version()?;
 
     let (latest, latest_overall, latest_unknown_reason) = if check_latest {
-        match fetch_latest_python_versions(&current) {
+        let implementation = implementation_of(&source);
+        match require_cpython(implementation.as_deref())
+            .and_then(|()| fetch_latest_python_versions(&current))
+        {
             Ok((latest, overall)) => (latest, overall, None),
             Err(reason) => (None, None, Some(reason)),
         }
@@ -232,31 +247,30 @@ mod tests {
         assert!(!newest.newer_series_available());
     }
 
-    fn listing(output: &str) -> Vec<UvPythonInfo> {
-        UvPythonDiscovery::new()
-            .parse_uv_python_list(output)
-            .unwrap()
-    }
-
     // The false negative global mode already refuses: with no download-available
     // rows the maximum over the listing is the installed interpreter itself, so
     // reporting it as "latest" would assert something the listing did not say.
     #[test]
     fn listing_without_download_rows_is_unknown_not_up_to_date() {
-        let all = listing("cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\n");
-        let err = latest_from_listing(&Version::from_str("3.12.2").unwrap(), &all).unwrap_err();
+        let listing = "cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\ncpython-3.12.99-linux-x86_64-gnu    some-marker\n";
+        let err = latest_from_listing(&Version::from_str("3.12.2").unwrap(), listing).unwrap_err();
         assert!(err.contains("no download-available rows"));
     }
 
     #[test]
     fn download_rows_give_both_in_series_and_overall_latest() {
-        let all = listing(
-            "cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\ncpython-3.12.12-linux-x86_64-gnu    <download available>\ncpython-3.14.1-linux-x86_64-gnu    <download available>\n",
-        );
+        let listing = "cpython-3.12.2-linux-x86_64-gnu    /usr/bin/python3.12\ncpython-3.12.12-linux-x86_64-gnu    <download available>\ncpython-3.14.1-linux-x86_64-gnu    <download available>\ncpython-3.99.0-linux-x86_64-gnu    unknown status\n";
         let (in_series, overall) =
-            latest_from_listing(&Version::from_str("3.12.2").unwrap(), &all).unwrap();
+            latest_from_listing(&Version::from_str("3.12.2").unwrap(), listing).unwrap();
         assert_eq!(in_series.unwrap().to_string(), "3.12.12");
         assert_eq!(overall.unwrap().to_string(), "3.14.1");
+    }
+
+    #[test]
+    fn only_cpython_can_use_the_cpython_release_catalog() {
+        assert!(require_cpython(Some("cpython")).is_ok());
+        assert!(require_cpython(Some("pypy")).unwrap_err().contains("pypy"));
+        assert!(require_cpython(None).is_err());
     }
 
     #[test]
