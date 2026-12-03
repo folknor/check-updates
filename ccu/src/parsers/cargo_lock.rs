@@ -15,7 +15,8 @@
 
 use crate::registry::RegistryId;
 use anyhow::{Context, Result};
-use check_updates_core::{Installed, Version};
+use check_updates_core::Version;
+use check_updates_core::installed::UnknownReason;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
@@ -147,10 +148,9 @@ impl CargoLock {
     }
 
     /// Resolve one consumer's declaration.
-    pub fn installed(&self, request: &LockRequest<'_>) -> Installed {
-        let unknown = |reason: String| Installed::Unknown(reason);
+    pub fn installed(&self, request: &LockRequest<'_>) -> Result<Version, UnknownReason> {
         if let Some(reason) = &self.malformed {
-            return unknown(reason.clone());
+            return Err(UnknownReason::UnreadableLock(reason.clone()));
         }
 
         // The consumer is a local package: no source.
@@ -162,16 +162,16 @@ impl CargoLock {
         let consumer = match consumers.as_slice() {
             [one] => *one,
             [] => {
-                return unknown(format!(
+                return Err(UnknownReason::ConsumerMissing(format!(
                     "Cargo.lock has no entry for package {}; run cargo build",
                     request.consumer
-                ));
+                )));
             }
             _ => {
-                return unknown(format!(
+                return Err(UnknownReason::Ambiguous(format!(
                     "Cargo.lock has several local packages named {}",
                     request.consumer
-                ));
+                )));
             }
         };
 
@@ -180,7 +180,9 @@ impl CargoLock {
         for edge in &consumer.dependencies {
             let Some(parsed) = Edge::parse(edge) else {
                 if edge.split_whitespace().next() == Some(request.crate_name) || edge.is_empty() {
-                    return unknown(format!("Cargo.lock edge {edge:?} could not be read"));
+                    return Err(UnknownReason::UnreadableEntry(format!(
+                        "Cargo.lock edge {edge:?} could not be read"
+                    )));
                 }
                 continue;
             };
@@ -192,18 +194,18 @@ impl CargoLock {
             match matches.as_slice() {
                 [one] => targets.push(one),
                 _ => {
-                    return unknown(format!(
+                    return Err(UnknownReason::Ambiguous(format!(
                         "Cargo.lock edge {edge:?} does not name exactly one package"
-                    ));
+                    )));
                 }
             }
         }
 
         if targets.is_empty() {
-            return unknown(format!(
+            return Err(UnknownReason::EdgeMissing(format!(
                 "Cargo.lock has no {} edge for {}; run cargo build",
                 request.crate_name, request.consumer
-            ));
+            )));
         }
         // Edges to the same name from another *registry* belong to other
         // declarations and do not make this one ambiguous. Path and git edges
@@ -216,63 +218,54 @@ impl CargoLock {
                 || !is_registry_source(p.source.as_deref())
         });
         if targets.is_empty() {
-            return unknown(format!(
+            return Err(UnknownReason::OtherSource(format!(
                 "Cargo.lock locks {} from a different source than the declaration names ({all_targets} edge(s))",
                 request.crate_name
-            ));
+            )));
         }
         // Several edges to one crate means several declarations locked it - now
         // or before the manifest was last edited. The lock does not record which
         // edge belongs to which table, so none of them proves this one.
         if targets.len() > 1 {
-            return unknown(format!(
+            return Err(UnknownReason::Ambiguous(format!(
                 "{} has several Cargo.lock edges to {} and the lock does not record which declaration each belongs to",
                 request.consumer, request.crate_name
-            ));
+            )));
         }
 
         let Ok(requirement) = semver::VersionReq::parse(request.requirement.trim()) else {
-            return unknown(format!(
+            return Err(UnknownReason::UnsupportedResolution(format!(
                 "requirement {:?} could not be evaluated",
                 request.requirement
-            ));
+            )));
         };
-        let satisfying: Vec<&LockPackage> = targets
-            .into_iter()
-            .filter(|p| semver::Version::parse(&p.version).is_ok_and(|v| requirement.matches(&v)))
-            .collect();
-        let locked = match satisfying.as_slice() {
-            [one] => *one,
-            [] => {
-                return unknown(
-                    "Cargo.lock was written for a different requirement; run cargo update"
-                        .to_string(),
-                );
-            }
-            _ => {
-                return unknown(format!(
-                    "several locked versions of {} satisfy {:?}",
-                    request.crate_name, request.requirement
-                ));
-            }
-        };
-
-        if locked.replaced {
-            return unknown(format!("{} is redirected by [replace]", request.crate_name));
-        }
-        if !request.expected.matches(locked.source.as_deref()) {
-            return unknown(format!(
-                "{} is locked from a path, git or other source than the declared registry",
-                request.crate_name
-            ));
-        }
-        match Version::from_str(&locked.version) {
-            Ok(version) => Installed::Locked(version),
-            Err(_) => unknown(format!(
+        let locked = targets[0];
+        let unreadable = || {
+            UnknownReason::UnreadableEntry(format!(
                 "locked version {:?} could not be read",
                 locked.version
-            )),
+            ))
+        };
+        let cargo_version = semver::Version::parse(&locked.version).map_err(|_| unreadable())?;
+        if !requirement.matches(&cargo_version) {
+            return Err(UnknownReason::Stale(
+                "Cargo.lock was written for a different requirement; run cargo update".to_string(),
+            ));
         }
+
+        if locked.replaced {
+            return Err(UnknownReason::Redirected(format!(
+                "{} is redirected by [replace]",
+                request.crate_name
+            )));
+        }
+        if !request.expected.matches(locked.source.as_deref()) {
+            return Err(UnknownReason::OtherSource(format!(
+                "{} is locked from a path, git or other source than the declared registry",
+                request.crate_name
+            )));
+        }
+        Version::from_str(&locked.version).map_err(|_| unreadable())
     }
 }
 
@@ -408,7 +401,7 @@ source = "sparse+https://b.test/"
         let mut req = request("app", "foo", ">=1");
         assert_eq!(lock.installed(&req), locked("1.0.0"));
         req.patched = true;
-        assert!(matches!(lock.installed(&req), Installed::Unknown(_)));
+        assert!(lock.installed(&req).is_err());
     }
 
     // A private registry crate and a crates.io crate of one name: each
@@ -446,7 +439,7 @@ source = "sparse+https://private.test/index/"
 
         let other = RegistryId::sparse("sparse+https://elsewhere.test/").unwrap();
         req.expected = Expected::Registry(&other);
-        assert!(matches!(lock.installed(&req), Installed::Unknown(_)));
+        assert!(lock.installed(&req).is_err());
     }
 
     // A path edge (a [patch] may have redirected this declaration there)
@@ -471,18 +464,15 @@ version = "2.0.0"
 "#,
         )
         .unwrap();
-        assert!(matches!(
-            lock.installed(&request("app", "foo", ">=1")),
-            Installed::Unknown(_)
-        ));
+        assert!(lock.installed(&request("app", "foo", ">=1")).is_err());
     }
 
     fn lock() -> CargoLock {
         CargoLock::parse_str(LOCK).unwrap()
     }
 
-    fn locked(v: &str) -> Installed {
-        Installed::Locked(Version::from_str(v).unwrap())
+    fn locked(v: &str) -> Result<Version, UnknownReason> {
+        Version::from_str(v).map_err(|e| UnknownReason::UnreadableEntry(e.to_string()))
     }
 
     #[test]
@@ -498,14 +488,8 @@ version = "2.0.0"
     // requirement match is not proof.
     #[test]
     fn several_edges_to_one_crate_are_unknown() {
-        assert!(matches!(
-            lock().installed(&request("app", "syn", "1")),
-            Installed::Unknown(_)
-        ));
-        assert!(matches!(
-            lock().installed(&request("app", "syn", "2")),
-            Installed::Unknown(_)
-        ));
+        assert!(lock().installed(&request("app", "syn", "1")).is_err());
+        assert!(lock().installed(&request("app", "syn", "2")).is_err());
     }
 
     // A record that cannot be read might be the one that made an edge
@@ -530,10 +514,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 "#,
         )
         .unwrap();
-        assert!(matches!(
-            lock.installed(&request("app", "foo", "1")),
-            Installed::Unknown(_)
-        ));
+        assert!(lock.installed(&request("app", "foo", "1")).is_err());
     }
 
     // The old fallback reported the highest version anywhere in the lock.
@@ -541,11 +522,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn a_crate_the_consumer_never_locked_is_unknown() {
         assert!(matches!(
             lock().installed(&request("app", "lonely", "9")),
-            Installed::Unknown(_)
+            Err(UnknownReason::EdgeMissing(_))
         ));
         assert!(matches!(
             lock().installed(&request("nobody", "serde", "1")),
-            Installed::Unknown(_)
+            Err(UnknownReason::ConsumerMissing(_))
         ));
     }
 
@@ -553,7 +534,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn a_stale_requirement_is_unknown() {
         assert!(matches!(
             lock().installed(&request("app", "serde", "2")),
-            Installed::Unknown(_)
+            Err(UnknownReason::Stale(_))
         ));
     }
 
@@ -574,22 +555,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 "#,
         )
         .unwrap();
-        assert!(matches!(
-            lock.installed(&request("app", "foo", "1.0")),
-            Installed::Unknown(_)
-        ));
+        assert!(lock.installed(&request("app", "foo", "1.0")).is_err());
     }
 
     #[test]
     fn path_git_and_replaced_packages_are_not_crates_io_releases() {
-        assert!(matches!(
-            lock().installed(&request("app", "local", "0.3")),
-            Installed::Unknown(_)
-        ));
-        assert!(matches!(
-            lock().installed(&request("app", "gitdep", "1")),
-            Installed::Unknown(_)
-        ));
+        assert!(lock().installed(&request("app", "local", "0.3")).is_err());
+        assert!(lock().installed(&request("app", "gitdep", "1")).is_err());
 
         let replaced = CargoLock::parse_str(
             r#"
@@ -606,10 +578,7 @@ replace = "foo 1.0.0 (git+https://example.com/foo#abc)"
 "#,
         )
         .unwrap();
-        assert!(matches!(
-            replaced.installed(&request("app", "foo", "1")),
-            Installed::Unknown(_)
-        ));
+        assert!(replaced.installed(&request("app", "foo", "1")).is_err());
     }
 
     // Legacy lock files: a `[root]` table and no top-level version.

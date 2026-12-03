@@ -1,6 +1,6 @@
 use anyhow::Result;
 use check_updates_core::Version;
-use check_updates_core::global::Verdict;
+use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -412,19 +412,35 @@ fn worktree_dirty(status: &std::process::Output) -> Option<bool> {
     status.status.success().then_some(!status.stdout.is_empty())
 }
 
-/// Generate upgrade commands for outdated global crates
-///
-/// Dirty path installs may need a rebuild or advice before pulling.
-pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<String> {
+/// Generate terminal suggestions for global crates whose verdict allows an upgrade.
+pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> {
     let mut commands = Vec::new();
 
     for check in checks.iter().filter(|check| check.verdict.can_upgrade()) {
-        match (&check.package.origin, &check.verdict) {
-            (Origin::Registry, Verdict::Outdated { .. }) => {
-                commands.push(format!("cargo install {}", check.package.name));
+        let name = check.package.name.as_str();
+        let command = match (&check.package.origin, &check.verdict) {
+            (Origin::Registry, Verdict::Outdated { target, .. }) => {
+                UpgradeCommand::Command(CommandLine::new(
+                    "cargo",
+                    ["install", "--version", target.original.as_str(), "--", name],
+                ))
             }
-            (Origin::Git { git_url, .. }, Verdict::SourceDrift { .. }) => {
-                commands.push(format!("cargo install --git {git_url}"));
+            (Origin::Git { git_url, .. }, Verdict::SourceDrift { latest_hash, .. }) => {
+                let Some(rev) = latest_hash.as_deref() else {
+                    commands.push(UpgradeCommand::Comment(format!(
+                        "Find the upstream revision for {name} before reinstalling it."
+                    )));
+                    continue;
+                };
+                // Cargo defaults to the crate's default features on install. Discovery
+                // reads .crates.toml, which only gives us the package and binary names.
+                commands.push(UpgradeCommand::Comment(format!(
+                    "If {name} was installed with custom features, pass the original feature flags."
+                )));
+                UpgradeCommand::Command(CommandLine::new(
+                    "cargo",
+                    ["install", "--git", git_url, "--rev", rev, "--", name],
+                ))
             }
             (
                 Origin::Path { local_path },
@@ -434,20 +450,26 @@ pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<String> {
                     ..
                 },
             ) => {
-                let path = local_path.display();
-                let command = match (*dirty, *commits_behind) {
-                    (false, _) => format!("cd {path} && git pull && cargo install --path ."),
-                    (true, 0) => {
-                        format!("cd {path} && cargo install --path .  # uncommitted changes")
-                    }
-                    (true, n) => format!(
-                        "cd {path}  # {n} commit(s) behind with uncommitted changes: commit or stash, then: git pull && cargo install --path ."
+                match (*dirty, *commits_behind, local_path.to_str()) {
+                    // A local edit is source drift, but rebuilding it is not an upgrade.
+                    (_, 0, _) => continue,
+                    (true, n, _) => UpgradeCommand::Comment(format!(
+                        "{name} is {n} commit(s) behind with uncommitted changes in {}. Commit or stash them before upgrading.",
+                        local_path.to_string_lossy().escape_debug()
+                    )),
+                    (false, _, Some(path)) => UpgradeCommand::Command(
+                        CommandLine::new("git", ["pull", "--ff-only"])
+                            .then("cargo", ["install", "--path", ".", "--", name])
+                            .in_directory(path),
                     ),
-                };
-                commands.push(command);
+                    (false, _, None) => UpgradeCommand::Comment(format!(
+                        "Pull and reinstall {name} from its checkout. The path cannot be rendered as UTF-8."
+                    )),
+                }
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        commands.push(command);
     }
 
     commands
@@ -588,27 +610,31 @@ mod tests {
 
     #[test]
     fn test_upgrade_command_clean_path_repo_pulls() {
-        let commands = generate_upgrade_commands(&[path_check(Verdict::source(3, None, false))]);
+        let mut check = path_check(Verdict::source(3, None, false));
+        check.package.origin = Origin::Path {
+            local_path: PathBuf::from("/path with spaces"),
+        };
+        let commands = generate_upgrade_commands(&[check]);
+        assert_eq!(commands.len(), 1);
         assert_eq!(
-            commands,
-            vec!["cd /p && git pull && cargo install --path ."]
+            commands[0].to_string(),
+            "(cd -- '/path with spaces' && git pull --ff-only && cargo install --path . -- local)"
         );
     }
 
     #[test]
-    fn test_upgrade_command_dirty_but_current_path_repo_rebuilds() {
+    fn test_upgrade_command_dirty_but_current_path_repo_is_omitted() {
         let commands = generate_upgrade_commands(&[path_check(Verdict::source(0, None, true))]);
-        assert_eq!(commands.len(), 1);
-        assert!(commands[0].starts_with("cd /p && cargo install --path ."));
-        assert!(!commands[0].contains("git pull"));
+        assert!(commands.is_empty());
     }
 
     #[test]
     fn test_upgrade_command_dirty_and_behind_path_repo_does_not_pull() {
         let commands = generate_upgrade_commands(&[path_check(Verdict::source(3, None, true))]);
-        assert_eq!(commands.len(), 1);
-        assert!(commands[0].contains("commit or stash"));
-        assert!(!commands[0].starts_with("cd /p && git pull"));
+        assert!(matches!(
+            commands.as_slice(),
+            [UpgradeCommand::Comment(message)] if message.contains("Commit or stash")
+        ));
     }
 
     #[test]
@@ -653,7 +679,7 @@ mod tests {
     #[test]
     fn test_generate_upgrade_commands() {
         let installed = "0.26.1".parse().unwrap();
-        let latest = "0.27.0".parse().unwrap();
+        let latest = "0.27.0-rc.1".parse().unwrap();
         let checks = [
             GlobalCheck {
                 verdict: Verdict::compare(&installed, &latest, &latest),
@@ -678,12 +704,16 @@ mod tests {
             },
         ];
 
+        let commands = generate_upgrade_commands(&checks);
+        assert_eq!(commands.len(), 3);
         assert_eq!(
-            generate_upgrade_commands(&checks),
-            [
-                "cargo install bat",
-                "cargo install --git https://github.com/rtk-ai/rtk"
-            ]
+            commands[0].to_string(),
+            "cargo install --version 0.27.0-rc.1 -- bat"
+        );
+        assert!(matches!(&commands[1], UpgradeCommand::Comment(_)));
+        assert_eq!(
+            commands[2].to_string(),
+            "cargo install --git https://github.com/rtk-ai/rtk --rev def456 -- rtk"
         );
     }
 }

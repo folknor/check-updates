@@ -1,5 +1,7 @@
 use anyhow::Result;
 use check_updates_core::Version;
+pub use check_updates_core::global::UpgradeCommand;
+use check_updates_core::global::{CommandLine, Verdict};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -438,46 +440,50 @@ fn get_pip_user_path(python_version: &str) -> String {
         .unwrap_or_else(|| format!("~/.local/lib/python{python_version}"))
 }
 
-/// An upgrade command or a comment (for unavailable Python versions)
-#[derive(Debug, Clone)]
-pub enum UpgradeCommand {
-    /// A shell command to run
-    Command(String),
-    /// A comment (Python version not available)
-    Comment(String),
-}
-
 /// Generate upgrade commands for each source
 pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> {
+    upgrade_commands(checks, is_python_available)
+}
+
+fn upgrade_commands(
+    checks: &[GlobalCheck],
+    python_available: impl Fn(&str) -> bool,
+) -> Vec<UpgradeCommand> {
     let mut commands = Vec::new();
-    let mut uv = false;
-    let mut pipx = false;
-    let mut by_python: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut by_python: BTreeMap<&str, Vec<String>> = BTreeMap::new();
 
     for check in checks.iter().filter(|check| check.verdict.can_upgrade()) {
+        let Verdict::Outdated { target, .. } = &check.verdict else {
+            continue;
+        };
+        let name = &check.package.name;
         match &check.package.origin {
-            Origin::Uv => uv = true,
-            Origin::Pipx => pipx = true,
+            Origin::Uv => commands.push(UpgradeCommand::Command(CommandLine::new(
+                "uv",
+                ["tool", "install", "--", &format!("{name}=={target}")],
+            ))),
+            // pipx upgrade takes a venv name and reuses its recorded requirement.
+            // A pinned reinstall needs the distribution and original install options,
+            // which discovery does not retain.
+            Origin::Pipx => commands.push(UpgradeCommand::Comment(format!(
+                "For pipx environment {name}, reinstall its package at {target} using the original install options."
+            ))),
             Origin::PipUser { python_version } => by_python
                 .entry(python_version)
                 .or_default()
-                .push(check.package.name.as_str()),
+                .push(format!("{name}=={target}")),
         }
     }
 
-    if uv {
-        commands.push(UpgradeCommand::Command("uv tool upgrade --all".to_string()));
-    }
-    if pipx {
-        commands.push(UpgradeCommand::Command("pipx upgrade-all".to_string()));
-    }
-
-    // Generate a command for each Python version
-    for (py_version, package_names) in by_python {
-        if is_python_available(py_version) {
-            commands.push(UpgradeCommand::Command(format!(
-                "python{py_version} -m pip install --user --upgrade {}",
-                package_names.join(" ")
+    for (py_version, requirements) in by_python {
+        if python_available(py_version) {
+            let args = ["-m", "pip", "install", "--user", "--upgrade", "--"]
+                .into_iter()
+                .map(String::from)
+                .chain(requirements);
+            commands.push(UpgradeCommand::Command(CommandLine::new(
+                format!("python{py_version}"),
+                args,
             )));
         } else {
             let path = get_pip_user_path(py_version);
@@ -494,7 +500,6 @@ pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use check_updates_core::global::Verdict;
 
     #[test]
     fn test_parse_uv_tool_list() {
@@ -647,34 +652,35 @@ ty v0.0.5
                 },
                 verdict: test_verdict("2.3.3", "3.0.0"),
             },
+            GlobalCheck {
+                package: GlobalPackage {
+                    name: "unchecked".to_string(),
+                    installed_version: None,
+                    origin: Origin::Uv,
+                },
+                verdict: Verdict::unknown("registry lookup failed"),
+            },
         ];
 
-        let commands = generate_upgrade_commands(&checks);
-        // Should have uv, pipx, and either a pip command or comment for 3.11
-        assert!(commands.len() >= 3);
-
-        // Check for uv command
-        let has_uv = commands
-            .iter()
-            .any(|c| matches!(c, UpgradeCommand::Command(s) if s == "uv tool upgrade --all"));
-        assert!(has_uv, "Should have uv upgrade command");
-
-        // Check for pipx command
-        let has_pipx = commands
-            .iter()
-            .any(|c| matches!(c, UpgradeCommand::Command(s) if s == "pipx upgrade-all"));
-        assert!(has_pipx, "Should have pipx upgrade command");
-
-        // Check for pip command or comment for Python 3.11
-        let has_pip_311 = commands.iter().any(|c| match c {
-            UpgradeCommand::Command(s) => {
-                s.contains("python3.11") && s.contains("requests") && s.contains("flask")
-            }
-            UpgradeCommand::Comment(s) => s.contains("3.11"),
-        });
-        assert!(
-            has_pip_311,
-            "Should have pip command or comment for Python 3.11"
+        let commands = upgrade_commands(&checks, |version| version == "3.11");
+        assert_eq!(commands.len(), 3);
+        assert_eq!(
+            commands[0].to_string(),
+            "uv tool install -- 'ruff==0.14.10'"
         );
+        assert!(matches!(
+            &commands[1],
+            UpgradeCommand::Comment(message) if message.contains("black") && message.contains("24.10.0")
+        ));
+        assert_eq!(
+            commands[2].to_string(),
+            "python3.11 -m pip install --user --upgrade -- 'requests==2.32.3' 'flask==3.0.0'"
+        );
+
+        let commands = upgrade_commands(&checks, |_| false);
+        assert!(matches!(
+            &commands[2],
+            UpgradeCommand::Comment(message) if message.contains("Python 3.11")
+        ));
     }
 }

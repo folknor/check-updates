@@ -7,7 +7,7 @@
 //! entirely is not evidence about this one, and borrowing it is how a
 //! dependency got reported as up to date when its own resolution was unknown.
 //!
-//! The rule, shared by all formats: a [`Resolution::Resolved`] is returned only
+//! The rule, shared by all formats: [`Ok`] is returned only
 //! when the format proves both the dependency edge and the registry identity
 //! of what it resolved to. Anything the format records that we do not model -
 //! a link, a git or tarball source, an alias to a different package, a
@@ -16,6 +16,7 @@
 
 use anyhow::{Context, Result};
 use check_updates_core::Version;
+use check_updates_core::installed::UnknownReason;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -74,50 +75,37 @@ pub struct Request<'a> {
 /// The lock file recorded this edge under a different specifier than the
 /// manifest now declares, so its resolution belongs to the old declaration.
 fn stale() -> Resolution {
-    Resolution::Unknown(
+    Err(UnknownReason::Stale(
         "the lock file was written for a different range of this dependency; run an install"
             .to_string(),
-    )
+    ))
 }
 
 /// What the lock file says about one dependency edge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolution {
-    /// The edge resolved to this registry version of `upstream`.
-    Resolved(Version),
-    /// The edge resolved to something that is not a registry release of
-    /// `upstream`: a link, a local path, git, a tarball, or another package.
-    Source(String),
-    /// The lock file records the edge, but its version could not be parsed.
-    Unreadable(String),
-    /// The importer is in the lock file, but this edge is not.
-    Absent,
-    /// The lock file has no record of this importer at all.
-    NoImporter,
-    /// The lock file cannot answer for a reason that applies to it as a whole
-    /// (an unreadable format, a resolution feature ncu does not model).
-    Unknown(String),
+pub type Resolution = Result<Version, UnknownReason>;
+
+fn other_source(source: impl std::fmt::Display) -> Resolution {
+    Err(UnknownReason::OtherSource(format!(
+        "lock file resolves it to a non-registry source ({source})"
+    )))
 }
 
-impl Resolution {
-    /// Human-readable reason for every non-`Resolved` state.
-    pub fn reason(&self) -> Option<String> {
-        match self {
-            Resolution::Resolved(_) => None,
-            Resolution::Source(source) => Some(format!(
-                "lock file resolves it to a non-registry source ({source})"
-            )),
-            Resolution::Unreadable(raw) => {
-                Some(format!("lock file version {raw:?} could not be read"))
-            }
-            Resolution::Absent => Some("not in the lock file; run an install".to_string()),
-            Resolution::NoImporter => Some(
-                "the lock file has no entry for this package's directory; run an install"
-                    .to_string(),
-            ),
-            Resolution::Unknown(reason) => Some(reason.clone()),
-        }
-    }
+fn unreadable_version(raw: impl std::fmt::Debug) -> Resolution {
+    Err(UnknownReason::UnreadableEntry(format!(
+        "lock file version {raw:?} could not be read"
+    )))
+}
+
+fn consumer_missing() -> Resolution {
+    Err(UnknownReason::ConsumerMissing(
+        "the lock file has no entry for this package's directory; run an install".to_string(),
+    ))
+}
+
+fn edge_missing() -> Resolution {
+    Err(UnknownReason::EdgeMissing(
+        "not in the lock file; run an install".to_string(),
+    ))
 }
 
 /// A parsed lock file, ready for [`LockIndex::lookup`].
@@ -127,7 +115,7 @@ pub enum LockIndex {
     Yarn(YarnLock),
     Bun(BunLock),
     /// A lock file that exists but answers nothing, with the reason.
-    Opaque(String),
+    Opaque(UnknownReason),
 }
 
 /// Facts about the governing project that change how a lock file must be read.
@@ -144,10 +132,10 @@ pub struct LockContext {
 impl LockIndex {
     pub fn load(path: &Path, kind: LockfileType, context: &LockContext) -> Result<Self> {
         if kind == LockfileType::Bun && path.extension().is_some_and(|ext| ext == "lockb") {
-            return Ok(LockIndex::Opaque(format!(
+            return Ok(LockIndex::Opaque(UnknownReason::UnreadableLock(format!(
                 "{} is bun's binary lock file, which ncu cannot read; run `bun install --save-text-lockfile` to produce bun.lock",
                 path.display()
-            )));
+            ))));
         }
 
         let content = fs::read_to_string(path)
@@ -173,7 +161,7 @@ impl LockIndex {
             LockIndex::Npm(lock) => lock.lookup(request),
             LockIndex::Yarn(lock) => lock.lookup(request),
             LockIndex::Bun(lock) => lock.lookup(request),
-            LockIndex::Opaque(reason) => Resolution::Unknown(reason.clone()),
+            LockIndex::Opaque(reason) => Err(reason.clone()),
         }
     }
 }
@@ -182,11 +170,11 @@ impl LockIndex {
 /// format-specific prefix has been removed: a registry semver, or a source.
 fn classify_version(raw: &str) -> Resolution {
     if is_source(raw) {
-        return Resolution::Source(raw.to_string());
+        return other_source(raw.to_string());
     }
     match Version::from_str(raw) {
-        Ok(version) => Resolution::Resolved(version),
-        Err(_) => Resolution::Unreadable(raw.to_string()),
+        Ok(version) => Ok(version),
+        Err(_) => unreadable_version(raw.to_string()),
     }
 }
 
@@ -326,10 +314,10 @@ impl PnpmLock {
 
     fn lookup(&self, request: &Request<'_>) -> Resolution {
         let Some(edges) = self.importers.get(request.importer) else {
-            return Resolution::NoImporter;
+            return consumer_missing();
         };
         let Some(edge) = edges.get(request.local_key) else {
-            return Resolution::Absent;
+            return edge_missing();
         };
         // Without the declared specifier there is no proof the edge belongs to
         // the current declaration rather than an older one.
@@ -337,21 +325,21 @@ impl PnpmLock {
             Some(s) if s == request.raw_spec.trim() => {}
             Some(_) => return stale(),
             None => {
-                return Resolution::Unknown(
+                return Err(UnknownReason::UnsupportedResolution(
                     "the lock file does not record which range this edge was resolved for"
                         .to_string(),
-                );
+                ));
             }
         }
         let raw = strip_peer_suffix(&edge.version);
         if is_source(raw) {
-            return Resolution::Source(raw.to_string());
+            return other_source(raw.to_string());
         }
         // An aliased edge records `<upstream>@<version>`; the alias target must
         // be the package we are about to compare against.
         if let Some((name, version)) = split_name(raw) {
             if name != request.upstream {
-                return Resolution::Source(format!("alias of {name}"));
+                return other_source(format!("alias of {name}"));
             }
             return classify_version(version);
         }
@@ -415,10 +403,10 @@ impl NpmLock {
             request.importer
         };
         let Some(record) = packages.get(importer) else {
-            return Resolution::NoImporter;
+            return consumer_missing();
         };
         match recorded_edge(record, &Self::EDGE_FIELDS, request) {
-            None => return Resolution::Absent,
+            None => return edge_missing(),
             Some(false) => return stale(),
             Some(true) => {}
         }
@@ -435,7 +423,7 @@ impl NpmLock {
                 return Self::classify_entry(entry, request);
             }
             if dir.is_empty() {
-                return Resolution::Absent;
+                return edge_missing();
             }
             dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
@@ -447,29 +435,29 @@ impl NpmLock {
                 .get("resolved")
                 .and_then(|v| v.as_str())
                 .unwrap_or("?");
-            return Resolution::Source(format!("link to {target}"));
+            return other_source(format!("link to {target}"));
         }
         // A bundled copy ships inside its parent's tarball; its version is
         // informational and says nothing about a registry release.
         if entry.get("inBundle").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Resolution::Unknown(
+            return Err(UnknownReason::OtherSource(
                 "the installed copy is bundled inside another package".to_string(),
-            );
+            ));
         }
         if let Some(resolved) = entry.get("resolved").and_then(|v| v.as_str())
             && !is_registry_tarball(resolved, request.upstream)
         {
-            return Resolution::Source(resolved.to_string());
+            return other_source(resolved.to_string());
         }
         // An aliased install records the real package under `name`.
         if let Some(name) = entry.get("name").and_then(|v| v.as_str())
             && name != request.upstream
         {
-            return Resolution::Source(format!("alias of {name}"));
+            return other_source(format!("alias of {name}"));
         }
         match entry.get("version").and_then(|v| v.as_str()) {
             Some(version) => classify_version(version),
-            None => Resolution::Unreadable("<no version>".to_string()),
+            None => unreadable_version("<no version>".to_string()),
         }
     }
 
@@ -478,38 +466,38 @@ impl NpmLock {
         request: &Request<'_>,
     ) -> Resolution {
         if request.importer != "." {
-            return Resolution::NoImporter;
+            return consumer_missing();
         }
         let Some(entry) = deps.get(request.local_key) else {
-            return Resolution::Absent;
+            return edge_missing();
         };
         let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
-            return Resolution::Unreadable("<no version>".to_string());
+            return unreadable_version("<no version>".to_string());
         };
         // Source checks first: they apply to aliased entries too.
         if entry.get("bundled").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Resolution::Unknown(
+            return Err(UnknownReason::OtherSource(
                 "the installed copy is bundled inside another package".to_string(),
-            );
+            ));
         }
         if let Some(resolved) = entry.get("resolved").and_then(|v| v.as_str())
             && !is_registry_tarball(resolved, request.upstream)
         {
-            return Resolution::Source(resolved.to_string());
+            return other_source(resolved.to_string());
         }
         // v1 writes an alias as `npm:<upstream>@<version>`.
         if let Some(alias) = version.strip_prefix("npm:") {
             return match split_name(alias) {
                 Some((name, v)) if name == request.upstream => classify_version(v),
-                Some((name, _)) => Resolution::Source(format!("alias of {name}")),
-                None => Resolution::Unreadable(version.to_string()),
+                Some((name, _)) => other_source(format!("alias of {name}")),
+                None => unreadable_version(version.to_string()),
             };
         }
         // A bare version is the package installed under the local key. When
         // the manifest now names a different upstream through an alias, that
         // copy is not evidence about the upstream.
         if request.local_key != request.upstream {
-            return Resolution::Source(format!(
+            return other_source(format!(
                 "{} is not an alias of {}",
                 request.local_key, request.upstream
             ));
@@ -592,13 +580,13 @@ impl BunLock {
             request.importer
         };
         if let Some(reason) = &self.unsupported {
-            return Resolution::Unknown(reason.clone());
+            return Err(UnknownReason::UnsupportedResolution(reason.clone()));
         }
         let Some(workspace) = self.workspaces.get(importer) else {
-            return Resolution::NoImporter;
+            return consumer_missing();
         };
         match recorded_edge(workspace, &Self::EDGE_FIELDS, request) {
-            None => return Resolution::Absent,
+            None => return edge_missing(),
             Some(false) => return stale(),
             Some(true) => {}
         }
@@ -607,9 +595,9 @@ impl BunLock {
         let mut keys = Vec::new();
         if !importer.is_empty() {
             let Some(name) = workspace.get("name").and_then(|v| v.as_str()) else {
-                return Resolution::Unknown(
+                return Err(UnknownReason::UnclearOwnership(
                     "bun.lock records this workspace without a name".to_string(),
-                );
+                ));
             };
             let is_workspace = self
                 .descriptor(name)
@@ -627,21 +615,21 @@ impl BunLock {
                 return Self::classify_descriptor(descriptor, request);
             }
         }
-        Resolution::Absent
+        edge_missing()
     }
 
     fn classify_descriptor(descriptor: &str, request: &Request<'_>) -> Resolution {
         let Some((name, version)) = split_name(descriptor) else {
-            return Resolution::Unreadable(descriptor.to_string());
+            return unreadable_version(descriptor.to_string());
         };
         if name != request.upstream {
-            return Resolution::Source(format!("alias of {name}"));
+            return other_source(format!("alias of {name}"));
         }
         let version = strip_peer_suffix(version);
         // Any protocol (`workspace:`, `github:`, a URL) is a source; bare
         // registry entries carry only the version.
         if version.contains(':') || version.contains('/') {
-            return Resolution::Source(version.to_string());
+            return other_source(version.to_string());
         }
         classify_version(version)
     }
@@ -678,20 +666,20 @@ struct YarnEntry {
 }
 
 impl YarnLock {
-    fn parse(content: &str, context: &LockContext) -> std::result::Result<Self, String> {
+    fn parse(content: &str, context: &LockContext) -> Result<Self, UnknownReason> {
         if context.yarn_resolutions {
-            return Err(
+            return Err(UnknownReason::Redirected(
                 "the root package.json declares yarn `resolutions`, which ncu does not model"
                     .to_string(),
-            );
+            ));
         }
         if let Some(error) = &context.yarn_config_error {
-            return Err(error.clone());
+            return Err(UnknownReason::UnclearOwnership(error.clone()));
         }
         if let Some(protocol) = &context.yarn_default_protocol {
-            return Err(format!(
+            return Err(UnknownReason::Redirected(format!(
                 ".yarnrc.yml sets defaultProtocol {protocol:?}, which ncu does not model"
-            ));
+            )));
         }
 
         let berry = content.lines().any(|l| l.starts_with("__metadata:"));
@@ -747,9 +735,9 @@ impl YarnLock {
         flush(&mut current, &mut entry);
 
         if berry && !entries.is_empty() && !entries.keys().any(|d| d.contains("@npm:")) {
-            return Err(
+            return Err(UnknownReason::UnsupportedResolution(
                 "yarn.lock predates npm: descriptors, which ncu does not normalize".to_string(),
-            );
+            ));
         }
 
         let workspaces = entries
@@ -770,12 +758,12 @@ impl YarnLock {
         // A peer range is a constraint on what the consumer provides, not a
         // request yarn resolves, so no descriptor entry belongs to it.
         if request.section == "peerDependencies" {
-            return Resolution::Unknown(
+            return Err(UnknownReason::UnsupportedResolution(
                 "yarn does not resolve peer declarations on their own".to_string(),
-            );
+            ));
         }
         if self.berry && !self.workspaces.iter().any(|w| w == request.importer) {
-            return Resolution::NoImporter;
+            return consumer_missing();
         }
 
         let raw = request.raw_spec.trim();
@@ -789,27 +777,27 @@ impl YarnLock {
         };
 
         let Some(entry) = self.entries.get(&descriptor) else {
-            return Resolution::Absent;
+            return edge_missing();
         };
 
         if self.berry {
             let Some(resolution) = &entry.resolution else {
-                return Resolution::Unreadable(format!("{descriptor} has no resolution"));
+                return unreadable_version(format!("{descriptor} has no resolution"));
             };
             return match split_name(resolution) {
                 Some((name, rest)) if name == request.upstream => match rest.strip_prefix("npm:") {
                     Some(version) => classify_version(version),
-                    None => Resolution::Source(resolution.clone()),
+                    None => other_source(resolution.clone()),
                 },
-                Some((name, _)) => Resolution::Source(format!("alias of {name}")),
-                None => Resolution::Unreadable(resolution.clone()),
+                Some((name, _)) => other_source(format!("alias of {name}")),
+                None => unreadable_version(resolution.clone()),
             };
         }
 
         if let Some(resolved) = &entry.resolved
             && !is_registry_tarball(resolved, request.upstream)
         {
-            return Resolution::Source(resolved.clone());
+            return other_source(resolved.clone());
         }
         // A classic alias (`old@npm:foo@^1`) is only trustworthy when the
         // resolved tarball is the upstream package's own.
@@ -819,13 +807,13 @@ impl YarnLock {
                 .as_deref()
                 .is_some_and(|r| r.contains(&format!("/{}/-/", request.upstream)))
         {
-            return Resolution::Unknown(
+            return Err(UnknownReason::UnclearOwnership(
                 "yarn classic alias whose target ncu could not confirm".to_string(),
-            );
+            ));
         }
         match &entry.version {
             Some(version) => classify_version(version),
-            None => Resolution::Unreadable(format!("{descriptor} has no version")),
+            None => unreadable_version(format!("{descriptor} has no version")),
         }
     }
 }
@@ -996,11 +984,11 @@ mod tests {
         );
         assert!(matches!(
             lock.lookup(&req(".", "a", "^1")),
-            Resolution::Unknown(_)
+            Err(UnknownReason::OtherSource(_))
         ));
         assert!(matches!(
             lock.lookup(&req(".", "b", "^9")),
-            Resolution::Source(_)
+            Err(UnknownReason::OtherSource(_))
         ));
     }
 
@@ -1015,11 +1003,11 @@ mod tests {
         );
         let mut peer = req(".", "foo", "^1 || ^2");
         peer.section = "peerDependencies";
-        assert!(matches!(lock.lookup(&peer), Resolution::Unknown(_)));
+        assert!(lock.lookup(&peer).is_err());
     }
 
     fn resolved(v: &str) -> Resolution {
-        Resolution::Resolved(Version::from_str(v).unwrap())
+        Version::from_str(v).map_err(|e| UnknownReason::UnreadableEntry(e.to_string()))
     }
 
     // --- pnpm ---
@@ -1072,13 +1060,10 @@ packages:
     #[test]
     fn pnpm_never_borrows_from_another_importer() {
         let lock = load(".yaml", LockfileType::Pnpm, PNPM_WORKSPACE);
-        assert_eq!(
-            lock.lookup(&req(".", "marked", "^18.0.0")),
-            Resolution::Absent
-        );
+        assert_eq!(lock.lookup(&req(".", "marked", "^18.0.0")), edge_missing());
         assert_eq!(
             lock.lookup(&req("packages/new", "marked", "^18.0.0")),
-            Resolution::NoImporter
+            consumer_missing()
         );
     }
 
@@ -1087,11 +1072,11 @@ packages:
         let lock = load(".yaml", LockfileType::Pnpm, PNPM_WORKSPACE);
         assert!(matches!(
             lock.lookup(&req("packages/core", "pdf", "workspace:*")),
-            Resolution::Source(_)
+            Err(UnknownReason::OtherSource(_))
         ));
         assert!(matches!(
             lock.lookup(&req("packages/core", "lib", "github:folknor/lib#abc")),
-            Resolution::Source(_)
+            Err(UnknownReason::OtherSource(_))
         ));
     }
 
@@ -1102,7 +1087,10 @@ packages:
         alias.upstream = "foo";
         assert_eq!(lock.lookup(&alias), resolved("1.2.0"));
         alias.upstream = "bar";
-        assert!(matches!(lock.lookup(&alias), Resolution::Source(_)));
+        assert!(matches!(
+            lock.lookup(&alias),
+            Err(UnknownReason::OtherSource(_))
+        ));
     }
 
     #[test]
@@ -1127,10 +1115,7 @@ packages:
             LockfileType::Pnpm,
             "lockfileVersion: 5.4\ndependencies:\n  lodash: 4.17.20\n",
         );
-        assert!(matches!(
-            lock.lookup(&req(".", "lodash", "^4.0.0")),
-            Resolution::Unknown(_)
-        ));
+        assert!(lock.lookup(&req(".", "lodash", "^4.0.0")).is_err());
     }
 
     // --- npm ---
@@ -1180,17 +1165,20 @@ packages:
         let lock = load(".json", LockfileType::Npm, NPM_WORKSPACE);
         assert!(matches!(
             lock.lookup(&req("packages/a", "local", "^1.0.0")),
-            Resolution::Source(_)
+            Err(UnknownReason::OtherSource(_))
         ));
         assert!(matches!(
             lock.lookup(&req("packages/group/b", "gitdep", "^1.0.0")),
-            Resolution::Source(_)
+            Err(UnknownReason::OtherSource(_))
         ));
         let mut alias = req("packages/a", "old", "npm:foo@^1");
         alias.upstream = "foo";
         assert_eq!(lock.lookup(&alias), resolved("1.4.0"));
         alias.upstream = "bar";
-        assert!(matches!(lock.lookup(&alias), Resolution::Source(_)));
+        assert!(matches!(
+            lock.lookup(&alias),
+            Err(UnknownReason::OtherSource(_))
+        ));
     }
 
     #[test]
@@ -1198,13 +1186,13 @@ packages:
         let lock = load(".json", LockfileType::Npm, NPM_WORKSPACE);
         assert_eq!(
             lock.lookup(&req("packages/new", "lodash", "^4.0.0")),
-            Resolution::NoImporter
+            consumer_missing()
         );
         // Reachable through the hoisted copy, but packages/group/b never
         // declared it.
         assert_eq!(
             lock.lookup(&req("packages/group/b", "local", "^1.0.0")),
-            Resolution::Absent
+            edge_missing()
         );
     }
 
@@ -1223,7 +1211,7 @@ packages:
         );
         assert_eq!(
             lock.lookup(&req("packages/a", "lodash", "^4.0.0")),
-            Resolution::NoImporter
+            consumer_missing()
         );
         let mut alias = req(".", "old", "npm:foo@^1");
         alias.upstream = "foo";
@@ -1236,16 +1224,25 @@ packages:
                 "old": { "version": "npm:foo@1.0.0", "bundled": true },
                 "far": { "version": "npm:foo@1.0.0", "resolved": "https://example.org/x/-/x-1.0.0.tgz" } } }"#,
         );
-        assert!(matches!(bundled.lookup(&alias), Resolution::Unknown(_)));
+        assert!(matches!(
+            bundled.lookup(&alias),
+            Err(UnknownReason::OtherSource(_))
+        ));
         let mut far = req(".", "far", "npm:foo@^1");
         far.upstream = "foo";
-        assert!(matches!(bundled.lookup(&far), Resolution::Source(_)));
+        assert!(matches!(
+            bundled.lookup(&far),
+            Err(UnknownReason::OtherSource(_))
+        ));
 
         // `lodash` was a plain install; a manifest that now aliases it to foo
         // must not be told foo is at lodash's version.
         let mut renamed = req(".", "lodash", "npm:foo@^1");
         renamed.upstream = "foo";
-        assert!(matches!(lock.lookup(&renamed), Resolution::Source(_)));
+        assert!(matches!(
+            lock.lookup(&renamed),
+            Err(UnknownReason::OtherSource(_))
+        ));
     }
 
     #[test]
@@ -1259,7 +1256,7 @@ packages:
         );
         assert_eq!(
             lock.lookup(&req(".", "broken", "^1")),
-            Resolution::Unreadable("not-a-version".to_string())
+            unreadable_version("not-a-version".to_string())
         );
     }
 
@@ -1295,11 +1292,11 @@ packages:
         );
         assert!(matches!(
             lock.lookup(&req("packages/a", "b", "workspace:*")),
-            Resolution::Source(_)
+            Err(UnknownReason::OtherSource(_))
         ));
         assert_eq!(
             lock.lookup(&req("packages/z", "lodash", "^3.0.0")),
-            Resolution::NoImporter
+            consumer_missing()
         );
     }
 
@@ -1362,10 +1359,7 @@ packages:
             r#"{ "configVersion": 7, "workspaces": { "": { "dependencies": { "a": "^1" } } },
                  "packages": { "a": ["a@1.0.0", "", {}, "x"] } }"#,
         );
-        assert!(matches!(
-            lock.lookup(&req(".", "a", "^1")),
-            Resolution::Unknown(_)
-        ));
+        assert!(lock.lookup(&req(".", "a", "^1")).is_err());
     }
 
     #[test]
@@ -1373,7 +1367,7 @@ packages:
         let lock = load(".lockb", LockfileType::Bun, "");
         assert!(matches!(
             lock.lookup(&req(".", "x", "^1")),
-            Resolution::Unknown(_)
+            Err(UnknownReason::UnreadableLock(_))
         ));
     }
 
@@ -1390,7 +1384,7 @@ foo@~1.9.0:\n  version \"1.9.5\"\n  resolved \"https://registry.yarnpkg.com/foo/
         );
         // "Highest candidate" would say 1.9.5; the declaration resolves 1.2.0.
         assert_eq!(lock.lookup(&req(".", "foo", "^1.0.0")), resolved("1.2.0"));
-        assert_eq!(lock.lookup(&req(".", "foo", "^2.0.0")), Resolution::Absent);
+        assert_eq!(lock.lookup(&req(".", "foo", "^2.0.0")), edge_missing());
     }
 
     #[test]
@@ -1410,11 +1404,11 @@ foo@~1.9.0:\n  version \"1.9.5\"\n  resolved \"https://registry.yarnpkg.com/foo/
         );
         assert!(matches!(
             lock.lookup(&req(".", "g", "^1.0.0")),
-            Resolution::Source(_)
+            Err(UnknownReason::OtherSource(_))
         ));
         assert_eq!(
             lock.lookup(&req("packages/z", "foo", "^1.0.0")),
-            Resolution::NoImporter
+            consumer_missing()
         );
     }
 
@@ -1428,7 +1422,7 @@ foo@~1.9.0:\n  version \"1.9.5\"\n  resolved \"https://registry.yarnpkg.com/foo/
         let lock = load_with(".lock", LockfileType::Yarn, body, &ctx);
         assert!(matches!(
             lock.lookup(&req(".", "foo", "^1.0.0")),
-            Resolution::Unknown(_)
+            Err(UnknownReason::Redirected(_))
         ));
 
         let ctx = LockContext {
@@ -1438,7 +1432,7 @@ foo@~1.9.0:\n  version \"1.9.5\"\n  resolved \"https://registry.yarnpkg.com/foo/
         let lock = load_with(".lock", LockfileType::Yarn, body, &ctx);
         assert!(matches!(
             lock.lookup(&req(".", "foo", "^1.0.0")),
-            Resolution::Unknown(_)
+            Err(UnknownReason::Redirected(_))
         ));
     }
 

@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 /// catches those, so this is a belt-and-braces bound on pathological input.
 const MAX_INCLUDE_DEPTH: usize = 16;
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum IncludeKind {
+    Requirement,
+    Constraint,
+}
+
 /// Parser for requirements.txt files
 pub struct RequirementsParser;
 
@@ -25,19 +31,20 @@ impl RequirementsParser {
         Self
     }
 
-    /// Read one requirements file and append its dependencies, following
-    /// `-r` / `-c` includes.
+    /// Follow includes and append declarations read in requirement mode.
     fn parse_into(
         &self,
         path: &Path,
-        visited: &mut HashSet<PathBuf>,
+        kind: IncludeKind,
+        visited: &mut HashSet<(PathBuf, IncludeKind)>,
         out: &mut Vec<Dependency>,
         depth: usize,
     ) -> Result<()> {
         // Canonicalize so `a.txt` and `./a.txt` are the same node, and so a
         // mutual include (`base.txt` -> `dev.txt` -> `base.txt`) terminates.
+        // A file can be included in both modes, with different results.
         let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !visited.insert(key) {
+        if !visited.insert((key, kind)) {
             return Ok(());
         }
 
@@ -50,15 +57,22 @@ impl RequirementsParser {
                 continue;
             }
 
-            if let Some(include) = include_target(body) {
+            if let Some((include, nested_kind)) = include_target(body) {
                 if depth >= MAX_INCLUDE_DEPTH {
                     continue;
                 }
                 let base = path.parent().unwrap_or_else(|| Path::new("."));
                 let included = base.join(include);
                 if included.is_file() {
-                    self.parse_into(&included, visited, out, depth + 1)?;
+                    self.parse_into(&included, nested_kind, visited, out, depth + 1)?;
                 }
+                continue;
+            }
+
+            // Constraints limit pip's resolver without requesting an install.
+            // Leave them out of pcu's dependency checks and update candidates.
+            // Explicit nested includes above take their mode from their own flag.
+            if kind == IncludeKind::Constraint {
                 continue;
             }
 
@@ -127,29 +141,25 @@ impl RequirementsParser {
     }
 }
 
-/// The file named by a `-r` / `--requirement` / `-c` / `--constraint`
-/// directive, if this line is one.
-fn include_target(line: &str) -> Option<&str> {
-    for flag in ["--requirement", "--constraint"] {
-        if let Some(rest) = line.strip_prefix(flag) {
-            let rest = rest.trim_start_matches('=').trim();
-            if !rest.is_empty() {
-                return Some(rest);
-            }
-        }
-    }
-
-    for flag in ["-r", "-c"] {
-        if let Some(rest) = line.strip_prefix(flag) {
-            // pip accepts both `-r file` and `-rfile`, but `-c` must not match
-            // a long option such as `--constraint` (already handled) and `-r`
-            // must not match, say, a hypothetical `-require`. Requiring the
-            // remainder to be either whitespace-separated or a plain path is
-            // enough in practice.
-            let rest = rest.trim();
-            if !rest.is_empty() && !rest.starts_with('-') {
-                return Some(rest);
-            }
+/// The target and mode of a requirements or constraints include.
+fn include_target(line: &str) -> Option<(&str, IncludeKind)> {
+    for (short, long, kind) in [
+        ("-r", "--requirement", IncludeKind::Requirement),
+        ("-c", "--constraint", IncludeKind::Constraint),
+    ] {
+        // Long flags need a separator. Short flags also accept attached paths.
+        let rest = line
+            .strip_prefix(long)
+            .and_then(|rest| {
+                rest.strip_prefix('=')
+                    .or_else(|| rest.strip_prefix(char::is_whitespace))
+            })
+            .or_else(|| {
+                line.strip_prefix(short)
+                    .filter(|rest| !rest.trim_start().starts_with('-'))
+            });
+        if let Some(target) = rest.map(str::trim).filter(|target| !target.is_empty()) {
+            return Some((target, kind));
         }
     }
 
@@ -160,7 +170,7 @@ impl DependencyParser for RequirementsParser {
     fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
         let mut visited = HashSet::new();
         let mut out = Vec::new();
-        self.parse_into(path, &mut visited, &mut out, 0)?;
+        self.parse_into(path, IncludeKind::Requirement, &mut visited, &mut out, 0)?;
         Ok(out)
     }
 
@@ -364,6 +374,31 @@ mod tests {
         let numpy = deps.iter().find(|d| d.name == "numpy").unwrap();
         assert!(numpy.source_file.ends_with("requirements.txt"));
         assert_eq!(numpy.line_number, Some(2));
+    }
+
+    #[test]
+    fn test_constraint_includes_only_emit_explicit_requirements() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("requirements.txt");
+        fs::write(
+            &root,
+            "-c shared.txt\n--constraint=constraints.txt\n-rshared.txt\nrequests>=2.0\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("shared.txt"), "numpy==1.24.0\n").unwrap();
+        fs::write(
+            dir.path().join("constraints.txt"),
+            "requests==2.28.0\n--constraint nested.txt\n--requirement=base.txt\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("nested.txt"), "flask==2.0.0\n").unwrap();
+        fs::write(dir.path().join("base.txt"), "pytest==7.0.0\n").unwrap();
+
+        let deps = RequirementsParser::new().parse(&root).unwrap();
+        let names: Vec<_> = deps.iter().map(|dep| dep.name.as_str()).collect();
+        assert_eq!(names, ["pytest", "numpy", "requests"]);
+        assert_eq!(deps[2].source_file, root);
+        assert!(matches!(deps[2].version_spec, VersionSpec::Minimum(_)));
     }
 
     #[test]

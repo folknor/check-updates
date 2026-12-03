@@ -1,6 +1,115 @@
 use crate::{DependencyResolver, PackageInfo, UpdateSeverity, Version};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
+use std::fmt;
+
+/// A terminal suggestion for a global install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeCommand {
+    Command(CommandLine),
+    Comment(String),
+}
+
+impl fmt::Display for UpgradeCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(command) => fmt::Display::fmt(command, f),
+            Self::Comment(message) => write!(f, "# {message}"),
+        }
+    }
+}
+
+/// One or more invocations that run in order, stopping on the first failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLine {
+    first: Invocation,
+    following: Vec<Invocation>,
+    directory: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Invocation {
+    program: String,
+    args: Vec<String>,
+}
+
+impl CommandLine {
+    pub fn new(
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            first: Invocation {
+                program: program.into(),
+                args: args.into_iter().map(Into::into).collect(),
+            },
+            following: Vec::new(),
+            directory: None,
+        }
+    }
+
+    #[must_use]
+    pub fn then(
+        mut self,
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.following.push(Invocation {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
+    #[must_use]
+    pub fn in_directory(mut self, directory: impl Into<String>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+}
+
+impl fmt::Display for CommandLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(directory) = &self.directory {
+            f.write_str("(cd -- ")?;
+            // An explicit relative path bypasses CDPATH and the special '-' operand.
+            if !directory.starts_with('/') {
+                f.write_str("./")?;
+            }
+            write_shell_word(f, directory)?;
+            f.write_str(" && ")?;
+        }
+        for (index, invocation) in std::iter::once(&self.first)
+            .chain(&self.following)
+            .enumerate()
+        {
+            if index > 0 {
+                f.write_str(" && ")?;
+            }
+            write_shell_word(f, &invocation.program)?;
+            for arg in &invocation.args {
+                f.write_str(" ")?;
+                write_shell_word(f, arg)?;
+            }
+        }
+        if self.directory.is_some() {
+            f.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+fn write_shell_word(f: &mut fmt::Formatter<'_>, word: &str) -> fmt::Result {
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_@%+,:./-".contains(&byte))
+    {
+        f.write_str(word)
+    } else {
+        write!(f, "'{}'", word.replace('\'', "'\\''"))
+    }
+}
 
 /// One result for a discovered global install.
 #[derive(Debug, Clone)]
@@ -188,6 +297,18 @@ impl<P: Serialize> Serialize for GlobalCheck<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_shell_arguments_and_working_directory_once() {
+        let command = CommandLine::new("git", ["pull", "--ff-only"])
+            .then("installer", ["with spaces", "it's", "$HOME", ""])
+            .in_directory("/path with 'quotes'");
+
+        assert_eq!(
+            command.to_string(),
+            "(cd -- '/path with '\\''quotes'\\''' && git pull --ff-only && installer 'with spaces' 'it'\\''s' '$HOME' '')"
+        );
+    }
 
     #[test]
     fn registry_verdict_keeps_the_target_and_latest_together() {

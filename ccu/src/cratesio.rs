@@ -49,6 +49,12 @@ impl CratesIoClient {
         }
     }
 
+    /// Override the registry API base URL.
+    pub fn with_base_url(mut self, url: &str) -> Self {
+        self.base_url = url.trim_end_matches('/').to_string();
+        self
+    }
+
     /// Fetch package info from crates.io.
     ///
     /// Over-fetching (one full request per crate, no caching) is knowingly
@@ -226,35 +232,41 @@ impl Clone for CratesIoClient {
 mod tests {
     use super::*;
 
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     #[tokio::test]
-    async fn test_get_package_serde() {
-        let client = CratesIoClient::new(false);
-        let result = client.get_package("serde").await;
+    async fn test_get_package() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/crates/demo"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(FIXTURE, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            CratesIoClient::new(false).with_base_url(&format!("{}/api/v1/crates/", server.uri()));
 
-        assert!(
-            result.is_ok(),
-            "Failed to fetch serde crate: {:?}",
-            result.err()
-        );
-
-        let package_info = result.unwrap();
-        assert_eq!(package_info.name.to_lowercase(), "serde");
-        assert!(!package_info.versions.is_empty());
-        assert!(package_info.latest_stable.is_some());
+        let info = client.get_package("demo").await.unwrap();
+        assert_eq!(info.name, "demo");
+        assert_eq!(info.latest.original, "1.0.0");
     }
 
     #[tokio::test]
     async fn test_get_package_not_found() {
-        let client = CratesIoClient::new(false);
-        let result = client
-            .get_package("this-crate-definitely-does-not-exist-12345")
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/crates/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
             .await;
+        let client =
+            CratesIoClient::new(false).with_base_url(&format!("{}/api/v1/crates", server.uri()));
 
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind, FetchErrorKind::NotFound);
-        assert!(err.kind.is_missing());
-        assert_eq!(err.package, "this-crate-definitely-does-not-exist-12345");
+        let error = client.get_package("missing").await.unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::NotFound);
+        assert_eq!(error.package, "missing");
     }
 
     fn parse_fixture(json: &str) -> CrateResponse {

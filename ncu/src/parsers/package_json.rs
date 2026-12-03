@@ -130,36 +130,52 @@ impl PackageJsonParser {
         VersionSpec::parse(s).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Best-effort line number of `package_name` inside `section`.
-    ///
-    /// The previous version scanned the whole file for the first `"name"`
-    /// occurrence, so a package listed in both `dependencies` and
-    /// `peerDependencies` reported the same line twice. Scanning starts at the
-    /// section header instead. This is still textual and still approximate -
-    /// it is display/diagnostic data, not what the updater edits. `None` when
-    /// the key is not found inside the section; never a fabricated `1`.
+    /// Locate the key in the same top-level object used by serde_json.
+    /// The input has already been validated, so only strings and nesting
+    /// delimiters need to be tracked to identify object keys.
     fn find_line_number(content: &str, section: &str, package_name: &str) -> Option<usize> {
-        let section_header = format!("\"{section}\"");
-        let key = format!("\"{package_name}\"");
+        let mut chars = content.char_indices();
+        let mut depth = 0;
         let mut in_section = false;
+        let mut key_offset = None;
 
-        for (i, line) in content.lines().enumerate() {
-            if !in_section {
-                if line.contains(&section_header) {
-                    in_section = true;
+        while let Some((start, ch)) = chars.next() {
+            match ch {
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                '"' => {
+                    while let Some((end, ch)) = chars.next() {
+                        if ch == '"' {
+                            let tail = content[end + 1..].trim_start();
+                            if (depth == 1 || (depth == 2 && in_section))
+                                && let Some(value) = tail.strip_prefix(':')
+                            {
+                                let key =
+                                    serde_json::from_str::<String>(&content[start..=end]).ok()?;
+                                if depth == 1 {
+                                    in_section =
+                                        key == section && value.trim_start().starts_with('{');
+                                    if key == section {
+                                        // serde_json retains the last occurrence of duplicate keys.
+                                        key_offset = None;
+                                    }
+                                } else if key == package_name {
+                                    key_offset = Some(start);
+                                }
+                            }
+                            break;
+                        }
+                        if ch == '\\' {
+                            // Consume the escaped character without treating it as a delimiter.
+                            chars.next();
+                        }
+                    }
                 }
-                continue;
-            }
-            if line.contains(&key) {
-                return Some(i + 1);
-            }
-            // A closing brace at the start of the trimmed line ends the table.
-            if line.trim_start().starts_with('}') {
-                break;
+                _ => {}
             }
         }
 
-        None
+        key_offset.map(|offset| content[..offset].bytes().filter(|&b| b == b'\n').count() + 1)
     }
 }
 
@@ -631,9 +647,7 @@ mod tests {
         writeln!(
             file,
             r#"{{
-  "dependencies": {{
-    "react": "^18.0.0"
-  }},
+  "dependencies": {{ "react": "^18.0.0" }},
   "peerDependencies": {{
     "react": "^17.0.0"
   }}
@@ -654,11 +668,22 @@ mod tests {
 
         assert_eq!(runtime.name, "react");
         assert_eq!(peer.name, "react");
-        assert_ne!(
-            runtime.line_number, peer.line_number,
-            "each section entry must point at its own line"
-        );
+        assert_eq!(runtime.line_number, Some(2));
+        assert_eq!(peer.line_number, Some(4));
 
         Ok(())
+    }
+
+    #[test]
+    fn line_lookup_ignores_nested_sections_and_decodes_keys() {
+        let content = r#"{
+  "metadata": {"dependencies": {"react": "^19.0.0"}},
+  "dependencies": {"re\u0061ct": "^18.0.0"}
+}"#;
+
+        assert_eq!(
+            PackageJsonParser::find_line_number(content, "dependencies", "react"),
+            Some(3)
+        );
     }
 }

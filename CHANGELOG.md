@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `pcu` reports missing pins and unreadable Python locks as unknown installed versions and blocks writes for those dependencies. Project-local uv resolution settings also block the declared floor when no lock is found.
+- Project JSON from all three tools includes `installed_unknown_kind` alongside the human-readable reason when an installed version is unknown.
+- `ncu` reports dependency lines from the correct top-level section, including inline entries in `package.json`.
+- `pcu` locates Conda environment dependencies inside the dependency list, even when a channel has the same name.
+- `ccu` discovers workspace members from member declarations and transitive path dependencies, applies Cargo's literal exclusion rules, and finds the workspace root from implicit members.
+- Global upgrade suggestions use the reported versions and Git revisions. `pcu -g` suggests individual uv and pip upgrades and gives version-specific advice for pipx environments.
+- `ccu -g` quotes checkout paths in upgrade commands and gives commit or stash advice for dirty checkouts with upstream changes. Dirty checkouts that are already current have no upgrade command.
+- `pcu` skips declarations reached through pip constraint includes (`-c` and `--constraint`) when checking for updates.
+- `pcu` keeps separate `pyproject.toml` declarations with the same package and version spec, including declarations that differ only by extras or environment markers.
 - `ncu` reports numeric npm dist-tags such as `next-14` as unsupported declarations, including when used in aliases.
 - `ncu` honors npm workspace exclusions and expands brace patterns in npm and pnpm workspace declarations.
 - Global package checks show unavailable installed versions and failed lookups as unchecked. Global JSON includes the verdict and reason, and uses null for unavailable versions or source data.

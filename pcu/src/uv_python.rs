@@ -1,5 +1,5 @@
-use crate::global::UpgradeCommand;
 use anyhow::Result;
+use check_updates_core::global::{CommandLine, UpgradeCommand};
 use check_updates_core::{DependencyResolver, UpdateSeverity, Version};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -351,9 +351,9 @@ pub fn generate_uv_python_upgrade_commands(checks: &[UvPythonCheck]) -> Vec<Upgr
                     .map_or_else(|| "path unknown".to_string(), |p| p.display().to_string()),
             )));
         }
-        commands.push(UpgradeCommand::Command(format!(
-            "uv python install {}",
-            check.latest_version
+        commands.push(UpgradeCommand::Command(CommandLine::new(
+            "uv",
+            ["python", "install", check.latest_version.original.as_str()],
         )));
     }
 
@@ -521,14 +521,14 @@ cpython-3.12.2-linux-x86_64-gnu     /usr/bin/python3.12
 
         match &commands[0] {
             UpgradeCommand::Command(cmd) => {
-                assert_eq!(cmd, "uv python install 3.11.14");
+                assert_eq!(cmd.to_string(), "uv python install 3.11.14");
             }
             _ => panic!("Expected Command"),
         }
 
         match &commands[1] {
             UpgradeCommand::Command(cmd) => {
-                assert_eq!(cmd, "uv python install 3.12.12");
+                assert_eq!(cmd.to_string(), "uv python install 3.12.12");
             }
             _ => panic!("Expected Command"),
         }

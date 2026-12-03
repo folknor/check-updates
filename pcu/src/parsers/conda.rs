@@ -24,50 +24,72 @@ impl Default for CondaParser {
     }
 }
 
-/// Walks the raw YAML text in step with the parsed sequence, handing out the
-/// real line number of each list item.
-///
-/// `serde_yaml::Value` carries no spans, but a sequence is emitted in document
-/// order, so a forward-only cursor over the text lines matches items to lines
-/// exactly - including repeated items, which a whole-file search would collapse
-/// onto the first occurrence.
+/// Locates items in the top-level block sequence in lockstep with the parsed
+/// YAML. Stop assigning lines when the source layout cannot be matched, since
+/// searching ahead could land on an unrelated entry with the same text.
 struct YamlCursor<'a> {
-    lines: Vec<&'a str>,
-    cursor: usize,
+    lines: std::iter::Enumerate<std::str::SplitInclusive<'a, char>>,
+    dependency_indent: Option<usize>,
+    active: bool,
 }
 
 impl<'a> YamlCursor<'a> {
     fn new(content: &'a str) -> Self {
+        let mut lines = content.split_inclusive('\n').enumerate();
+        let mut offset = 0;
+        let active = lines.any(|(_, line)| {
+            let prefix = &content[..offset];
+            offset += line.len();
+
+            // A header inside a multiline flow collection or quoted scalar
+            // can look like a root key. Its preceding YAML is incomplete.
+            matches!(
+                strip_yaml_comment(line.trim_start_matches('\u{feff}')).trim_end(),
+                "dependencies:" | "'dependencies':" | "\"dependencies\":"
+            ) && serde_yaml::from_str::<Value>(prefix).is_ok()
+        });
         Self {
-            lines: content.lines().collect(),
-            cursor: 0,
+            lines,
+            dependency_indent: None,
+            active,
         }
     }
 
-    /// Advance to the next list item whose scalar value is `item`.
-    fn next_item(&mut self, item: &str) -> (Option<usize>, String) {
-        self.advance(|body| body == item)
+    fn next_item(&mut self, item: &str, in_pip: bool) -> (Option<usize>, String) {
+        self.advance(item, in_pip).map_or_else(
+            || (None, String::new()),
+            |(idx, line)| (Some(idx + 1), line.trim_end().to_string()),
+        )
     }
 
-    /// Advance to the next list item that opens the mapping `key:`.
-    fn next_mapping_key(&mut self, key: &str) -> (Option<usize>, String) {
-        let wanted = format!("{key}:");
-        self.advance(|body| body == wanted)
+    fn next_mapping_key(&mut self, key: &str) {
+        self.advance(&format!("{key}:"), false);
     }
 
-    fn advance<F: Fn(&str) -> bool>(&mut self, matches: F) -> (Option<usize>, String) {
-        for idx in self.cursor..self.lines.len() {
-            let line = self.lines[idx];
-            let Some(body) = list_item_body(line) else {
-                continue;
+    fn advance(&mut self, item: &str, in_pip: bool) -> Option<(usize, &'a str)> {
+        if !self.active {
+            return None;
+        }
+
+        let found = self.lines.find(|(_, line)| {
+            let trimmed = line.trim_start();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        });
+        if let Some((_, line)) = found {
+            let indent = line.len() - line.trim_start().len();
+            let dependency_indent = *self.dependency_indent.get_or_insert(indent);
+            let same_sequence = if in_pip {
+                indent > dependency_indent
+            } else {
+                indent == dependency_indent
             };
-            if matches(body) {
-                self.cursor = idx + 1;
-                return (Some(idx + 1), line.trim_end().to_string());
+            if same_sequence && list_item_body(line) == Some(item) {
+                return found;
             }
         }
 
-        (None, String::new())
+        self.active = false;
+        None
     }
 }
 
@@ -196,6 +218,9 @@ impl CondaParser {
                     // `name=1.24.0`: a prefix on a complete release is a pin.
                     parse_or_complex(&format!("=={rest}"), spec_text)
                 } else {
+                    // Keep wildcard matching semantics. The unchecked Conda
+                    // listing in pcu's CLI formats VersionSpec directly, so
+                    // preserving MatchSpec spelling there needs a display change.
                     parse_or_complex(&format!("=={rest}.*"), spec_text)
                 }
             }
@@ -273,7 +298,7 @@ impl DependencyParser for CondaParser {
         if let Some(deps) = yaml.get("dependencies").and_then(|v| v.as_sequence()) {
             for dep in deps {
                 if let Some(dep_str) = dep.as_str() {
-                    let (line_number, original_line) = cursor.next_item(dep_str);
+                    let (line_number, original_line) = cursor.next_item(dep_str, false);
                     if let Some((name, version_spec)) = Self::parse_conda_dependency(dep_str) {
                         dependencies.push(Dependency {
                             name,
@@ -295,7 +320,7 @@ impl DependencyParser for CondaParser {
                     cursor.next_mapping_key("pip");
                     for pip_dep in pip_deps {
                         if let Some(pip_dep_str) = pip_dep.as_str() {
-                            let (line_number, original_line) = cursor.next_item(pip_dep_str);
+                            let (line_number, original_line) = cursor.next_item(pip_dep_str, true);
                             if let Some((name, version_spec)) =
                                 Self::parse_pip_dependency(pip_dep_str)
                             {
@@ -310,8 +335,12 @@ impl DependencyParser for CondaParser {
                                     section: Some("dependencies.pip".to_string()),
                                 });
                             }
+                        } else {
+                            cursor.active = false;
                         }
                     }
+                } else {
+                    cursor.active = false;
                 }
             }
         }
@@ -500,16 +529,16 @@ dependencies:
         assert!(matches!(django_dep.version_spec, VersionSpec::Any));
     }
 
-    /// The fixture's `channels:` block used to be invisible to the
-    /// line numbering, so the first dependency - on file line 7 - was reported
-    /// as line 2.
+    /// A channel and a dependency can have identical list item text.
     #[test]
     fn test_line_numbers_are_real_file_lines() {
         let yaml_content = r#"name: myenv
 channels:
   - conda-forge
   - defaults
+  - pytorch
 dependencies:
+  - pytorch
   - python=3.9.*
   - numpy=1.24.0
   - pip:
@@ -532,13 +561,25 @@ dependencies:
                 .line_number
         };
 
-        assert_eq!(by_name("python"), Some(6));
-        assert_eq!(by_name("numpy"), Some(7));
-        assert_eq!(by_name("requests"), Some(9));
-        assert_eq!(by_name("flask"), Some(10));
+        assert_eq!(by_name("pytorch"), Some(7));
+        assert_eq!(by_name("python"), Some(8));
+        assert_eq!(by_name("numpy"), Some(9));
+        assert_eq!(by_name("requests"), Some(11));
+        assert_eq!(by_name("flask"), Some(12));
 
         // And the channel entries are not mistaken for dependencies.
         assert!(!dependencies.iter().any(|d| d.name == "conda-forge"));
+    }
+
+    #[test]
+    fn flow_dependencies_do_not_borrow_channel_lines() {
+        let mut file = NamedTempFile::new().unwrap();
+        write!(file, "dependencies: [pytorch]\nchannels:\n  - pytorch\n").unwrap();
+
+        let dependencies = CondaParser::new().parse(file.path()).unwrap();
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(dependencies[0].name, "pytorch");
+        assert_eq!(dependencies[0].line_number, None);
     }
 
     #[test]

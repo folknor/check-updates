@@ -21,7 +21,8 @@ use ccu::parsers::{
 };
 use ccu::registry::{CargoConfig, RegistryCheck, RegistryId, SparseClient};
 use ccu::updater::FileUpdater;
-use check_updates_core::global::Verdict;
+use check_updates_core::global::{UpgradeCommand, Verdict};
+use check_updates_core::installed::UnknownReason;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, TableRenderer, progress_bar,
 };
@@ -186,16 +187,16 @@ struct Redirection {
 }
 
 impl Redirection {
-    fn without_lock(&self) -> Installed {
+    fn check_unlocked(&self) -> std::result::Result<(), UnknownReason> {
         let key = match self.manifest {
             ManifestRedirection::Patch => "patch",
             ManifestRedirection::Replace => "replace",
             ManifestRedirection::None if self.config_may_patch => "patch",
-            ManifestRedirection::None => return Installed::Declared,
+            ManifestRedirection::None => return Ok(()),
         };
-        Installed::Unknown(format!(
+        Err(UnknownReason::Redirected(format!(
             "no Cargo.lock, and the workspace manifest or Cargo config may declare [{key}], so the declared requirement is not proof of what builds"
-        ))
+        )))
     }
 
     fn may_patch(&self) -> bool {
@@ -227,7 +228,7 @@ fn installed_versions(
                 let reason = format!("{e:#}");
                 return declarations
                     .iter()
-                    .map(|_| Installed::Unknown(reason.clone()))
+                    .map(|_| Installed::Unknown(UnknownReason::UnreadableLock(reason.clone())))
                     .collect();
             }
         }
@@ -236,7 +237,7 @@ fn installed_versions(
     };
 
     let Some(lock) = lock else {
-        return vec![redirection.without_lock(); declarations.len()];
+        return vec![Installed::without_lock(redirection.check_unlocked()); declarations.len()];
     };
     let patched = redirection.may_patch();
 
@@ -249,24 +250,30 @@ fn installed_versions(
                 DeclaredSource::CratesIo => Expected::CratesIo,
                 DeclaredSource::Registry(name) => match registries.get(name) {
                     Some(Ok(id)) => Expected::Registry(id),
-                    Some(Err(reason)) => return Some(Installed::Unknown(reason.clone())),
-                    None => {
-                        return Some(Installed::Unknown(format!(
-                            "registry {name} was not resolved"
+                    Some(Err(reason)) => {
+                        return Some(Installed::Unknown(UnknownReason::OtherSource(
+                            reason.clone(),
                         )));
+                    }
+                    None => {
+                        return Some(Installed::Unknown(UnknownReason::OtherSource(format!(
+                            "registry {name} was not resolved"
+                        ))));
                     }
                 },
                 DeclaredSource::Unsupported(reason) => {
-                    return Some(Installed::Unknown(reason.clone()));
+                    return Some(Installed::Unknown(UnknownReason::OtherSource(
+                        reason.clone(),
+                    )));
                 }
             };
-            Some(lock.installed(&LockRequest {
+            Some(Installed::from(lock.installed(&LockRequest {
                 consumer,
                 crate_name: &d.dep.name,
                 requirement: &d.requirement,
                 expected,
                 patched,
-            }))
+            })))
         })
         .collect();
 
@@ -284,9 +291,9 @@ fn installed_versions(
         .iter()
         .map(|d| {
             let Some(results) = by_identity.get(&dependency_identity(&d.dep)) else {
-                return Installed::Unknown(
+                return Installed::Unknown(UnknownReason::ConsumerMissing(
                     "no package in the workspace consumes this declaration".to_string(),
-                );
+                ));
             };
             let first = results[0];
             if results.iter().all(|r| *r == first) {
@@ -301,10 +308,10 @@ fn installed_versions(
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            Installed::Unknown(format!(
+            Installed::Unknown(UnknownReason::MembersDisagree(format!(
                 "workspace members disagree about this declaration: {}",
                 reasons.join("; ")
-            ))
+            )))
         })
         .collect()
 }
@@ -498,7 +505,10 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     if !commands.is_empty() {
         println!("\nTo upgrade, run:\n");
         for cmd in &commands {
-            println!("  $ {cmd}");
+            match cmd {
+                UpgradeCommand::Command(c) => println!("  $ {c}"),
+                UpgradeCommand::Comment(c) => println!("  # {}", c.dimmed()),
+            }
         }
     }
 

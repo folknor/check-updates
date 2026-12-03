@@ -294,14 +294,12 @@ impl ProjectDetector {
     /// third-party manifests, and `-u` rewrites files inside `node_modules`. So every
     /// glob hit is filtered through `is_excluded` before it is accepted.
     ///
-    /// This is the npm-side counterpart of ccu's b24f805 ("skip gitignored dirs during
-    /// workspace auto-discovery"). ccu could use `ignore::WalkBuilder` because it walks
-    /// the tree itself; a workspace pattern is a glob, not a walk, so the exclusion is
-    /// spelled out by hand instead. The one thing that costs us is gitignore awareness:
-    /// a gitignored directory that is not one of `NEVER_A_MEMBER` and is not hidden is
-    /// still matched. Closing that gap needs `ignore = "0.4"` in `ncu/Cargo.toml` (ccu
-    /// already depends on it), after which this should become a `WalkBuilder` walk whose
-    /// results are matched against `glob::Pattern`.
+    /// A workspace pattern is a glob, not a walk, so the exclusion is spelled out by
+    /// hand. The one thing that costs us is gitignore awareness: a gitignored directory
+    /// that is not one of `NEVER_A_MEMBER` and is not hidden is still matched. Closing
+    /// that gap needs a dependency such as `ignore = "0.4"` in `ncu/Cargo.toml`, after
+    /// which this could become an `ignore::WalkBuilder` walk whose results are matched
+    /// against `glob::Pattern`.
     ///
     /// Only the workspace pattern itself is glob syntax. The project path was chosen by
     /// the user's filesystem, not written into `package.json`, so a directory literally

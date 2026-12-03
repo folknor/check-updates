@@ -1,3 +1,4 @@
+pub use crate::installed::Installed;
 use crate::version::{Version, VersionSpec};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -149,81 +150,6 @@ impl UpdateBlocker {
     }
 }
 
-/// What a tool knows about the installed version of one dependency.
-///
-/// Three states, not an `Option`, because "no installed version" used to mean
-/// two different things that must be compared differently:
-///
-/// - [`Installed::Declared`]: nothing was ever locked (no lock file, and
-///   nothing that could have redirected resolution). The declaration's floor
-///   is the honest baseline, and an update computed from it may be written.
-/// - [`Installed::Unknown`]: a lock file or resolution mechanism exists, but
-///   this dependency's resolution could not be proven - the lock file has no
-///   entry for its importer, the entry is unreadable, or an override mechanism
-///   the tool does not model may have redirected it. Any version substituted
-///   here could be wrong in the direction that hides a newer release (an
-///   override can install *below* the declared floor), so there is no current
-///   version at all: the row is reported against `latest` and never written.
-///
-/// See `reference/resolution-principles.md`, rules 3 and 4.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Installed {
-    /// The lock file proves this version is what the declaration resolved to.
-    Locked(Version),
-    /// Nothing was locked; compare against the declaration's floor.
-    Declared,
-    /// Resolution exists but could not be proven for this dependency.
-    Unknown(String),
-}
-
-impl Installed {
-    /// The proven installed version, if any.
-    pub fn version(&self) -> Option<&Version> {
-        match self {
-            Installed::Locked(v) => Some(v),
-            Installed::Declared | Installed::Unknown(_) => None,
-        }
-    }
-
-    /// The version comparisons start from: the locked version, the declared
-    /// floor when nothing was locked, and nothing when resolution is unknown.
-    pub fn current<'a>(&'a self, spec: &'a VersionSpec) -> Option<&'a Version> {
-        match self {
-            Installed::Locked(v) => Some(v),
-            Installed::Declared => spec.floor_version(),
-            Installed::Unknown(_) => None,
-        }
-    }
-
-    /// Stable tag for the JSON report.
-    pub fn status(&self) -> &'static str {
-        match self {
-            Installed::Locked(_) => "locked",
-            Installed::Declared => "declared",
-            Installed::Unknown(_) => "unknown",
-        }
-    }
-
-    /// Why resolution is unknown, when it is.
-    pub fn unknown_reason(&self) -> Option<&str> {
-        match self {
-            Installed::Unknown(reason) => Some(reason),
-            Installed::Locked(_) | Installed::Declared => None,
-        }
-    }
-}
-
-impl From<Option<Version>> for Installed {
-    /// For tools whose lock files carry no per-importer uncertainty: a lock
-    /// entry is `Locked`, its absence is `Declared`.
-    fn from(version: Option<Version>) -> Self {
-        match version {
-            Some(v) => Installed::Locked(v),
-            None => Installed::Declared,
-        }
-    }
-}
-
 /// Result of checking a dependency for updates
 #[derive(Debug, Clone)]
 pub struct DependencyCheck {
@@ -307,15 +233,16 @@ impl Serialize for DependencyCheck {
             + usize::from(self.latest_released_at.is_some())
             + usize::from(blocker.is_some());
 
-        let reason = self.installed.unknown_reason();
-        let optional = optional + usize::from(reason.is_some());
+        let reason = self.installed.unknown();
+        let optional = optional + 2 * usize::from(reason.is_some());
 
         let mut state = serializer.serialize_struct("DependencyCheck", 11 + optional)?;
         state.serialize_field("dependency", &self.dependency)?;
         state.serialize_field("installed", &self.installed.version())?;
         state.serialize_field("installed_status", self.installed.status())?;
         if let Some(reason) = reason {
-            state.serialize_field("installed_unknown_reason", reason)?;
+            state.serialize_field("installed_unknown_reason", reason.message())?;
+            state.serialize_field("installed_unknown_kind", reason.kind())?;
         }
         state.serialize_field("in_range", &self.in_range)?;
         state.serialize_field("latest", &self.reported_latest())?;
@@ -592,8 +519,7 @@ mod tests {
     /// is what a `--json` consumer reads, and it is asserted in the CLI crates
     /// rather than here: `core` has no `serde_json` dev-dependency, and adding
     /// one is a `Cargo.toml` change. The invariants the manual `Serialize` impl
-    /// depends on are pinned above instead: `update_blocker` is total, and the
-    /// three optional date fields are the only conditionally-emitted members.
+    /// depends on are pinned here, including distinct update blocker messages.
     #[test]
     fn blocker_reasons_are_distinguishable() {
         let all = [
@@ -643,7 +569,7 @@ mod tests {
         let mut dependency = check(UpdateSeverity::Patch).dependency;
         dependency.version_spec = VersionSpec::Any;
 
-        let failed = DependencyCheck::unchecked(&dependency, Installed::Declared);
+        let failed = DependencyCheck::unchecked(&dependency, Installed::without_lock(Ok(())));
         assert_eq!(failed.reported_latest(), None);
         assert_eq!(failed.current_version(), None);
     }
@@ -654,7 +580,7 @@ mod tests {
     #[test]
     fn an_upper_bound_is_never_the_current_version() {
         let mut row = check(UpdateSeverity::Patch);
-        row.installed = Installed::Declared;
+        row.installed = Installed::without_lock(Ok(()));
         for spec in [
             VersionSpec::LessThan(Version::new(3, 0, 0)),
             VersionSpec::Maximum(Version::new(3, 0, 0)),
@@ -670,9 +596,18 @@ mod tests {
     #[test]
     fn unknown_resolution_has_no_current_version() {
         let mut row = check(UpdateSeverity::Patch);
-        row.installed = Installed::Unknown("no importer".to_string());
+        row.installed = Installed::Unknown(crate::installed::UnknownReason::ConsumerMissing(
+            "no importer".to_string(),
+        ));
         assert_eq!(row.current_version(), None);
-        row.installed = Installed::Declared;
+        assert_eq!(
+            row.installed
+                .unknown()
+                .map(crate::installed::UnknownReason::kind),
+            Some("consumer_missing")
+        );
+        assert_eq!(row.installed.unknown_reason(), Some("no importer"));
+        row.installed = Installed::without_lock(Ok(()));
         assert_eq!(row.current_version(), Some(&Version::new(6, 0, 0)));
     }
 

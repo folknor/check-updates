@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use ignore::WalkBuilder;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use toml::Value;
 
 /// Detected Cargo.toml file
@@ -27,7 +27,7 @@ impl ProjectDetector {
             return Ok(Vec::new());
         }
         let parsed = Self::read_manifest(&cargo_toml)?;
-        self.detect_from_manifest(&cargo_toml, &parsed)
+        self.detect_from_manifest(&cargo_toml, &parsed, None)
     }
 
     /// Discover manifests and resolve the workspace root from the same local manifest.
@@ -37,7 +37,7 @@ impl ProjectDetector {
             return Ok((Vec::new(), self.resolve_workspace_root(None)));
         }
         let parsed = Self::read_manifest(&cargo_toml)?;
-        let detected = self.detect_from_manifest(&cargo_toml, &parsed)?;
+        let detected = self.detect_from_manifest(&cargo_toml, &parsed, None)?;
         Ok((detected, self.resolve_workspace_root(Some(&parsed))))
     }
 
@@ -51,170 +51,177 @@ impl ProjectDetector {
         &self,
         cargo_toml: &Path,
         parsed: &Value,
+        known_member: Option<(&Path, &Value)>,
     ) -> Result<Vec<DetectedFile>> {
         let mut detected = vec![DetectedFile {
             path: cargo_toml.to_path_buf(),
         }];
+        let Some(workspace) = parsed.get("workspace").and_then(Value::as_table) else {
+            return Ok(detected);
+        };
 
-        // Look for [workspace] section
-        if let Some(workspace) = parsed.get("workspace").and_then(|v| v.as_table()) {
-            // Collect excluded patterns
-            let excludes: Vec<&str> = workspace
-                .get("exclude")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
-
-            if let Some(members) = workspace.get("members").and_then(|v| v.as_array()) {
-                // Explicit members list
-                for member in members {
-                    if let Some(pattern) = member.as_str() {
-                        let member_tomls = self.expand_workspace_member(pattern)?;
-                        for path in member_tomls {
-                            if path != cargo_toml && !self.is_excluded(&path, &excludes) {
-                                detected.push(DetectedFile { path });
-                            }
-                        }
-                    }
-                }
-            } else {
-                // No members field: auto-discover subdirectories with Cargo.toml
-                let discovered = self.auto_discover_members()?;
-                for path in discovered {
-                    if path != cargo_toml && !self.is_excluded(&path, &excludes) {
-                        detected.push(DetectedFile { path });
-                    }
-                }
+        let root = Self::normalize_path(&std::path::absolute(&self.project_path)?);
+        let members = Self::workspace_paths(workspace.get("members"));
+        let excludes = Self::workspace_paths(workspace.get("exclude"));
+        let mut seen = HashSet::from([root.join("Cargo.toml")]);
+        let mut pending = VecDeque::new();
+        for member in &members {
+            for dir in Self::expand_workspace_member(&root, member)? {
+                pending.push_back((dir.join("Cargo.toml"), false));
             }
         }
+        pending.extend(Self::path_dependencies(parsed, &root, &root, parsed));
 
+        while let Some((path, is_dependency)) = pending.pop_front() {
+            let path = Self::normalize_path(&path);
+            // Cargo compares literal path prefixes for both exclusion and its explicit
+            // member override, even when a members entry contains glob syntax.
+            if excludes.iter().any(|ex| path.starts_with(root.join(ex)))
+                && !members
+                    .iter()
+                    .any(|member| path.starts_with(root.join(member)))
+            {
+                continue;
+            }
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+
+            let dir = path
+                .parent()
+                .context("Workspace manifest has no parent directory")?;
+            let loaded;
+            let manifest = match known_member {
+                Some((known_path, manifest)) if known_path == path.as_path() => manifest,
+                _ => {
+                    loaded = Self::read_manifest(&path)?;
+                    &loaded
+                }
+            };
+            let workspace_pointer = Self::workspace_pointer(manifest)
+                .map(|pointer| Self::normalize_path(&dir.join(pointer)));
+            if is_dependency && !dir.starts_with(&root) && workspace_pointer.as_ref() != Some(&root)
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                !Self::declares_workspace(manifest)
+                    && workspace_pointer
+                        .as_ref()
+                        .is_none_or(|pointer| pointer == &root),
+                "Workspace member {} declares a different workspace",
+                path.display()
+            );
+
+            pending.extend(Self::path_dependencies(manifest, dir, &root, parsed));
+            let path = match path.strip_prefix(&root) {
+                Ok(relative) => self.project_path.join(relative),
+                Err(_) => path,
+            };
+            detected.push(DetectedFile { path });
+        }
         Ok(detected)
     }
 
-    /// Expand a workspace member pattern (may contain globs like "crates/*")
-    ///
-    /// Deliberately *not* gitignore-filtered, unlike `auto_discover_members`. The
-    /// asymmetry is intended: auto-discovery guesses at membership and must not adopt
-    /// unrelated vendored checkouts (commit b24f805), whereas an explicit `members` entry
-    /// is the user's declaration of what belongs to the workspace. Cargo itself expands
-    /// member globs with no ignore awareness, and a gitignored-but-listed member is a real
-    /// member whose dependencies we must report. Do not "fix" this to match
-    /// auto-discovery.
-    fn expand_workspace_member(&self, pattern: &str) -> Result<Vec<PathBuf>> {
-        let mut results = Vec::new();
+    fn workspace_paths(value: Option<&Value>) -> Vec<&str> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    }
 
-        if pattern.contains('*') || pattern.contains('?') || pattern.contains('[') {
-            // Handle glob pattern. Only the member pattern itself is glob syntax; the
-            // project path was chosen by the user's filesystem, not by the manifest, so a
-            // directory literally named `a[b]` or `v*` must not be reinterpreted as a
-            // pattern. Escape the prefix before splicing the member pattern onto it.
-            let pattern_str = format!(
-                "{}/{}",
-                Self::escape_glob_prefix(&self.project_path),
-                PathBuf::from(pattern).join("Cargo.toml").to_string_lossy()
-            );
-
-            let paths = glob::glob(&pattern_str)
-                .with_context(|| format!("Invalid workspace member glob pattern: {pattern}"))?;
-
-            for entry in paths {
-                let path = entry
-                    .with_context(|| format!("Error reading glob match for pattern: {pattern}"))?;
-                if path.exists() {
-                    results.push(path);
-                }
-            }
+    fn expand_workspace_member(root: &Path, member: &str) -> Result<Vec<PathBuf>> {
+        let literal = root.join(member);
+        if !member.contains(['*', '?', '[']) {
+            return Ok(vec![literal]);
+        }
+        // Only the member expression is glob syntax. The workspace directory is data.
+        let pattern = if Path::new(member).is_absolute() {
+            member.to_owned()
         } else {
-            // Direct path, no glob
-            let member_toml = self.project_path.join(pattern).join("Cargo.toml");
-            if member_toml.exists() {
-                results.push(member_toml);
-            }
+            format!(
+                "{}/{member}",
+                glob::Pattern::escape(&root.to_string_lossy())
+            )
+        };
+        let matches = glob::glob(&pattern)
+            .with_context(|| format!("Invalid workspace member glob pattern: {member}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("Error reading glob matches for {member}"))?;
+        if matches.is_empty() {
+            return Ok(vec![literal]);
         }
-
-        Ok(results)
+        Ok(matches.into_iter().filter(|path| path.is_dir()).collect())
     }
 
-    /// Auto-discover workspace members by recursively scanning subdirectories for Cargo.toml.
-    ///
-    /// Honors `.gitignore` (and hidden-file) rules so we don't descend into gitignored
-    /// directories such as vendored checkouts or scratch dirs that carry their own,
-    /// unrelated `Cargo.toml` files. Also skips `target/`, which is not gitignored in
-    /// every project.
-    fn auto_discover_members(&self) -> Result<Vec<PathBuf>> {
-        let mut results = Vec::new();
-
-        let walker = WalkBuilder::new(&self.project_path)
-            .filter_entry(|entry| entry.file_name().to_str() != Some("target"))
-            .build();
-
-        for entry in walker {
-            let entry = entry.context("Failed to walk project directory")?;
-            if entry.file_name().to_str() != Some("Cargo.toml") {
-                continue;
-            }
-            if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                results.push(entry.into_path());
-            }
+    fn path_dependencies(
+        manifest: &Value,
+        manifest_dir: &Path,
+        root: &Path,
+        root_manifest: &Value,
+    ) -> Vec<(PathBuf, bool)> {
+        // A virtual manifest can supply shared declarations but has no dependencies itself.
+        if manifest.get("package").is_none() && manifest.get("project").is_none() {
+            return Vec::new();
         }
-
-        results.sort();
-        Ok(results)
-    }
-
-    /// Check if a Cargo.toml path matches any of the exclude patterns
-    fn is_excluded(&self, path: &std::path::Path, excludes: &[&str]) -> bool {
-        // Get the member directory relative to the project root
-        let member_dir = match path.parent() {
-            Some(p) => p,
-            None => return false,
-        };
-        let relative = match member_dir.strip_prefix(&self.project_path) {
-            Ok(r) => r.to_string_lossy(),
-            Err(_) => return false,
-        };
-
-        for pattern in excludes {
-            if pattern.contains('*') || pattern.contains('?') || pattern.contains('[') {
-                // Glob-based exclude. Same escaping rule as expand_workspace_member: the
-                // project path is data, the exclude pattern is syntax.
-                let full_pattern = format!(
-                    "{}/{}",
-                    Self::escape_glob_prefix(&self.project_path),
-                    PathBuf::from(*pattern).join("Cargo.toml").to_string_lossy()
-                );
-                if let Ok(glob_pattern) = glob::Pattern::new(&full_pattern)
-                    && glob_pattern.matches_path(path)
-                {
-                    return true;
-                }
-            } else {
-                // Literal exclude. Cargo excludes the whole subtree rooted at the pattern,
-                // not just the directory itself: `exclude = ["vendor"]` also excludes
-                // `vendor/foo`. Compare on path components so `vendored` is not treated as
-                // a match for `vendor`.
-                if Self::path_is_within(&relative, pattern) {
-                    return true;
+        let inherited = root_manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"));
+        let targets = manifest.get("target").and_then(Value::as_table);
+        let mut paths = Vec::new();
+        for scope in std::iter::once(manifest).chain(targets.into_iter().flat_map(|t| t.values())) {
+            for section in [
+                "dependencies",
+                "dev-dependencies",
+                "dev_dependencies",
+                "build-dependencies",
+                "build_dependencies",
+            ] {
+                let Some(dependencies) = scope.get(section).and_then(Value::as_table) else {
+                    continue;
+                };
+                for (name, spec) in dependencies {
+                    let (spec, base) =
+                        if spec.get("workspace").and_then(Value::as_bool) == Some(true) {
+                            (inherited.and_then(|deps| deps.get(name)), root)
+                        } else {
+                            (Some(spec), manifest_dir)
+                        };
+                    if let Some(path) = spec
+                        .and_then(|spec| spec.get("path"))
+                        .and_then(Value::as_str)
+                    {
+                        paths.push((base.join(path).join("Cargo.toml"), true));
+                    }
                 }
             }
         }
-
-        false
+        paths
     }
 
-    /// Escape glob metacharacters in a path that is data, not pattern.
-    ///
-    /// `glob::Pattern::escape` wraps `*`, `?` and `[` in character classes.
-    fn escape_glob_prefix(path: &std::path::Path) -> String {
-        glob::Pattern::escape(&path.to_string_lossy())
+    // Cargo normalizes dot components lexically when identifying members.
+    fn normalize_path(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                _ => normalized.push(component),
+            }
+        }
+        normalized
     }
 
-    /// True when `relative` is `pattern` itself or lives underneath it, comparing whole
-    /// path components (so `vendored` does not match `vendor`).
-    fn path_is_within(relative: &str, pattern: &str) -> bool {
-        let rel = std::path::Path::new(relative);
-        let pat = std::path::Path::new(pattern);
-        rel.strip_prefix(pat).is_ok()
+    fn workspace_pointer(parsed: &Value) -> Option<&str> {
+        parsed
+            .get("package")
+            .or_else(|| parsed.get("project"))
+            .and_then(|package| package.get("workspace"))
+            .and_then(Value::as_str)
     }
 
     fn declares_workspace(parsed: &Value) -> bool {
@@ -229,7 +236,7 @@ impl ProjectDetector {
     /// `.workspace = true` dependency resolves to nothing and no installed versions are
     /// available to compare against.
     ///
-    /// Resolution order, mirroring cargo:
+    /// Resolution order:
     /// 1. an explicit `package.workspace = "<path>"` pointer in the local manifest,
     /// 2. the nearest ancestor manifest with a `[workspace]` table that actually claims
     ///    this directory as a member,
@@ -248,10 +255,7 @@ impl ProjectDetector {
             fs::canonicalize(&self.project_path).unwrap_or_else(|_| self.project_path.clone());
 
         // Explicit `package.workspace` pointer wins over the upward walk.
-        let explicit_root = parsed
-            .and_then(|manifest| manifest.get("package"))
-            .and_then(|p| p.get("workspace"))
-            .and_then(Value::as_str);
+        let explicit_root = parsed.and_then(Self::workspace_pointer);
         let rejected_root = if let Some(rel) = explicit_root {
             let candidate = start.join(rel);
             let candidate = fs::canonicalize(&candidate).unwrap_or(candidate);
@@ -266,6 +270,8 @@ impl ProjectDetector {
             None
         };
 
+        let local_manifest = start.join("Cargo.toml");
+        let known_member = parsed.map(|manifest| (local_manifest.as_path(), manifest));
         // Walk upward for the nearest workspace root that claims us.
         for ancestor in start.ancestors().skip(1) {
             if Some(ancestor) == rejected_root.as_deref() {
@@ -276,7 +282,7 @@ impl ProjectDetector {
                 continue;
             };
             if Self::declares_workspace(&parsed)
-                && Self::workspace_claims(ancestor, &start, &parsed)
+                && Self::workspace_claims(ancestor, &local_manifest, &parsed, known_member)
             {
                 return ancestor.to_path_buf();
             }
@@ -285,21 +291,21 @@ impl ProjectDetector {
         self.project_path.clone()
     }
 
-    /// True when the workspace rooted at `root` lists `member_dir` as a member and does
-    /// not exclude it. A bare `[workspace]` with no `members` field auto-discovers, so any
-    /// non-excluded descendant counts.
-    fn workspace_claims(root: &Path, member_dir: &Path, parsed: &Value) -> bool {
+    fn workspace_claims(
+        root: &Path,
+        target: &Path,
+        parsed: &Value,
+        known_member: Option<(&Path, &Value)>,
+    ) -> bool {
         let root_detector = Self::new(root.to_path_buf());
-        let Ok(detected) = root_detector.detect_from_manifest(&root.join("Cargo.toml"), parsed)
+        let Ok(detected) =
+            root_detector.detect_from_manifest(&root.join("Cargo.toml"), parsed, known_member)
         else {
             return false;
         };
-        let target = member_dir.join("Cargo.toml");
-        detected.iter().any(|d| {
-            d.path == target
-                || fs::canonicalize(&d.path)
-                    .is_ok_and(|p| fs::canonicalize(&target).is_ok_and(|t| p == t))
-        })
+        detected
+            .iter()
+            .any(|d| d.path == target || fs::canonicalize(&d.path).is_ok_and(|path| path == target))
     }
 
     /// Get path to Cargo.lock (at the workspace root, see `workspace_root`)
@@ -383,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_workspace_exclude() -> Result<()> {
+    fn test_literal_member_overrides_exact_exclude() -> Result<()> {
         let tmp = TempDir::new()?;
         create_cargo_toml(
             tmp.path(),
@@ -402,7 +408,7 @@ mod tests {
 
         let detector = ProjectDetector::new(tmp.path().to_path_buf());
         let detected = detector.detect()?;
-        assert_eq!(detected.len(), 2); // root + crate-a (crate-b excluded)
+        assert_eq!(detected.len(), 3); // Both literal members override exclusions.
         Ok(())
     }
 
@@ -424,12 +430,23 @@ mod tests {
 
         let detector = ProjectDetector::new(tmp.path().to_path_buf());
         let detected = detector.detect()?;
-        // root + vendored; vendor/foo is inside the excluded subtree, `vendored` is not.
-        assert_eq!(
-            detected.len(),
-            2,
-            "detected: {:?}",
-            detected.iter().map(|d| &d.path).collect::<Vec<_>>()
+        assert!(
+            detected
+                .iter()
+                .any(|file| file.path == vendor_foo.join("Cargo.toml"))
+        );
+
+        // A wildcard member entry does not override a literal exclusion.
+        create_cargo_toml(
+            tmp.path(),
+            "[workspace]\nmembers = [\"vendor/*\", \"vendored\"]\nexclude = [\"vendor\"]\n",
+        );
+        let detected = detector.detect()?;
+        assert_eq!(detected.len(), 2);
+        assert!(
+            detected
+                .iter()
+                .any(|file| file.path == tmp.path().join("vendored/Cargo.toml"))
         );
         Ok(())
     }
@@ -508,68 +525,108 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_discover_members() -> Result<()> {
+    fn test_bare_workspace_ignores_unreferenced_manifests() -> Result<()> {
         let tmp = TempDir::new()?;
-        // Workspace section without members field
         create_cargo_toml(tmp.path(), "[workspace]\nresolver = \"2\"\n");
+        let nested = tmp.path().join("nested");
+        fs::create_dir(&nested)?;
+        create_cargo_toml(&nested, "[workspace]\n");
+        let broken_fixture = tmp.path().join("fixture");
+        fs::create_dir(&broken_fixture)?;
+        create_cargo_toml(&broken_fixture, "[invalid");
 
-        // Immediate subdirectory
-        fs::create_dir(tmp.path().join("core"))?;
-        create_cargo_toml(&tmp.path().join("core"), "[package]\nname = \"core\"\n");
-
-        // Nested subdirectory (e.g., crates/clients/desktop)
-        let nested = tmp.path().join("crates").join("clients").join("desktop");
-        fs::create_dir_all(&nested)?;
-        create_cargo_toml(&nested, "[package]\nname = \"desktop\"\n");
-
-        // Should skip target/ and hidden dirs
-        let target_dir = tmp.path().join("target").join("debug");
-        fs::create_dir_all(&target_dir)?;
-        create_cargo_toml(&target_dir, "[package]\nname = \"fake\"\n");
-        let hidden = tmp.path().join(".hidden");
-        fs::create_dir(&hidden)?;
-        create_cargo_toml(&hidden, "[package]\nname = \"hidden\"\n");
-
-        let detector = ProjectDetector::new(tmp.path().to_path_buf());
-        let detected = detector.detect()?;
-        // root + core + desktop (target/ and .hidden/ skipped)
-        assert_eq!(
-            detected.len(),
-            3,
-            "detected: {:?}",
-            detected.iter().map(|d| &d.path).collect::<Vec<_>>()
-        );
+        let detected = ProjectDetector::new(tmp.path().to_path_buf()).detect()?;
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].path, tmp.path().join("Cargo.toml"));
         Ok(())
     }
 
     #[test]
-    fn test_auto_discover_skips_gitignored_dirs() -> Result<()> {
+    fn test_workspace_follows_transitive_path_dependencies() -> Result<()> {
         let tmp = TempDir::new()?;
-        // Mark the tree as a git repo so gitignore rules are applied, and ignore research/.
+        let root = fs::canonicalize(tmp.path())?;
+        create_cargo_toml(
+            &root,
+            r#"[workspace]
+members = ["crates/*", "crates/app", "./crates/app"]
+exclude = ["support/*", "vendor"]
+
+[workspace.dependencies]
+helper = { path = "support/helper" }
+unused = { path = "unused" }
+"#,
+        );
+        let app = root.join("crates/app");
+        fs::create_dir_all(&app)?;
+        create_cargo_toml(
+            &app,
+            r#"[package]
+name = "app"
+[target.'cfg(unix)'.build-dependencies]
+helper.workspace = true
+"#,
+        );
+        let helper = root.join("support/helper");
+        fs::create_dir_all(&helper)?;
+        create_cargo_toml(
+            &helper,
+            r#"[package]
+name = "helper"
+[dev-dependencies]
+leaf = { path = "../leaf" }
+vendor = { path = "../../vendor/broken" }
+"#,
+        );
+        let leaf = root.join("support/leaf");
+        fs::create_dir(&leaf)?;
+        create_cargo_toml(&leaf, "[package]\nname = \"leaf\"\n");
+
+        let detector = ProjectDetector::new(root.clone());
+        let detected = detector.detect()?;
+        assert_eq!(
+            detected
+                .into_iter()
+                .map(|file| file.path)
+                .collect::<Vec<_>>(),
+            [
+                root.join("Cargo.toml"),
+                app.join("Cargo.toml"),
+                helper.join("Cargo.toml"),
+                leaf.join("Cargo.toml"),
+            ]
+        );
+
+        let detector = ProjectDetector::new(leaf.clone());
+        let (detected, workspace_root) = detector.detect_with_workspace_root()?;
+        assert_eq!(workspace_root, root);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].path, leaf.join("Cargo.toml"));
+        assert_eq!(detector.lockfile_path(), root.join("Cargo.lock"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_bare_package_workspace_follows_gitignored_path_dependency() -> Result<()> {
+        let tmp = TempDir::new()?;
         fs::create_dir(tmp.path().join(".git"))?;
-        fs::write(tmp.path().join(".gitignore"), "research\n")?;
-
-        // Bare workspace root with no members field -> triggers auto-discovery.
-        create_cargo_toml(tmp.path(), "[workspace]\nresolver = \"2\"\n");
-
-        // A real, tracked member.
-        fs::create_dir(tmp.path().join("core"))?;
-        create_cargo_toml(&tmp.path().join("core"), "[package]\nname = \"core\"\n");
-
-        // A gitignored directory holding unrelated crates (e.g. vendored checkouts).
-        let research = tmp.path().join("research").join("bifrost");
-        fs::create_dir_all(&research)?;
-        create_cargo_toml(&research, "[package]\nname = \"bifrost\"\n");
+        fs::write(tmp.path().join(".gitignore"), "vendor/\n")?;
+        create_cargo_toml(
+            tmp.path(),
+            r#"[package]
+name = "root"
+[workspace]
+[dependencies]
+local = { path = "vendor/local" }
+"#,
+        );
+        let local = tmp.path().join("vendor/local");
+        fs::create_dir_all(&local)?;
+        create_cargo_toml(&local, "[package]\nname = \"local\"\n");
 
         let detector = ProjectDetector::new(tmp.path().to_path_buf());
         let detected = detector.detect()?;
-        // root + core only (research/ gitignored)
-        assert_eq!(
-            detected.len(),
-            2,
-            "detected: {:?}",
-            detected.iter().map(|d| &d.path).collect::<Vec<_>>()
-        );
+        assert_eq!(detected.len(), 2);
+        assert_eq!(detected[1].path, local.join("Cargo.toml"));
         Ok(())
     }
 }

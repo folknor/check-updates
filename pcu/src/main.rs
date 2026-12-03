@@ -1,5 +1,6 @@
 use anyhow::Result;
 use check_updates_core::global::Verdict;
+use check_updates_core::installed::UnknownReason;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
@@ -17,7 +18,50 @@ use pcu::python::get_python_info;
 use pcu::updater::FileUpdater;
 use pcu::uv_python::{UvPythonCheck, UvPythonDiscovery, generate_uv_python_upgrade_commands};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// Inspect project-local uv settings that can change the resolution of a
+/// plain requirement. The dependency parser only extracts declarations.
+fn check_unlocked_redirection(project: &Path) -> Result<(), UnknownReason> {
+    for filename in ["pyproject.toml", "uv.toml"] {
+        let path = project.join(filename);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(UnknownReason::UnclearOwnership(format!(
+                    "could not read {} to check for resolution settings: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let config = toml::from_str::<toml::Value>(&content).map_err(|error| {
+            UnknownReason::UnclearOwnership(format!(
+                "could not parse {} to check for resolution settings: {error}",
+                path.display()
+            ))
+        })?;
+        let uv = if filename == "pyproject.toml" {
+            config.get("tool").and_then(|tool| tool.get("uv"))
+        } else {
+            Some(&config)
+        };
+        for key in [
+            "sources",
+            "override-dependencies",
+            "constraint-dependencies",
+        ] {
+            if uv.and_then(|uv| uv.get(key)).is_some() {
+                return Err(UnknownReason::Redirected(format!(
+                    "{} sets {key}, which may change unlocked dependency resolution",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "pcu";
@@ -508,7 +552,11 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     }
 
     // Get installed versions from lock file
-    let installed_versions = lockfile_parser.find_and_parse(&project_path)?;
+    let installed_versions = lockfile_parser
+        .find_and_parse(&project_path)
+        .map_err(|error| UnknownReason::UnreadableLock(format!("{error:#}")));
+    let unlocked = matches!(&installed_versions, Ok(None))
+        .then(|| Installed::without_lock(check_unlocked_redirection(&project_path)));
 
     // 3. Query PyPI for latest versions (and Python version in parallel)
     let package_names: Vec<String> = all_dependencies
@@ -555,14 +603,27 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     let resolver = DependencyResolver::new();
     let mut checks: Vec<DependencyCheck> = Vec::new();
 
+    let mut warned = HashSet::new();
     for dependency in &all_dependencies {
-        let installed = installed_versions.get(&dependency.name);
         // A package PyPI never answered for keeps a check of its own rather
         // than being dropped: the run was asked about it, and silence about it
         // reads as "up to date" in both the table and the JSON. This is a
         // failed lookup, not the conda case - a conda-channel dependency is
         // never sent to PyPI at all and stays in `errors`.
-        let installed = Installed::from(installed.cloned());
+        let installed = match &installed_versions {
+            Ok(Some(versions)) => Installed::from(versions.lookup(&dependency.name)),
+            Ok(None) => unlocked.clone().expect("no-lock baseline was computed"),
+            Err(reason) => Installed::Unknown(reason.clone()),
+        };
+        if !args.json
+            && let Some(reason) = installed.unknown_reason()
+            && warned.insert((&dependency.name, reason.to_string()))
+        {
+            eprintln!(
+                "warning: installed version unknown for {}: {reason}",
+                dependency.name
+            );
+        }
         let check = match package_infos.get(&dependency.name) {
             Some(package_info) => resolver.resolve(dependency, package_info, &installed),
             None => DependencyCheck::unchecked(dependency, installed),
@@ -695,6 +756,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use check_updates_core::VersionSpec;
@@ -711,6 +773,50 @@ mod tests {
             section: section.map(str::to_string),
             registry: None,
         }
+    }
+
+    #[test]
+    fn unlocked_uv_sources_block_the_declared_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Installed::without_lock(check_unlocked_redirection(dir.path())),
+            Installed::Declared(_)
+        ));
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[tool.uv.sources]\nrequests = { path = 'vendor/requests' }\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            Installed::without_lock(check_unlocked_redirection(dir.path())),
+            Installed::Unknown(UnknownReason::Redirected(_))
+        ));
+    }
+
+    #[test]
+    fn missing_lock_pin_is_unknown_in_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("uv.lock"), "version = 1\n").unwrap();
+        let versions = LockfileParser::new()
+            .find_and_parse(dir.path())
+            .unwrap()
+            .expect("the empty lock file is present");
+        let dependency = dep("requests", "requirements.txt", None);
+        let check = DependencyCheck::unchecked(
+            &dependency,
+            Installed::from(versions.lookup(&dependency.name)),
+        );
+        let json = serde_json::to_value(&check).unwrap();
+
+        assert_eq!(json["installed_status"], "unknown");
+        assert_eq!(json["installed_unknown_kind"], "edge_missing");
+        assert_eq!(
+            json["installed_unknown_reason"],
+            "no readable pin in the selected lock file; regenerate the lock file"
+        );
+        // An unanswered check is not a blocked update: nothing was withheld.
+        assert_eq!(json["updatable"], true);
+        assert_eq!(json["check_failed"], true);
     }
 
     #[test]

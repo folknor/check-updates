@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use check_updates_core::global::Verdict;
+use check_updates_core::installed::UnknownReason;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
@@ -14,7 +15,7 @@ use ncu::detector::{LockfileState, ProjectDetector, importer_key};
 use ncu::global::{GlobalCheck, GlobalPackageDiscovery, generate_upgrade_commands};
 use ncu::npm::{FetchError, NpmClient};
 use ncu::output::{GlobalTableRenderer, TableRenderer};
-use ncu::parsers::{LockIndex, PackageJsonParser, Request, Resolution, Unchecked, UncheckedClass};
+use ncu::parsers::{LockIndex, PackageJsonParser, Request, Unchecked, UncheckedClass};
 use ncu::updater::FileUpdater;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -159,10 +160,8 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
 enum LockSource {
     /// A parsed lock file, with the directory importer keys are relative to.
     Index(LockIndex, PathBuf),
-    /// Nothing was ever locked: the declared floor is the baseline.
-    None,
-    /// Installed versions cannot be known for any dependency, for this reason.
-    Unknown(String),
+    /// The same declared or unknown baseline applies to every dependency.
+    Baseline(Installed),
 }
 
 impl LockSource {
@@ -173,8 +172,7 @@ impl LockSource {
     ) -> Installed {
         let (index, lock_dir) = match self {
             LockSource::Index(index, dir) => (index, dir),
-            LockSource::None => return Installed::Declared,
-            LockSource::Unknown(reason) => return Installed::Unknown(reason.clone()),
+            LockSource::Baseline(installed) => return installed.clone(),
         };
 
         let manifest_dir = dep
@@ -183,10 +181,10 @@ impl LockSource {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let Some(importer) = importer_key(lock_dir, manifest_dir) else {
-            return Installed::Unknown(
+            return Installed::Unknown(UnknownReason::UnclearOwnership(
                 "this package's directory could not be located in the lock file's workspace"
                     .to_string(),
-            );
+            ));
         };
 
         // Lock files key edges by the name the manifest declares, which is
@@ -205,11 +203,7 @@ impl LockSource {
             raw_spec,
             section: dep.section.as_deref().unwrap_or(""),
         };
-        let resolution = index.lookup(&request);
-        match resolution {
-            Resolution::Resolved(version) => Installed::Locked(version),
-            other => Installed::Unknown(other.reason().unwrap_or_default()),
-        }
+        Installed::from(index.lookup(&request))
     }
 }
 
@@ -456,7 +450,9 @@ async fn run_project_mode(args: &Args) -> Result<()> {
                 } else {
                     let source = match LockIndex::load(path, *kind, &context.lock_context) {
                         Ok(index) => LockSource::Index(index, dir.clone()),
-                        Err(e) => LockSource::Unknown(format!("{e:#}")),
+                        Err(e) => LockSource::Baseline(Installed::Unknown(
+                            UnknownReason::UnreadableLock(format!("{e:#}")),
+                        )),
                     };
                     sources.push(source);
                     loaded.insert(path.clone(), sources.len() - 1);
@@ -464,10 +460,10 @@ async fn run_project_mode(args: &Args) -> Result<()> {
                 }
             }
             LockfileState::None => {
-                sources.push(match &context.resolution_altered {
-                    Some(reason) => LockSource::Unknown(format!(
+                let redirection_check = match &context.resolution_altered {
+                    Some(reason) => Err(UnknownReason::Redirected(format!(
                         "no lock file, and {reason}, so the declared range is not proof of what is installed"
-                    )),
+                    ))),
                     None => {
                         warnings.push(Warning::general(
                             "no-lockfile",
@@ -476,13 +472,18 @@ async fn run_project_mode(args: &Args) -> Result<()> {
                                 file.path.display()
                             ),
                         ));
-                        LockSource::None
+                        Ok(())
                     }
-                });
+                };
+                sources.push(LockSource::Baseline(Installed::without_lock(
+                    redirection_check,
+                )));
                 sources.len() - 1
             }
             LockfileState::Unknown(reason) => {
-                sources.push(LockSource::Unknown(reason.clone()));
+                sources.push(LockSource::Baseline(Installed::Unknown(
+                    UnknownReason::UnclearOwnership(reason.clone()),
+                )));
                 sources.len() - 1
             }
         };
@@ -573,7 +574,9 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     for dep in &all_deps {
         let installed = match source_of.get(&dep.source_file) {
             Some(&i) => sources[i].installed(dep, &manifests),
-            None => Installed::Unknown("no lock file was selected for this manifest".to_string()),
+            None => Installed::Unknown(UnknownReason::UnclearOwnership(
+                "no lock file was selected for this manifest".to_string(),
+            )),
         };
         if let Some(reason) = installed.unknown_reason() {
             warnings.push(Warning::for_dep(

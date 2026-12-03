@@ -85,22 +85,6 @@ conflict.
 
 Reported by: version-model, manifests, write-back, orchestration.
 
-## CON-004 - May the declared floor stand in for the installed version?
-
-Right only if nothing was locked and nothing could have redirected resolution. `Declared` rows are
-writable.
-
-| Site | Answer |
-|---|---|
-| `installed_versions` in ccu's `main.rs` | no lock, and no `[patch]` or `[replace]` |
-| `resolution_altered` in ncu's detector, combined with `LockfileState::None` in `main.rs` | no lock, and no overrides, resolutions or hooks |
-| `From<Option<Version>> for Installed` in core, used only by pcu | any missing name |
-
-pcu disagrees. **Owner:** core. `Declared` should need a value that can only be built by answering the
-redirection question; which mechanisms redirect stays in each tool. The `From` impl goes.
-
-Reported by: installed, version-model, manifests, orchestration.
-
 ## CON-006 - Which lock file governs this manifest?
 
 | Tool | Where decided | Rule |

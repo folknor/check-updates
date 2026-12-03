@@ -51,8 +51,8 @@ impl PyPiClient {
         }
     }
 
+    /// Override the PyPI JSON API base URL.
     pub fn with_index_url(mut self, url: &str) -> Self {
-        // Remove trailing slash if present
         self.base_url = url.trim_end_matches('/').to_string();
         self
     }
@@ -226,35 +226,39 @@ impl Clone for PyPiClient {
 mod tests {
     use super::*;
 
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     #[tokio::test]
-    async fn test_get_package_requests() {
-        let client = PyPiClient::new(false);
-        let result = client.get_package("requests").await;
+    async fn test_get_package() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/demo/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(FIXTURE, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi/", server.uri()));
 
-        assert!(
-            result.is_ok(),
-            "Failed to fetch requests package: {:?}",
-            result.err()
-        );
-
-        let package_info = result.unwrap();
-        assert_eq!(package_info.name.to_lowercase(), "requests");
-        assert!(!package_info.versions.is_empty());
-        assert!(package_info.latest_stable.is_some());
+        let info = client.get_package("demo").await.unwrap();
+        assert_eq!(info.name, "demo");
+        assert_eq!(info.latest.original, "1.0.0");
     }
 
     #[tokio::test]
     async fn test_get_package_not_found() {
-        let client = PyPiClient::new(false);
-        let result = client
-            .get_package("this-package-definitely-does-not-exist-12345")
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/missing/json"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
             .await;
+        let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
 
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind, FetchErrorKind::NotFound);
-        assert!(err.kind.is_missing());
-        assert_eq!(err.package, "this-package-definitely-does-not-exist-12345");
+        let error = client.get_package("missing").await.unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::NotFound);
+        assert_eq!(error.package, "missing");
     }
 
     fn parse_fixture(json: &str) -> PyPiResponse {
@@ -338,53 +342,62 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_packages_concurrent() {
-        let client = PyPiClient::new(false);
-        let packages = vec!["requests".to_string(), "flask".to_string()];
+        let server = MockServer::start().await;
+        for name in ["demo", "other"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/pypi/{name}/json")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(FIXTURE.replace("demo", name), "application/json"),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
+        let packages = vec!["demo".to_string(), "other".to_string()];
+        let progress_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&progress_calls);
 
-        // Use Arc<AtomicUsize> for thread-safe counter
-        let progress_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let progress_calls_clone = Arc::clone(&progress_calls);
-
-        let result = client
-            .get_packages(&packages, move |_current, _total| {
-                progress_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let results = client
+            .get_packages(&packages, move |_, total| {
+                assert_eq!(total, 2);
+                calls.fetch_add(1, Ordering::SeqCst);
             })
-            .await;
+            .await
+            .unwrap();
 
-        assert!(
-            result.is_ok(),
-            "Failed to fetch packages: {:?}",
-            result.err()
-        );
-
-        let results = result.unwrap();
-        assert!(!results.packages.is_empty());
-
-        // Verify progress callback was called
-        let calls = progress_calls.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(calls > 0, "Progress callback should have been called");
-    }
-
-    #[tokio::test]
-    async fn test_custom_index_url() {
-        let client = PyPiClient::new(false).with_index_url("https://pypi.org/pypi/");
-
-        assert_eq!(client.base_url, "https://pypi.org/pypi");
+        assert!(results.failures.is_empty());
+        assert_eq!(results.packages.len(), 2);
+        for name in packages {
+            assert_eq!(results.packages[&name].latest.original, "1.0.0");
+        }
+        assert_eq!(progress_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn test_prerelease_filtering() {
-        let client_stable = PyPiClient::new(false);
-        let client_pre = PyPiClient::new(true);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/demo/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(FIXTURE, "application/json"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let url = format!("{}/pypi", server.uri());
 
-        // Find a package that has prereleases (e.g., many popular packages)
-        // This test might be flaky depending on package state
-        let result_stable = client_stable.get_package("django").await;
-        let result_pre = client_pre.get_package("django").await;
+        let stable = PyPiClient::new(false)
+            .with_index_url(&url)
+            .get_package("demo")
+            .await
+            .unwrap();
+        let prerelease = PyPiClient::new(true)
+            .with_index_url(&url)
+            .get_package("demo")
+            .await
+            .unwrap();
 
-        if let (Ok(stable), Ok(pre)) = (result_stable, result_pre) {
-            // Pre-release client might have more versions
-            assert!(pre.versions.len() >= stable.versions.len());
-        }
+        assert_eq!(stable.latest.original, "1.0.0");
+        assert_eq!(prerelease.latest.original, "1.1.0b1");
     }
 }

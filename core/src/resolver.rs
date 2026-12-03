@@ -310,7 +310,7 @@ mod tests {
         let dep = create_test_dependency("numpy", "==1.24.*");
         let pkg_info = create_package_info("numpy", &["1.24.0", "1.24.4", "1.26.0"]);
 
-        let result = resolver.resolve(&dep, &pkg_info, &Installed::Declared);
+        let result = resolver.resolve(&dep, &pkg_info, &Installed::without_lock(Ok(())));
 
         assert_eq!(result.in_range.as_ref().unwrap().to_string(), "1.24.4");
         assert_eq!(result.target.as_ref().unwrap().to_string(), "1.24.4");
@@ -423,7 +423,9 @@ mod tests {
         let dep = create_test_dependency("foo", "^3.0.0");
         let pkg_info = create_package_info("foo", &["1.0.0", "3.0.0"]);
 
-        let unknown = Installed::Unknown("override not modelled".to_string());
+        let unknown = Installed::Unknown(crate::installed::UnknownReason::Redirected(
+            "override not modelled".to_string(),
+        ));
         let result = resolver.resolve(&dep, &pkg_info, &unknown);
 
         assert_eq!(result.target.as_ref().unwrap().to_string(), "3.0.0");

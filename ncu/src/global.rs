@@ -1,5 +1,6 @@
 use anyhow::Result;
 use check_updates_core::Version;
+use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
 use serde::Serialize;
 use std::process::Command;
 use std::str::FromStr;
@@ -83,22 +84,30 @@ impl GlobalPackageDiscovery {
 }
 
 /// Generate upgrade commands for outdated global packages
-pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<String> {
-    let outdated: Vec<&GlobalCheck> = checks.iter().filter(|c| c.verdict.can_upgrade()).collect();
-
-    if outdated.is_empty() {
+pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> {
+    let packages: Vec<_> = checks
+        .iter()
+        .filter_map(|check| match (&check.package.origin, &check.verdict) {
+            (Origin::Npm, Verdict::Outdated { target, .. }) => {
+                Some(format!("{}@{target}", check.package.name))
+            }
+            _ => None,
+        })
+        .collect();
+    if packages.is_empty() {
         return Vec::new();
     }
-
-    let package_names: Vec<&str> = outdated.iter().map(|c| c.package.name.as_str()).collect();
-    vec![format!("npm install -g {}", package_names.join(" "))]
+    let args = ["install", "-g", "--"]
+        .into_iter()
+        .map(String::from)
+        .chain(packages);
+    vec![UpgradeCommand::Command(CommandLine::new("npm", args))]
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use check_updates_core::global::Verdict;
 
     #[test]
     fn test_parse_npm_global_json() {
@@ -174,14 +183,17 @@ mod tests {
 
     #[test]
     fn test_generate_upgrade_commands() {
+        let target = "5.6.3".parse().expect("valid target");
+        let latest = "6.0.0".parse().expect("valid latest");
+        let installed: Version = "5.4.5".parse().expect("valid installed version");
         let checks = vec![
             GlobalCheck {
                 package: GlobalPackage {
-                    name: "typescript".to_string(),
-                    installed_version: Some(Version::from_str("5.4.5").expect("valid version")),
+                    name: "@example/package".to_string(),
+                    installed_version: Some(installed.clone()),
                     origin: Origin::Npm,
                 },
-                verdict: test_verdict("5.4.5", "5.6.3"),
+                verdict: Verdict::compare(&installed, &target, &latest),
             },
             GlobalCheck {
                 package: GlobalPackage {
@@ -203,7 +215,10 @@ mod tests {
 
         let commands = generate_upgrade_commands(&checks);
         assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0], "npm install -g typescript");
+        assert_eq!(
+            commands[0].to_string(),
+            "npm install -g -- @example/package@5.6.3"
+        );
     }
 
     #[test]

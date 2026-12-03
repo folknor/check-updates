@@ -35,4 +35,5 @@ brace-expansion.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
+wiremock = "0.6"
 tempfile.workspace = true

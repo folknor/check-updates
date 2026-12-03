@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use check_updates_core::installed::UnknownReason;
 use check_updates_core::{Version, VersionSpec};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -48,6 +49,22 @@ const SKIP_DIRS: [&str; 10] = [
 /// Parser for various lock files to get installed versions
 pub struct LockfileParser;
 
+/// The readable pins from a selected lock file.
+#[derive(Debug)]
+pub struct LockedVersions {
+    versions: HashMap<String, Version>,
+}
+
+impl LockedVersions {
+    pub fn lookup(&self, name: &str) -> Result<Version, UnknownReason> {
+        self.versions.get(name).cloned().ok_or_else(|| {
+            UnknownReason::EdgeMissing(
+                "no readable pin in the selected lock file; regenerate the lock file".to_string(),
+            )
+        })
+    }
+}
+
 /// Shared resolution rule for every lock-file format.
 ///
 /// A Python lock file can record several resolved copies of the same
@@ -85,9 +102,8 @@ struct Candidates {
     /// Version strings the lock file contained that could not be parsed.
     ///
     /// `Version::from_str` is strict, so a malformed or non-PEP-440 pin is an
-    /// error rather than a silent zero. Dropping those quietly would make the
-    /// distribution look uninstalled, and an uninstalled-looking dependency is
-    /// compared against its declared spec instead of what is on disk.
+    /// diagnostic rather than a silent zero. A skipped pin leaves the version
+    /// unknown if no readable candidate remains.
     unparsed: Vec<String>,
 }
 
@@ -234,7 +250,7 @@ impl LockfileParser {
     /// their kin, which are layout, not a separate project. Using one is
     /// reported on stderr, because the user should know where the installed
     /// column came from.
-    pub fn find_and_parse(&self, dir: &Path) -> Result<HashMap<String, Version>> {
+    pub fn find_and_parse(&self, dir: &Path) -> Result<Option<LockedVersions>> {
         match Self::locate(dir) {
             Some(path) => {
                 if path.parent() != Some(dir) {
@@ -245,8 +261,9 @@ impl LockfileParser {
                     );
                 }
                 self.parse(&path)
+                    .map(|versions| Some(LockedVersions { versions }))
             }
-            None => Ok(HashMap::new()),
+            None => Ok(None),
         }
     }
 
@@ -649,10 +666,26 @@ version = "25.1.0"
 
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
+            .unwrap()
             .unwrap();
 
-        assert_eq!(versions.len(), 1);
-        assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
+        assert_eq!(versions.versions.len(), 1);
+        assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
+    }
+
+    #[test]
+    fn empty_lock_is_present_but_cannot_prove_a_version() {
+        let dir = tempfile::tempdir().unwrap();
+        write_lock(dir.path(), "uv.lock", "version = 1\n");
+        let locked = LockfileParser::new()
+            .find_and_parse(dir.path())
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(
+            locked.lookup("requests"),
+            Err(UnknownReason::EdgeMissing(_))
+        ));
     }
 
     #[test]
@@ -663,8 +696,7 @@ version = "25.1.0"
             .find_and_parse(temp_dir.path())
             .unwrap();
 
-        // Should return empty map, not an error
-        assert_eq!(versions.len(), 0);
+        assert!(versions.is_none());
     }
 
     #[test]
@@ -680,8 +712,9 @@ version = "25.1.0"
 
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
+            .unwrap()
             .unwrap();
-        assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
+        assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
     }
 
     #[test]
@@ -699,7 +732,7 @@ version = "25.1.0"
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
             .unwrap();
-        assert!(versions.is_empty());
+        assert!(versions.is_none());
     }
 
     // The gate has to recognise every manifest shape the detector does. A
@@ -721,7 +754,7 @@ version = "25.1.0"
             let versions = LockfileParser::new()
                 .find_and_parse(temp_dir.path())
                 .unwrap();
-            assert!(versions.is_empty(), "{manifest} did not gate the descent");
+            assert!(versions.is_none(), "{manifest} did not gate the descent");
         }
     }
 
@@ -739,7 +772,7 @@ version = "25.1.0"
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
             .unwrap();
-        assert!(versions.is_empty());
+        assert!(versions.is_none());
     }
 
     #[test]
@@ -760,10 +793,14 @@ version = "25.1.0"
 
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
+            .unwrap()
             .unwrap();
-        assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
-        assert_eq!(versions.get("pytest").unwrap().to_string(), "8.0.0");
-        assert!(!versions.contains_key("from-git"));
+        assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
+        assert_eq!(versions.lookup("pytest").unwrap().to_string(), "8.0.0");
+        assert!(matches!(
+            versions.lookup("from-git"),
+            Err(UnknownReason::EdgeMissing(_))
+        ));
     }
 
     #[test]
@@ -777,8 +814,9 @@ version = "25.1.0"
 
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
+            .unwrap()
             .unwrap();
-        assert_eq!(versions.get("numpy").unwrap().to_string(), "1.24.4");
+        assert_eq!(versions.lookup("numpy").unwrap().to_string(), "1.24.4");
     }
 
     #[test]
@@ -792,16 +830,16 @@ version = "25.1.0"
         );
 
         let parser = LockfileParser::new();
-        let versions = parser.find_and_parse(dir).unwrap();
-        assert_eq!(versions.get("numpy").unwrap().to_string(), "1.24.4");
+        let versions = parser.find_and_parse(dir).unwrap().unwrap();
+        assert_eq!(versions.lookup("numpy").unwrap().to_string(), "1.24.4");
 
         write_lock(
             dir,
             "conda-lock.yml",
             "package:\n  - name: numpy\n    version: 1.24.3\n",
         );
-        let versions = parser.find_and_parse(dir).unwrap();
-        assert_eq!(versions.get("numpy").unwrap().to_string(), "1.24.3");
+        let versions = parser.find_and_parse(dir).unwrap().unwrap();
+        assert_eq!(versions.lookup("numpy").unwrap().to_string(), "1.24.3");
     }
 
     #[test]
@@ -815,10 +853,14 @@ version = "25.1.0"
 
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
+            .unwrap()
             .unwrap();
-        assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
-        assert_eq!(versions.get("flask").unwrap().to_string(), "2.3.0");
-        assert!(!versions.contains_key("unpinned"));
+        assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
+        assert_eq!(versions.lookup("flask").unwrap().to_string(), "2.3.0");
+        assert!(matches!(
+            versions.lookup("unpinned"),
+            Err(UnknownReason::EdgeMissing(_))
+        ));
     }
 
     #[test]
@@ -840,10 +882,11 @@ unpinned>=1.0 --hash=sha256:jkl
 
         let versions = LockfileParser::new()
             .find_and_parse(temp_dir.path())
+            .unwrap()
             .unwrap();
-        assert_eq!(versions.len(), 2);
-        assert_eq!(versions.get("requests").unwrap().to_string(), "2.31.0");
-        assert_eq!(versions.get("flask").unwrap().to_string(), "2.3.0");
+        assert_eq!(versions.versions.len(), 2);
+        assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
+        assert_eq!(versions.lookup("flask").unwrap().to_string(), "2.3.0");
     }
 
     #[test]

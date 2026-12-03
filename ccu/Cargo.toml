@@ -34,10 +34,10 @@ anyhow.workspace = true
 # Cargo-specific
 toml_edit = "0.25.12"
 glob = "0.3"
-ignore = "0.4"
 # Cargo's own requirement semantics, prereleases included, for proving a
 # lock edge belongs to a declaration.
 semver = "1"
 
 [dev-dependencies]
+wiremock = "0.6"
 tempfile.workspace = true

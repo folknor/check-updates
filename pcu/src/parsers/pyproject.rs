@@ -449,22 +449,9 @@ impl DependencyParser for PyProjectParser {
         self.parse_uv_dependencies(&toml_value, path, &mut index, &mut all_dependencies);
         self.parse_dependency_groups(&toml_value, path, &mut index, &mut all_dependencies);
 
-        // Deduplicate only *identical* declarations - same name, same section,
-        // same spec - which can only arise from two formats describing one
-        // entry. The previous rule deduplicated by name across every section,
-        // which silently discarded the deliberately different constraints an
-        // optional-dependency group carries, and left the survivor pointing at
-        // the first occurrence's line, so `-u` updated one of N and left the
-        // rest stale. Display-level deduplication already happens in `main.rs`.
-        let mut seen = std::collections::HashSet::new();
-        all_dependencies.retain(|dep| {
-            seen.insert((
-                dep.name.clone(),
-                dep.section.clone(),
-                dep.version_spec.to_string(),
-            ))
-        });
-
+        // Keep each declaration for write-back. Equal names and specs can
+        // have different extras or markers, and even repeated literals
+        // occupy distinct locations.
         Ok(all_dependencies)
     }
 
@@ -671,6 +658,29 @@ dependencies = [
 
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "django");
+    }
+
+    #[test]
+    fn test_same_spec_declarations_keep_their_own_lines() {
+        let deps = parse_str(
+            r#"[project]
+dependencies = [
+    "uvicorn>=0.20",
+    "uvicorn[standard]>=0.20",
+    "uvicorn>=0.20; python_version < '3.12'",
+    "uvicorn>=0.20; python_version >= '3.12'",
+    "uvicorn>=0.20",
+]
+"#,
+        );
+
+        let lines: Vec<_> = deps.iter().map(|dep| dep.line_number).collect();
+        assert_eq!(lines, [Some(3), Some(4), Some(5), Some(6), Some(7)]);
+        for dep in deps {
+            assert_eq!(dep.name, "uvicorn");
+            assert_eq!(dep.section.as_deref(), Some("project.dependencies"));
+            assert!(matches!(dep.version_spec, VersionSpec::Minimum(_)));
+        }
     }
 
     #[test]

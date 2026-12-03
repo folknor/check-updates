@@ -3,6 +3,11 @@
 mod common;
 
 use assert_cmd::Command;
+use check_updates_core::Installed;
+use pcu::DependencyResolver;
+use pcu::parsers::{DependencyParser, LockfileParser, RequirementsParser};
+use pcu::pypi::PyPiClient;
+use pcu::updater::FileUpdater;
 use predicates::prelude::*;
 use std::fs;
 
@@ -54,213 +59,125 @@ fn test_version_short_flag() {
         .stdout(predicate::str::contains("pcu"));
 }
 
-/// Test running on a project with requirements.txt
-#[test]
-fn test_detect_requirements_txt() {
-    let project = common::create_temp_project_with_requirements();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).assert().success();
-
-    // Just verify it runs without error for now
-    // Later we'll add mocking to verify output
-}
-
-/// Test running on a project with PEP 621 pyproject.toml
-#[test]
-fn test_detect_pep621_pyproject() {
-    let project = common::create_temp_project_with_pep621();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).assert().success();
-}
-
-/// Test running on a project with Poetry pyproject.toml
-#[test]
-fn test_detect_poetry_pyproject() {
-    let project = common::create_temp_project_with_poetry();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).assert().success();
-}
-
-/// Test running on a project with PDM pyproject.toml
-#[test]
-fn test_detect_pdm_pyproject() {
-    let project = common::create_temp_project_with_pdm();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).assert().success();
-}
-
-/// Test running on a project with conda environment.yml
-#[test]
-fn test_detect_conda_environment() {
-    let project = common::create_temp_project_with_conda();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).assert().success();
-}
-
-/// Test running on a project with multiple dependency files
-#[test]
-fn test_detect_multiple_files() {
-    let project = common::create_temp_project_with_multiple_files();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).assert().success();
-}
-
-/// Test running on an empty project (no dependency files)
 #[test]
 fn test_empty_project() {
     let project = common::TempProject::new();
 
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    // Should still succeed but indicate no files found
-    cmd.arg(project.path()).assert().success();
-}
-
-/// Test running with --update flag (dry-run for now)
-#[test]
-fn test_update_flag() {
-    let project = common::create_temp_project_with_requirements();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).arg("--update").assert().success();
-}
-
-/// Test running with --minor flag
-#[test]
-fn test_minor_flag() {
-    let project = common::create_temp_project_with_requirements();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).arg("--minor").assert().success();
-}
-
-/// Test running with --force flag
-#[test]
-fn test_force_flag() {
-    let project = common::create_temp_project_with_requirements();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).arg("--force").assert().success();
-}
-
-/// Test running with --pre-release flag
-#[test]
-fn test_pre_release_flag() {
-    let project = common::create_temp_project_with_requirements();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path())
-        .arg("--pre-release")
+    Command::cargo_bin("pcu")
+        .unwrap()
+        .arg(project.path())
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains("No dependency files found"));
 }
 
-/// Test running with combined flags
-#[test]
-fn test_combined_flags() {
-    let project = common::create_temp_project_with_requirements();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path())
-        .arg("--update")
-        .arg("--minor")
-        .arg("--pre-release")
-        .assert()
-        .success();
-}
-
-/// Test that files are not modified without --update flag
-#[test]
-fn test_no_modification_without_update() {
-    let project = common::create_temp_project_with_requirements();
-    let req_path = project.file_path("requirements.txt");
-
-    let original_content = fs::read_to_string(&req_path).unwrap();
-
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg(project.path()).assert().success();
-
-    // File should not be modified
-    let current_content = fs::read_to_string(&req_path).unwrap();
-    assert_eq!(original_content, current_content);
-}
-
-/// Test running on non-existent directory
 #[test]
 fn test_nonexistent_directory() {
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.arg("/nonexistent/path/to/project").assert().failure();
+    let project = common::TempProject::new();
+
+    Command::cargo_bin("pcu")
+        .unwrap()
+        .arg(project.file_path("missing"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Project path does not exist"));
 }
 
-/// Test that current directory is used when no path is provided
 #[test]
 fn test_default_to_current_directory() {
-    let project = common::create_temp_project_with_requirements();
+    let project = common::TempProject::new();
+    project.create_file("requirements.txt", "# no dependencies\n");
 
-    let mut cmd = Command::cargo_bin("pcu").unwrap();
-    cmd.current_dir(project.path()).assert().success();
+    Command::cargo_bin("pcu")
+        .unwrap()
+        .current_dir(project.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "No dependencies found in any files",
+        ));
 }
 
-/// `--json` on an empty project emits a valid JSON envelope.
+fn project_json(command: &mut Command) -> serde_json::Value {
+    let output = command.arg("--json").assert().success();
+    let value: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["tool"], "pcu");
+    assert_eq!(value["mode"], "project");
+    value
+}
+
 #[test]
 fn test_json_empty_project_envelope() {
     let project = common::TempProject::new();
+    let value = project_json(Command::cargo_bin("pcu").unwrap().arg(project.path()));
 
-    let output = Command::cargo_bin("pcu")
-        .unwrap()
-        .arg(project.path())
-        .arg("--json")
-        .output()
-        .unwrap();
-
-    assert!(
-        output.status.success(),
-        "pcu --json should succeed on empty project"
-    );
-
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("stdout should be valid JSON");
-
-    assert_eq!(value["schema_version"], 1);
-    assert_eq!(value["tool"], "pcu");
-    assert_eq!(value["mode"], "project");
-    assert!(value["checks"].is_array(), "checks should be an array");
-    assert_eq!(value["checks"].as_array().unwrap().len(), 0);
-    assert!(value["errors"].is_array(), "errors should be an array");
+    assert_eq!(value["checks"], serde_json::json!([]));
+    assert_eq!(value["errors"], serde_json::json!([]));
 }
 
-/// `--json` on a real project emits envelope with parseable checks.
-/// Hits PyPI, so we only assert on shape - never on specific versions.
 #[test]
-fn test_json_project_mode_envelope() {
-    let project = common::create_temp_project_with_requirements();
+fn test_json_conda_channel_dependency() {
+    let project = common::TempProject::new();
+    project.create_file(
+        "environment.yml",
+        "name: test\ndependencies:\n  - numpy=1.24.0\n",
+    );
+    let value = project_json(Command::cargo_bin("pcu").unwrap().arg(project.path()));
 
-    let output = Command::cargo_bin("pcu")
+    assert_eq!(value["checks"], serde_json::json!([]));
+    let errors = value["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["package"], "numpy");
+    assert_eq!(errors[0]["kind"], "registry_unsupported");
+}
+
+#[tokio::test]
+async fn resolves_stubbed_release_and_writes_requirements() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let project = common::TempProject::new();
+    let original = "# keep this comment\nnumpy==1.24.0\n";
+    project.create_file("requirements.txt", original);
+    let requirements = project.file_path("requirements.txt");
+    let dependencies = RequirementsParser::new().parse(&requirements).unwrap();
+    assert_eq!(dependencies.len(), 1);
+    let dependency = &dependencies[0];
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/pypi/numpy/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "info": { "name": "numpy" },
+            "releases": { "1.24.0": [{}], "1.24.1": [{}] }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
+    let info = client.get_package(&dependency.name).await.unwrap();
+    project.create_file("uv.lock", common::sample_uv_lock());
+    let versions = LockfileParser::new()
+        .find_and_parse(project.path())
         .unwrap()
-        .arg(project.path())
-        .arg("--json")
-        .output()
+        .expect("project lockfile");
+    let installed = Installed::from(versions.lookup(&dependency.name));
+    assert_eq!(installed.version().unwrap().original, "1.24.0");
+    let check = DependencyResolver::new().resolve(dependency, &info, &installed);
+
+    assert_eq!(check.latest.original, "1.24.1");
+    assert_eq!(check.target.as_ref().unwrap().original, "1.24.1");
+    assert_eq!(fs::read_to_string(&requirements).unwrap(), original);
+
+    let result = FileUpdater::new()
+        .apply_updates(&[check], false, false)
         .unwrap();
-
-    assert!(output.status.success(), "pcu --json should succeed");
-
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("stdout should be valid JSON");
-
-    assert_eq!(value["schema_version"], 1);
-    assert_eq!(value["tool"], "pcu");
-    assert_eq!(value["mode"], "project");
-
-    let checks = value["checks"].as_array().expect("checks should be array");
-    if let Some(first) = checks.first() {
-        // Every check must have at minimum a dependency object with name + spec.
-        assert!(first["dependency"]["name"].is_string());
-        assert!(first["dependency"]["spec"].is_string());
-        assert!(first["latest"].is_string() || first["latest"].is_null());
-    }
+    assert!(result.not_applied.is_empty());
+    assert!(result.modified_files.contains(&requirements));
+    assert_eq!(
+        fs::read_to_string(&requirements).unwrap(),
+        "# keep this comment\nnumpy==1.24.1\n"
+    );
 }

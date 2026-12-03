@@ -147,18 +147,6 @@ Twelve public fields, most combinations meaningless. The states are: lookup fail
 
 Reported by: version-model, registries, orchestration.
 
-## STR-008 - Type the proof behind an installed version
-
-`Installed` is a good type, but anyone can mint `Declared` and `Unknown` holds only prose. ncu's typed `Resolution` is flattened
-to a sentence in `LockSource::installed`, so a JSON consumer has nothing to branch on.
-
-**Move:** `core/src/installed.rs`, with `Declared` requiring a private-field proof that nothing was locked or redirected, and an
-unknown-reason enum (unreadable lock, unclear ownership, consumer missing, edge missing, stale, ambiguous, other source, redirected,
-members disagree). Lock readers return a version or a reason, never `Declared`. Advice follows from the reason, and JSON gains a
-stable kind. This also replaces ncu's seven ways of saying "this lock cannot answer".
-
-Reported by: installed, version-model, manifests.
-
 ## STR-009 - Types for ncu's importer, section and package manager
 
 - The importer key is a `String` where `"."` means the root and npm and bun translate it to `""`. It is recomputed per dependency with
@@ -188,14 +176,6 @@ git index, unusable URL, authentication required, unreadable config, config usin
 next step differs for each.
 
 Reported by: registries.
-
-## STR-015 - Type upgrade commands, and put them in JSON
-
-ccu returns `Vec<String>`, including things that are not commands; pcu has `UpgradeCommand`. No tool includes commands in its JSON.
-
-**Move:** a `core` type with program, arguments and working directory, plus an advice variant, quoted once when rendered.
-
-Reported by: global.
 
 ## STR-016 - Make Python release data one value, and `PythonInfo` one answer
 
@@ -327,13 +307,9 @@ Reported by: version-model, manifests, write-back.
 
 ## STR-032 - Make the flow testable offline
 
-- Unit tests in all three registry clients, and most of `pcu/tests/integration.rs`, query live registries, so `brokkr check` needs the network. `test_prerelease_filtering` in `pypi.rs` asserts nothing when it
-  is down.
-- The pcu integration tests mostly assert a zero exit, which the tool returns even when every lookup fails. `test_update_flag` says "dry-run for now", but the write is real and unchecked.
-- ccu and ncu have no end-to-end tests, and no integration test covers global mode. Registry URLs are private or constant, so nothing can point at a stub. `SparseClient::check_all` is untested.
-- `test_generate_upgrade_commands` in pcu runs `python3.11` and accepts either outcome, `test_detect_python_version` passes when nothing is found, and `test_parse_crate_key_path_with_git` needs a git checkout.
-- ncu's membership tests call `ProjectDetector::detect`, which production does not use.
-- The fixture `pcu/tests/fixtures/uv.lock` has no root package record, so it does not look like real uv output.
+- The registry clients have URL seams (`with_base_url`, `with_index_url`) and stubbed unit tests, but no `main.rs` passes an override, so subprocess tests cannot
+  point a CLI at a stub. CLI `-u` and flag combinations have no subprocess coverage.
+- Tests in `pcu/src/global.rs` and `pcu/src/python.rs` depend on the host's Python, and the path test in `ccu/src/global.rs` assumes a git checkout.
 
 Reported by: installed, manifests, registries, global, orchestration.
 
@@ -347,6 +323,6 @@ Reported by: installed, version-model, manifests, registries, write-back, global
 
 ## STR-034 - ccu's detector parses each manifest twice
 
-`ccu/src/detector.rs` offers `detect_with_workspace_root()`, which shares one parse between discovery and workspace-root selection, but `ccu/src/main.rs` still calls `detect()` and `workspace_root()` separately. The dependency parser also loads its own snapshot of the same files.
+`ccu/src/detector.rs` offers `detect_with_workspace_root()`, which shares one parse between discovery and workspace-root selection, but `ccu/src/main.rs` still calls `detect()` and `workspace_root()` separately: use `let (detected_files, workspace_root) = detector.detect_with_workspace_root()?;` and drop the later binding. The dependency parser also loads its own snapshot of the same files. The ccu README still calls discovery "auto-discovery" without the path-dependency rule Cargo uses, which the detector now follows.
 
 Reported by: a wave fixer, while consolidating `[workspace.dependencies]` parsing.

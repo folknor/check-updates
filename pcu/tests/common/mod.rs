@@ -12,7 +12,8 @@ pub struct TempProject {
 impl TempProject {
     /// Create a new temporary project
     pub fn new() -> Self {
-        let dir = TempDir::new().expect("Failed to create temp directory");
+        let dir =
+            TempDir::new_in(env!("CARGO_MANIFEST_DIR")).expect("Failed to create temp directory");
         Self { dir }
     }
 
@@ -170,6 +171,16 @@ dependencies:
 /// Create a sample uv.lock file (simplified)
 pub fn sample_uv_lock() -> &'static str {
     r#"version = 1
+
+[[package]]
+name = "test-project"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "requests" },
+    { name = "numpy" },
+    { name = "pandas" },
+]
 
 [[package]]
 name = "requests"

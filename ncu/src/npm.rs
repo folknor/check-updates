@@ -39,6 +39,7 @@ struct NpmPackageResponse {
 #[derive(Clone)]
 pub struct NpmClient {
     client: FetchClient,
+    base_url: String,
     include_prerelease: bool,
 }
 
@@ -46,8 +47,15 @@ impl NpmClient {
     pub fn new(include_prerelease: bool) -> Self {
         Self {
             client: Registry::Npm.client(),
+            base_url: NPM_REGISTRY.to_string(),
             include_prerelease,
         }
+    }
+
+    /// Override the registry API base URL.
+    pub fn with_base_url(mut self, url: &str) -> Self {
+        self.base_url = url.trim_end_matches('/').to_string();
+        self
     }
 
     /// Get package info from npm registry.
@@ -62,7 +70,7 @@ impl NpmClient {
     /// store this workspace does not have; see
     /// `ccu/src/cratesio.rs::get_package`.
     pub async fn get_package(&self, name: &str) -> std::result::Result<PackageInfo, FetchError> {
-        let url = format!("{NPM_REGISTRY}/{}", encode_package_name(name));
+        let url = format!("{}/{}", self.base_url, encode_package_name(name));
 
         let response = self
             .client
@@ -195,25 +203,41 @@ impl NpmClient {
 mod tests {
     use super::*;
 
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     #[tokio::test]
-    async fn test_get_package_express() {
-        let client = NpmClient::new(false);
-        let result = client.get_package("express").await;
-        assert!(result.is_ok());
-        let info = result.expect("should succeed");
-        assert_eq!(info.name, "express");
-        assert!(!info.versions.is_empty());
+    async fn test_get_package() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/packages/demo"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(PRERELEASE_LATEST, "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = NpmClient::new(false).with_base_url(&format!("{}/packages/", server.uri()));
+
+        let info = client.get_package("demo").await.unwrap();
+        assert_eq!(info.name, "demo");
+        assert_eq!(info.latest.original, "1.5.0");
     }
 
     #[tokio::test]
     async fn test_get_package_not_found() {
-        let client = NpmClient::new(false);
-        let result = client
-            .get_package("this-package-definitely-does-not-exist-12345")
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/packages/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
             .await;
-        let err = result.expect_err("should fail");
-        assert_eq!(err.kind, FetchErrorKind::NotFound);
-        assert_eq!(err.package, "this-package-definitely-does-not-exist-12345");
+        let client = NpmClient::new(false).with_base_url(&format!("{}/packages", server.uri()));
+
+        let error = client.get_package("missing").await.unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::NotFound);
+        assert_eq!(error.package, "missing");
     }
 
     fn fixture(json: &str) -> NpmPackageResponse {

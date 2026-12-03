@@ -165,16 +165,6 @@ expected (`test_unanchored_spec_is_reported_not_silently_dropped`).
 
 Reported by: version-model, manifests, write-back, orchestration.
 
-## BUG-012 - pcu drops a second declaration that differs only by marker or extras
-
-`PyProjectParser::parse` identifies entries by name, section and spec. `uvicorn>=0.20`
-and `uvicorn[standard]>=0.20`, or one requirement under two `python_version` markers,
-collapse to one. `-u` updates one line and leaves the other stale. The comment says
-identical entries can only come from two formats describing one entry, but two formats
-have different sections, so the filter never matches its intended case.
-
-Reported by: version-model, manifests, orchestration.
-
 ## BUG-013 - `ncu -u` turns an npm partial version into an exact pin
 
 `"18"` means `18.x` to npm. Core parses it as `Pinned(18)`.
@@ -287,10 +277,12 @@ workspace even when the report covers one member.
 
 Reported by: installed, manifests, write-back, orchestration.
 
-## BUG-024 - pcu treats `-c constraints.txt` as `-r`
+## BUG-024 - pcu can treat a constraints file as a project root
 
-`include_target` collapses the two flags into one path, so constraints are reported as
-dependencies and `-u` edits them. A constraint installs nothing.
+The requirements parser now omits declarations reached through `-c`. But a constraints file named
+`requirements*.txt` is still auto-discovered as an independent root. `pcu/src/main.rs` should use include
+roles across the discovered files before choosing roots: a file reached only through `-c` is not a root,
+one also reached through `-r` stays eligible.
 
 Reported by: manifests.
 
@@ -350,30 +342,6 @@ Every test uses an absolute temporary directory. The hunters want a `ProjectRoot
 
 Reported by: installed, manifests, registries.
 
-## BUG-033 - ccu's workspace membership is not Cargo's
-
-Checked by the hunter against Cargo 0.86.0 `core/workspace.rs`.
-
-| Case | Cargo | ccu |
-|---|---|---|
-| `[workspace]` with no `members` | root plus path dependencies, transitively | every `Cargo.toml` in the tree |
-| Path dependency under the root, not listed | a member | not a member |
-| Listed explicitly and under `exclude` | a member | excluded |
-| `exclude` with glob characters | literal path prefix | glob |
-| Overlapping `members` patterns | each package once | duplicates |
-
-With a bare `[workspace]`, fixtures, `fuzz/` crates and nested workspaces are checked and
-edited, a nested `serde.workspace = true` is resolved against the outer workspace, and one
-broken fixture aborts the run. Run inside a path-dependency member, ccu finds no lock file,
-loses inherited dependencies and reports the rest as `declared`.
-`test_detect_workspace_exclude`, `test_exclude_covers_subtree` and
-`test_auto_discover_members` assert the differing behaviour.
-
-Suggested: Cargo's own algorithm, expanding `members` and then following path dependencies.
-That also removes the `ignore` dependency.
-
-Reported by: manifests, installed.
-
 ## BUG-036 - Pipenv projects are half supported
 
 `Pipfile.lock` has a parser and a directory with a `Pipfile` counts as a project for the lock
@@ -405,18 +373,12 @@ The pcu detector warns on stderr and skips the file, so `--json` emits empty `ch
 
 Reported by: manifests.
 
-## BUG-040 - Reported line numbers can belong to another entry
-
-ncu's scan skips the header line, so for a one-line `"dependencies": { "react": "^18" }`
-followed by a multi-line `peerDependencies` with `react`, the runtime entry reports the peer's
-line. pcu's `YamlCursor` starts at the top of the file, so a conda dependency `- pytorch` is
-located on the `channels:` entry; that line is not surfaced today.
-
-Reported by: manifests.
-
 ## BUG-041 - pcu displays conda constraints wrongly
 
-`numpy=1.24` is shown as `==1.24.*`.
+`numpy=1.24` is shown as `==1.24.*`. `print_unchecked` in `pcu/src/main.rs` formats the parsed
+`VersionSpec` with core's wildcard formatter; it should show the raw conda text. Relatedly, the conda
+updater's library fallback rewrites `==` to `=` but keeps `.*`, so it would search for `numpy=1.24.*`
+in a file that says `numpy=1.24` (the CLI never reaches that path).
 
 Reported by: manifests.
 
@@ -751,33 +713,6 @@ discarded.
 Reported by: global, orchestration.
 
 # Global mode
-
-## BUG-083 - Suggested upgrade commands do not install the version shown
-
-`generate_upgrade_commands` ignores the target in all three tools.
-
-| Case | Row says | Command does |
-|---|---|---|
-| `ncu -g -m` | newest in the installed major | `npm install -g NAME` installs the `latest` tag, crossing the major |
-| `ncu -g`, tag behind the highest release | the highest release | installs the tag; the row never clears, and it may downgrade |
-| `ccu -g -p` | a pre-release | `cargo install NAME` picks stable |
-| `pcu -g -m` | newest in the major | `uv tool upgrade --all`, `pipx upgrade-all` and `pip --upgrade` have no cap |
-| `pcu -g`, any uv or pipx row | the listed packages | upgrades every tool, including ones whose check failed |
-
-**[external]** `cargo install --git URL` without a crate name fails for a repository with several binary packages, and
-reinstalling by name loses the recorded feature selection.
-
-Commands should name the package and version from the report, with advice in place of a command where a manager cannot
-reach the target.
-
-Reported by: version-model, registries, global, orchestration.
-
-## BUG-084 - Some printed upgrade commands do not run correctly
-
-A dirty-and-behind ccu path install prints `$ cd /p  # 3 commit(s) behind ...`, a bare `cd`. Paths are not quoted, so one
-with a space breaks the command. A dirty install with no update gets a command while its JSON says there is no update.
-
-Reported by: global.
 
 ## BUG-085 - `ccu -g` compares private crates with crates.io and drops sparse installs
 

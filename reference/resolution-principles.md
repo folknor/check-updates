@@ -70,11 +70,19 @@ The installed version is the same kind of fact. A lock-file version is used
 only when the lock file proves *this* declaration resolved to it: the right
 importer, the right edge, a registry release of the right package. A copy
 installed for another workspace member or another range is not evidence. When
-nothing was ever locked, the declared floor is the baseline; when a lock file or
-override mechanism exists but cannot answer, the installed version is unknown
+no lock governs the declaration and the tool finds no known redirection, the
+declared floor is the baseline. When a governing lock or a resolution mechanism
+exists but cannot answer, the installed version is unknown
 (`Installed::Unknown` in core). An unknown row has no current version at all -
 an override can install below the declared floor, so the floor would hide a
 release - and it is compared against latest, never written, and says why.
+
+Project JSON reports unknown resolution with `installed_unknown_kind` for
+programs and `installed_unknown_reason` for people. The kind is one of
+`unreadable_lock`, `unreadable_entry`, `unclear_ownership`, `consumer_missing`,
+`edge_missing`, `stale`, `ambiguous`, `other_source`, `redirected`,
+`members_disagree`, or `unsupported_resolution`. A selected Python lock with no
+readable pin for a dependency yields `edge_missing` even when the lock is empty.
 
 **4. Silence is a defect, not a default.** A parse failure, a skipped release,
 an unreadable lock entry or a subprocess that did not run are all reasons a
