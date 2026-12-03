@@ -308,7 +308,7 @@ impl ProjectDetector {
             .any(|d| d.path == target || fs::canonicalize(&d.path).is_ok_and(|path| path == target))
     }
 
-    /// Get path to Cargo.lock (at the workspace root, see `workspace_root`)
+    /// Get path to Cargo.lock (at the workspace root, see `workspace_root`).
     pub fn lockfile_path(&self) -> PathBuf {
         self.workspace_root().join("Cargo.lock")
     }

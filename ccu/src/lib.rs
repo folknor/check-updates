@@ -1,3 +1,4 @@
+mod cargo_home;
 pub mod cli;
 pub mod cratesio;
 pub mod detector;

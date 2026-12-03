@@ -136,7 +136,7 @@ impl CratesIoClient {
                 version: &release.num,
                 published_at: release.created_at.as_deref(),
             });
-        package_info(name, response_name, releases, None, self.include_prerelease)
+        package_info(name, response_name, releases, self.include_prerelease)
     }
 
     /// Fetch multiple packages concurrently

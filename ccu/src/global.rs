@@ -1,12 +1,15 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use check_updates_core::Version;
 use check_updates_core::fetch::{
     FetchClient, FetchError, FetchErrorKind, classify_status, classify_transport,
 };
 use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
+use reqwest::Url;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 
 /// Source of a globally installed cargo crate
@@ -19,9 +22,38 @@ pub enum Origin {
     Git {
         git_url: String,
         git_hash: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        git_reference: Option<GitReference>,
     },
     /// Installed from a local path (cargo install --path)
     Path { local_path: PathBuf },
+}
+
+/// Selector recorded by Cargo separately from the installed commit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitReference {
+    Branch(String),
+    Tag(String),
+    Rev(String),
+}
+
+impl GitReference {
+    fn comparison_ref(&self) -> String {
+        match self {
+            Self::Branch(branch) => format!("refs/heads/{branch}"),
+            Self::Tag(tag) => format!("refs/tags/{tag}"),
+            Self::Rev(rev) => rev.clone(),
+        }
+    }
+
+    fn install_args(&self) -> (&'static str, &str) {
+        match self {
+            Self::Branch(branch) => ("--branch", branch),
+            Self::Tag(tag) => ("--tag", tag),
+            Self::Rev(rev) => ("--rev", rev),
+        }
+    }
 }
 
 impl std::fmt::Display for Origin {
@@ -46,7 +78,7 @@ pub struct GlobalPackage {
 
 pub type GlobalCheck = check_updates_core::global::GlobalCheck<GlobalPackage>;
 
-/// Discovers globally installed cargo crates from ~/.cargo/.crates.toml
+/// Discovers globally installed Cargo crates from the install root.
 #[derive(Default)]
 pub struct GlobalPackageDiscovery {}
 
@@ -55,18 +87,20 @@ impl GlobalPackageDiscovery {
         Self {}
     }
 
-    /// Parse ~/.cargo/.crates.toml and return discovered packages
+    /// Read the install root's .crates.toml and return discovered packages.
     pub fn discover(&self) -> Result<Vec<GlobalPackage>> {
-        let crates_toml = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".cargo/.crates.toml"))
-            .filter(|p| p.exists());
+        self.discover_in_root(&crate::cargo_home::install_root()?)
+    }
 
-        let Some(path) = crates_toml else {
-            return Ok(Vec::new());
-        };
-
-        let contents = std::fs::read_to_string(&path)?;
-        self.parse_crates_toml(&contents)
+    fn discover_in_root(&self, root: &Path) -> Result<Vec<GlobalPackage>> {
+        let path = root.join(".crates.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => self
+                .parse_crates_toml(&contents)
+                .with_context(|| format!("could not parse {}", path.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+        }
     }
 
     /// Parse the contents of .crates.toml
@@ -125,19 +159,38 @@ impl GlobalPackageDiscovery {
         let origin = if source_str.starts_with("registry+") {
             Origin::Registry
         } else if let Some(git_part) = source_str.strip_prefix("git+") {
-            let (git_url, git_hash) = match git_part.split_once('#') {
-                Some((url, hash)) => (url.to_string(), Some(hash.to_string())),
-                None => (git_part.to_string(), None),
+            // PackageId uses Cargo's unencoded source URL display. Split the
+            // selector from the precise commit while preserving literal ref characters.
+            let (source, git_hash) = match git_part.rsplit_once('#') {
+                Some((source, hash)) => (source, Some(hash.to_string())),
+                None => (git_part, None),
             };
-            Origin::Git { git_url, git_hash }
-        } else {
-            let path = source_str
-                .strip_prefix("path+file://")
-                .or_else(|| source_str.strip_prefix("path+"))?;
-            let local_path = PathBuf::from(path);
-            if !local_path.join(".git").exists() {
-                return None;
+            let (git_url, git_reference) = source
+                .split_once('?')
+                .and_then(|(url, query)| {
+                    let (key, value) = query.split_once('=')?;
+                    let reference = match key {
+                        "branch" | "ref" => GitReference::Branch(value.to_string()),
+                        "tag" => GitReference::Tag(value.to_string()),
+                        "rev" => GitReference::Rev(value.to_string()),
+                        _ => return None,
+                    };
+                    Some((url, Some(reference)))
+                })
+                .unwrap_or((source, None));
+            Origin::Git {
+                git_url: git_url.to_string(),
+                git_hash,
+                git_reference,
             }
+        } else {
+            let path = source_str.strip_prefix("path+")?;
+            let local_path = if path.starts_with("file://") {
+                Url::parse(path).ok()?.to_file_path().ok()?
+            } else {
+                PathBuf::from(path)
+            };
+            git_worktree_root(&local_path)?;
             Origin::Path { local_path }
         };
 
@@ -188,11 +241,19 @@ where
     let mut tasks = tokio::task::JoinSet::new();
 
     for pkg in packages {
-        let Origin::Git { git_url, git_hash } = &pkg.origin else {
+        let Origin::Git {
+            git_url,
+            git_hash,
+            git_reference,
+        } = &pkg.origin
+        else {
             continue;
         };
         let url = git_url.clone();
         let installed_hash = git_hash.clone();
+        let reference = git_reference
+            .as_ref()
+            .map_or_else(|| "HEAD".to_string(), GitReference::comparison_ref);
 
         let name = pkg.name.clone();
         let client = client.clone();
@@ -203,19 +264,16 @@ where
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await;
 
-            let status = match (installed_hash, parse_github_url(&url)) {
-                (None, _) => Ok(Verdict::NotChecked {
+            let status = match installed_hash {
+                None => Ok(Verdict::NotChecked {
                     reason: "installed commit unavailable",
                 }),
-                (_, None) => Ok(Verdict::NotChecked {
-                    reason: "unsupported git remote",
-                }),
-                (Some(hash), Some((owner, repo))) => {
-                    let url = format!(
-                        "https://api.github.com/repos/{owner}/{repo}/compare/{hash}...HEAD"
-                    );
-                    check_github_repo(&client, &name, &url, &hash).await
-                }
+                Some(hash) => match github_comparison_url(&url, &hash, &reference) {
+                    Some(url) => check_github_repo(&client, &name, url.as_str(), &hash).await,
+                    None => Ok(Verdict::NotChecked {
+                        reason: "unsupported git remote",
+                    }),
+                },
             };
 
             (*progress)(done.fetch_add(1, Ordering::Relaxed) + 1);
@@ -276,6 +334,19 @@ fn parse_github_url(url: &str) -> Option<(String, String)> {
         return None;
     }
     Some((owner.to_string(), repo.to_string()))
+}
+
+fn github_comparison_url(remote: &str, installed: &str, reference: &str) -> Option<Url> {
+    if remote.contains(['?', '#']) {
+        return None;
+    }
+    let (owner, repo) = parse_github_url(remote)?;
+    let mut url = Url::parse("https://api.github.com").ok()?;
+    let comparison = format!("{installed}...{reference}");
+    url.path_segments_mut()
+        .ok()?
+        .extend(["repos", &owner, &repo, "compare", &comparison]);
+    Some(url)
 }
 
 fn github_failure_verdict(kind: FetchErrorKind) -> Verdict {
@@ -352,7 +423,7 @@ async fn check_github_repo(
 
 fn github_comparison_verdict(json: &serde_json::Value, installed_hash: &str) -> Option<Verdict> {
     let status = json.get("status")?.as_str()?;
-    // For installed_hash...HEAD, ahead_by counts commits only upstream has.
+    // ahead_by counts commits only the comparison target has.
     let ahead_by = json.get("ahead_by")?.as_u64()?;
 
     match (status, ahead_by) {
@@ -375,36 +446,67 @@ fn github_comparison_verdict(json: &serde_json::Value, installed_hash: &str) -> 
     }
 }
 
-/// Check path-installed crates for git updates by running git commands in their directories
-///
-/// Each repo is inspected on a blocking-pool thread (`spawn_blocking`) and all
-/// of them run concurrently, so `git fetch` no longer blocks the async runtime
-/// thread serially for every path install. Every path package gets an
-/// entry; failures are reported as `unknown` rather than omitted.
+/// Check path installs once per Git worktree while keeping the member path for reinstalling.
 pub async fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, Verdict> {
+    let paths: Vec<_> = packages
+        .iter()
+        .filter_map(|pkg| match &pkg.origin {
+            Origin::Path { local_path } => Some((pkg.name.clone(), local_path.clone())),
+            _ => None,
+        })
+        .collect();
+    let (worktrees, mut results) = tokio::task::spawn_blocking(move || group_worktrees(paths))
+        .await
+        .unwrap_or_default();
+
     let mut tasks = tokio::task::JoinSet::new();
-
-    for pkg in packages {
-        let Origin::Path { local_path } = &pkg.origin else {
-            continue;
-        };
-        let path = local_path.clone();
-        let name = pkg.name.clone();
-
-        tasks.spawn_blocking(move || {
-            let status = check_local_git_repo(&path);
-            (name, status)
-        });
+    for (root, names) in worktrees {
+        tasks.spawn_blocking(move || (names, check_local_git_repo(&root)));
     }
-
-    let mut results = HashMap::new();
     while let Some(joined) = tasks.join_next().await {
-        if let Ok((name, status)) = joined {
-            results.insert(name, status);
+        if let Ok((names, status)) = joined {
+            results.extend(names.into_iter().map(|name| (name, status.clone())));
         }
     }
 
     results
+}
+
+fn group_worktrees(
+    paths: Vec<(String, PathBuf)>,
+) -> (HashMap<PathBuf, Vec<String>>, HashMap<String, Verdict>) {
+    let mut worktrees: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut failed = HashMap::new();
+    for (name, path) in paths {
+        match git_worktree_root(&path) {
+            Some(root) => worktrees.entry(root).or_default().push(name),
+            None => {
+                failed.insert(name, Verdict::unknown("could not find local Git worktree"));
+            }
+        }
+    }
+    (worktrees, failed)
+}
+
+fn git_worktree_root(path: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = output.stdout.strip_suffix(b"\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(std::str::from_utf8(path).ok()?))
+    }
 }
 
 /// Environment that keeps `git fetch` from hanging on an unreachable remote
@@ -414,8 +516,8 @@ pub async fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, V
 /// knobs are used instead: never prompt for credentials, and abort an HTTP
 /// transfer that moves less than 1 KiB/s for 15 seconds. SSH gets an explicit
 /// connect timeout through `GIT_SSH_COMMAND`.
-fn git_fetch_command() -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
+fn git_fetch_command() -> Command {
+    let mut cmd = Command::new("git");
     cmd.args([
         "-c",
         "http.lowSpeedLimit=1000",
@@ -434,9 +536,7 @@ fn git_fetch_command() -> std::process::Command {
 }
 
 /// Check a local git repo for how far behind it is from its remote.
-fn check_local_git_repo(path: &std::path::Path) -> Verdict {
-    use std::process::Command;
-
+fn check_local_git_repo(path: &Path) -> Verdict {
     let head = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(path)
@@ -491,6 +591,7 @@ fn worktree_dirty(status: &std::process::Output) -> Option<bool> {
 /// Generate terminal suggestions for global crates whose verdict allows an upgrade.
 pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> {
     let mut commands = Vec::new();
+    let mut install_root = None;
 
     for check in checks.iter().filter(|check| check.verdict.can_upgrade()) {
         let name = check.package.name.as_str();
@@ -501,22 +602,27 @@ pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> 
                     ["install", "--version", target.original.as_str(), "--", name],
                 ))
             }
-            (Origin::Git { git_url, .. }, Verdict::SourceDrift { latest_hash, .. }) => {
-                let Some(rev) = latest_hash.as_deref() else {
-                    commands.push(UpgradeCommand::Comment(format!(
-                        "Find the upstream revision for {name} before reinstalling it."
-                    )));
-                    continue;
-                };
+            (
+                Origin::Git {
+                    git_url,
+                    git_reference,
+                    ..
+                },
+                Verdict::SourceDrift { .. },
+            ) => {
                 // Cargo defaults to the crate's default features on install. Discovery
                 // reads .crates.toml, which only gives us the package and binary names.
                 commands.push(UpgradeCommand::Comment(format!(
                     "If {name} was installed with custom features, pass the original feature flags."
                 )));
-                UpgradeCommand::Command(CommandLine::new(
-                    "cargo",
-                    ["install", "--git", git_url, "--rev", rev, "--", name],
-                ))
+                let mut args = vec!["install", "--git", git_url.as_str()];
+                if let Some(reference) = git_reference {
+                    let (flag, value) = reference.install_args();
+                    args.extend([flag, value]);
+                }
+                // Leaving the selector implicit keeps default-branch installs tracking HEAD.
+                args.extend(["--", name]);
+                UpgradeCommand::Command(CommandLine::new("cargo", args))
             }
             (
                 Origin::Path { local_path },
@@ -533,11 +639,21 @@ pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> 
                         "{name} is {n} commit(s) behind with uncommitted changes in {}. Commit or stash them before upgrading.",
                         local_path.to_string_lossy().escape_debug()
                     )),
-                    (false, _, Some(path)) => UpgradeCommand::Command(
-                        CommandLine::new("git", ["pull", "--ff-only"])
-                            .then("cargo", ["install", "--path", ".", "--", name])
-                            .in_directory(path),
-                    ),
+                    (false, _, Some(path)) => {
+                        let root = install_root.get_or_insert_with(crate::cargo_home::install_root);
+                        let Some(root) = root.as_ref().ok().and_then(|root| root.to_str()) else {
+                            commands.push(UpgradeCommand::Comment(format!(
+                                "Pull and reinstall {name} from its checkout using the original Cargo install root."
+                            )));
+                            continue;
+                        };
+                        UpgradeCommand::Command(
+                            CommandLine::new("git", ["-C", path, "pull", "--ff-only"]).then(
+                                "cargo",
+                                ["install", "--root", root, "--path", path, "--", name],
+                            ),
+                        )
+                    }
                     (false, _, None) => UpgradeCommand::Comment(format!(
                         "Pull and reinstall {name} from its checkout. The path cannot be rendered as UTF-8."
                     )),
@@ -555,6 +671,19 @@ pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_distinguishes_missing_and_unreadable_tracking_files() -> Result<()> {
+        let temp = tempfile::TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?;
+        let discovery = GlobalPackageDiscovery::new();
+        assert!(discovery.discover_in_root(temp.path())?.is_empty());
+        std::fs::create_dir(temp.path().join(".crates.toml"))?;
+        let error = discovery
+            .discover_in_root(temp.path())
+            .expect_err("unreadable tracking file");
+        assert!(error.to_string().contains("could not read"));
+        Ok(())
+    }
 
     #[test]
     fn test_parse_crate_key_registry() {
@@ -583,10 +712,16 @@ mod tests {
             pkg.installed_version.as_ref().unwrap().to_string(),
             "0.35.0"
         );
-        let Origin::Git { git_url, git_hash } = pkg.origin else {
+        let Origin::Git {
+            git_url,
+            git_hash,
+            git_reference,
+        } = pkg.origin
+        else {
             panic!("expected git origin");
         };
         assert_eq!(git_url, "https://github.com/rtk-ai/rtk");
+        assert_eq!(git_reference, None);
         assert_eq!(
             git_hash.as_deref(),
             Some("8a7106c8f2996ebc75b38a71c5f342f17811ce39")
@@ -594,9 +729,104 @@ mod tests {
     }
 
     #[test]
+    fn git_install_selectors_keep_their_ref_and_reinstall_flag() {
+        for (query, reference, target, flag, value) in [
+            (
+                "branch=release/1+hotfix",
+                GitReference::Branch("release/1+hotfix".into()),
+                "refs%2Fheads%2Frelease%2F1+hotfix",
+                "--branch",
+                "release/1+hotfix",
+            ),
+            (
+                "tag=v1.2.3",
+                GitReference::Tag("v1.2.3".into()),
+                "refs%2Ftags%2Fv1.2.3",
+                "--tag",
+                "v1.2.3",
+            ),
+            (
+                "rev=refs/pull/17/head",
+                GitReference::Rev("refs/pull/17/head".into()),
+                "refs%2Fpull%2F17%2Fhead",
+                "--rev",
+                "refs/pull/17/head",
+            ),
+        ] {
+            let key = format!("example 1.0.0 (git+https://github.com/owner/repo.git?{query}#abc)");
+            let package = GlobalPackageDiscovery::new()
+                .parse_crate_key(&key, Vec::new())
+                .expect("Git install");
+            let Origin::Git {
+                git_url,
+                git_hash,
+                git_reference,
+            } = &package.origin
+            else {
+                panic!("expected Git origin");
+            };
+            assert_eq!(git_reference.as_ref(), Some(&reference));
+            assert_eq!(git_hash.as_deref(), Some("abc"));
+            let url = github_comparison_url(git_url, "abc", &reference.comparison_ref())
+                .expect("GitHub comparison URL");
+            assert_eq!(
+                url.path(),
+                format!("/repos/owner/repo/compare/abc...{target}")
+            );
+
+            let commands = generate_upgrade_commands(&[GlobalCheck {
+                package,
+                verdict: Verdict::source(1, None, false),
+            }]);
+            assert_eq!(
+                commands[1].to_string(),
+                format!(
+                    "cargo install --git https://github.com/owner/repo.git {flag} {value} -- example"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_workspace_member_keeps_its_install_path() -> Result<()> {
+        let temp = tempfile::TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?;
+        let init = Command::new("git")
+            .arg("init")
+            .current_dir(temp.path())
+            .output()?;
+        assert!(init.status.success());
+        let member = temp.path().join("member with spaces");
+        std::fs::create_dir(&member)?;
+        let url = Url::from_file_path(&member)
+            .map_err(|()| anyhow::anyhow!("member path is not absolute"))?;
+        assert!(url.as_str().contains("%20"));
+        let key = format!("example 1.0.0 (path+{url})");
+        let package = GlobalPackageDiscovery::new()
+            .parse_crate_key(&key, Vec::new())
+            .expect("workspace member");
+        assert_eq!(
+            package.origin,
+            Origin::Path {
+                local_path: member.clone()
+            }
+        );
+
+        let (worktrees, failures) = group_worktrees(vec![
+            (package.name, member),
+            ("another".into(), temp.path().to_path_buf()),
+        ]);
+        assert!(failures.is_empty());
+        assert_eq!(worktrees.len(), 1);
+        let (root, names) = worktrees.into_iter().next().expect("shared checkout");
+        assert_eq!(root.canonicalize()?, temp.path().canonicalize()?);
+        assert_eq!(names, ["example", "another"]);
+        Ok(())
+    }
+
+    #[test]
     fn test_parse_crate_key_path_no_git() {
         let discovery = GlobalPackageDiscovery::new();
-        // Path that doesn't exist or has no .git → skipped
+        // A path outside a Git checkout is skipped.
         let key = "fakecrate 0.1.0 (path+file:///nonexistent/path/fakecrate)";
         let pkg = discovery.parse_crate_key(key, vec!["fakecrate".to_string()]);
         assert!(pkg.is_none());
@@ -751,6 +981,7 @@ mod tests {
             check.package.origin = Origin::Git {
                 git_url: "https://github.com/owner/repo".to_string(),
                 git_hash: Some("installed".to_string()),
+                git_reference: None,
             };
             let json = serde_json::to_value(check).unwrap();
             assert_eq!(json["verdict"]["status"], "unknown");
@@ -768,10 +999,21 @@ mod tests {
         };
         let commands = generate_upgrade_commands(&[check]);
         assert_eq!(commands.len(), 1);
-        assert_eq!(
-            commands[0].to_string(),
-            "(cd -- '/path with spaces' && git pull --ff-only && cargo install --path . -- local)"
-        );
+        let root = crate::cargo_home::install_root().expect("Cargo install root");
+        let expected = CommandLine::new("git", ["-C", "/path with spaces", "pull", "--ff-only"])
+            .then(
+                "cargo",
+                [
+                    "install",
+                    "--root",
+                    root.to_str().expect("UTF-8 root"),
+                    "--path",
+                    "/path with spaces",
+                    "--",
+                    "local",
+                ],
+            );
+        assert_eq!(commands, vec![UpgradeCommand::Command(expected)]);
     }
 
     #[test]
@@ -849,6 +1091,7 @@ mod tests {
                     origin: Origin::Git {
                         git_url: "https://github.com/rtk-ai/rtk".to_string(),
                         git_hash: Some("abc123".to_string()),
+                        git_reference: None,
                     },
                     binaries: vec!["rtk".to_string()],
                 },
@@ -865,7 +1108,7 @@ mod tests {
         assert!(matches!(&commands[1], UpgradeCommand::Comment(_)));
         assert_eq!(
             commands[2].to_string(),
-            "cargo install --git https://github.com/rtk-ai/rtk --rev def456 -- rtk"
+            "cargo install --git https://github.com/rtk-ai/rtk -- rtk"
         );
     }
 }

@@ -6,8 +6,6 @@
 pub(super) struct LogicalLine {
     pub(super) line_number: usize,
     pub(super) text: String,
-    /// The first physical line, verbatim, for display and JSON.
-    pub(super) raw: String,
 }
 
 /// Join physical lines ending in `\` into logical lines.
@@ -15,12 +13,10 @@ pub(super) fn logical_lines(content: &str) -> Vec<LogicalLine> {
     let mut out = Vec::new();
     let mut buf = String::new();
     let mut start = 0usize;
-    let mut raw = String::new();
 
     for (idx, physical) in content.lines().enumerate() {
         if buf.is_empty() {
             start = idx + 1;
-            raw = physical.to_string();
         }
 
         let trimmed = physical.trim_end();
@@ -34,7 +30,6 @@ pub(super) fn logical_lines(content: &str) -> Vec<LogicalLine> {
         out.push(LogicalLine {
             line_number: start,
             text: std::mem::take(&mut buf),
-            raw: std::mem::take(&mut raw),
         });
     }
 
@@ -42,7 +37,6 @@ pub(super) fn logical_lines(content: &str) -> Vec<LogicalLine> {
         out.push(LogicalLine {
             line_number: start,
             text: buf,
-            raw,
         });
     }
 
@@ -69,10 +63,16 @@ pub(super) fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Remove `--hash=...` tokens from a joined requirement line.
+/// Remove pip's per-requirement hash options before parsing the requirement.
 pub(super) fn strip_hashes(line: &str) -> String {
-    line.split_whitespace()
-        .filter(|token| !token.starts_with("--hash"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut tokens = line.split_whitespace();
+    let mut requirement = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token == "--hash" {
+            tokens.next();
+        } else if !token.starts_with("--hash=") {
+            requirement.push(token);
+        }
+    }
+    requirement.join(" ")
 }

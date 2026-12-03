@@ -379,7 +379,7 @@ fn parse_index_file(
         version,
         published_at: None,
     });
-    package_info(name, name.to_string(), candidates, None, include_prerelease)
+    package_info(name, name.to_string(), candidates, include_prerelease)
 }
 
 /// Reads crates from sparse registry indexes.
@@ -425,7 +425,9 @@ impl SparseClient {
             }
         };
         let status = response.status();
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        // Cargo uses 401 from config.json to trigger an authenticated retry.
+        // A 403 follows its ordinary HTTP error path.
+        if status == StatusCode::UNAUTHORIZED {
             return all(RegistryCheck::NotChecked(format!(
                 "registry {registry_name} requires authentication, which ccu does not use"
             )));
@@ -530,7 +532,7 @@ impl SparseClient {
             }
         };
         let status = response.status();
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if status == StatusCode::UNAUTHORIZED {
             return RegistryCheck::NotChecked(format!(
                 "registry {registry_name} requires authentication, which ccu does not use"
             ));
@@ -578,9 +580,9 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn sparse_absence_statuses_apply_only_to_crate_entries() {
+    async fn sparse_http_errors_depend_on_the_endpoint() {
         let server = MockServer::start().await;
-        for status in [404, 410, 451] {
+        for status in [403, 404, 410, 451] {
             Mock::given(method("GET"))
                 .and(path(format!("/entry-{status}/config.json")))
                 .respond_with(
@@ -602,16 +604,22 @@ mod tests {
         }
         let client = SparseClient::new(false);
         let names = ["foo".to_string()];
-        for status in [404, 410, 451] {
+        for (status, entry_kind) in [
+            (403, FetchErrorKind::HttpStatus),
+            (404, FetchErrorKind::NotFound),
+            (410, FetchErrorKind::NotFound),
+            (451, FetchErrorKind::NotFound),
+        ] {
             for (endpoint, expected) in [
-                ("entry", FetchErrorKind::NotFound),
+                ("entry", entry_kind),
                 ("config", FetchErrorKind::HttpStatus),
             ] {
                 let index = format!("sparse+{}/{endpoint}-{status}/", server.uri());
                 let registry = RegistryId::sparse(&index).unwrap();
                 let results = client.check_all("demo", &registry, &names).await;
                 assert!(
-                    matches!(&results["foo"], RegistryCheck::Failed(error) if error.kind == expected),
+                    matches!(&results["foo"], RegistryCheck::Failed(error)
+                        if error.kind == expected && error.detail.contains(&status.to_string())),
                     "{endpoint} {status}"
                 );
             }

@@ -61,16 +61,6 @@ anchor stops at the key.
 
 Reported by: write-back, manifests.
 
-## BUG-009 - `pcu -u` bumps a hash-pinned requirement and leaves the old hashes
-
-The parser joins `requests==2.28.0 \` with its `--hash=` lines and discards the
-hashes. The updater rewrites the first physical line, and pip rejects the new version
-against the old hash. This is the standard output of
-`pip-compile --generate-hashes`. The parser should carry the hash fact, and the row
-should have a typed `HashPinned` blocker.
-
-Reported by: manifests, write-back.
-
 ## BUG-010 - `pcu -u` edits a different declaration from the one it checked
 
 `SourceIndex::locate_array_item` searches the whole file for the quoted literal:
@@ -217,9 +207,10 @@ Reported by: installed, manifests, write-back, orchestration.
 ## BUG-024 - pcu can treat a constraints file as a project root
 
 The requirements parser now omits declarations reached through `-c`. But a constraints file named
-`requirements*.txt` is still auto-discovered as an independent root. `pcu/src/main.rs` should use include
-roles across the discovered files before choosing roots: a file reached only through `-c` is not a root,
-one also reached through `-r` stays eligible.
+`requirements*.txt` is still auto-discovered as an independent root. The parser tracks include roles
+internally but returns only dependencies; it must expose each canonical include target with its explicit
+role, so `pcu/src/main.rs` can drop a file reached only through `-c` from the roots while keeping one also
+reached through `-r`. A comment at root selection marks the spot.
 
 Reported by: manifests.
 
@@ -310,15 +301,6 @@ The pcu detector warns on stderr and skips the file, so `--json` emits empty `ch
 
 Reported by: manifests.
 
-## BUG-041 - pcu displays conda constraints wrongly
-
-`numpy=1.24` is shown as `==1.24.*`. `print_unchecked` in `pcu/src/main.rs` formats the parsed
-`VersionSpec` with core's wildcard formatter; it should show the raw conda text. Relatedly, the conda
-updater's library fallback rewrites `==` to `=` but keeps `.*`, so it would search for `numpy=1.24.*`
-in a file that says `numpy=1.24` (the CLI never reaches that path).
-
-Reported by: manifests.
-
 # Establishing installed versions
 
 ## BUG-042 - pcu guesses installed versions from a pooled lock map
@@ -374,24 +356,6 @@ Reported by: installed.
 and continue.
 
 Reported by: installed, orchestration.
-
-## BUG-047 - ncu credits a peer declaration with its declared floor when no lock governs
-
-Lock readers now treat peer rows as unsupported before format dispatch, but with no lock the peer row can
-still get the declared floor. `LockSource::installed` in `ncu/src/main.rs` needs a section check before
-returning a declared baseline. Separately, `ncu/README.md` says binary bun locks fall back to range floors;
-the reader now reports them as unreadable.
-
-Reported by: installed.
-
-## BUG-050 - ncu certifies declared floors when `package.json` is unreadable
-
-`resolution_altered` and `lock_context` treat an unreadable `package.json` as declaring no
-overrides, and an unreadable `.npmrc` as empty, while an unreadable `pnpm-workspace.yaml` or
-`.yarnrc.yml` means "might have overrides". A pnpm root with no lock and a broken `package.json`
-certifies floors. One hunter notes earlier checks mostly mask the `package.json` case.
-
-Reported by: manifests, installed.
 
 ## BUG-051 - ccu reports a false disagreement between workspace members, in unstable text
 
@@ -465,14 +429,6 @@ where semver compares alphabetically. `1.0.0-1` is the reverse: a post-release i
 core.
 
 Reported by: version-model, registries.
-
-## BUG-063 - Some registry statuses are still overstated
-
-- `ncu/src/main.rs` groups npm lookup failures under "Packages not found on npm", though each detail now says
-  what the registry returned (an unauthenticated 404, or unpublished).
-- ccu's sparse adapter treats every 403 as proof that authentication is required.
-
-Reported by: registries.
 
 ## BUG-064 - Alternative Cargo registries are queried one crate at a time with no progress
 
@@ -630,15 +586,6 @@ and npm's `resolved`.
 
 Reported by: global.
 
-## BUG-087 - `ccu -g` omits path installs that are workspace members
-
-`parse_crate_key` requires `path.join(".git")`, but Cargo records the member directory and `.git` is at the workspace root.
-This includes `ccu`, `pcu` and `ncu` installed from this repo. Paths are URLs that are never percent-decoded, so one with an
-encoded character is missed too. Ask `git rev-parse --show-toplevel`. Once fixed, several crates share a checkout, so fetch
-once per repository.
-
-Reported by: global.
-
 ## BUG-088 - `ccu -g` replaces the user's SSH command for `git fetch`
 
 Setting `GIT_SSH_COMMAND` replaces the user's own SSH command. A failed fetch now marks the row unknown, but this makes
@@ -653,22 +600,6 @@ reinstall the row says up to date. Cargo records no commit for path installs, so
 
 Reported by: global.
 
-## BUG-092 - `ccu -g` cannot check git installs made with a branch, tag or rev
-
-The recorded query string stays in the repository name, so the GitHub request is malformed and any suggested command has a
-wrong URL. Stripping the query would be worse: a tag-pinned install would be compared with `HEAD` and moved off its tag. The
-reference has to be its own field. **[external]** for how Cargo records it.
-
-Reported by: global, orchestration.
-
-## BUG-093 - `ccu -g` failed git and path checks do not reach JSON `errors`
-
-Rows now carry a specific reason, but `run_global_mode` in `ccu/src/main.rs` should call
-`check_git_updates_with_failures` and extend its error list with the returned failures, and `emit_json_global` should add an
-entry (package, `kind: "git_check_failed"`, reason) for each path-origin `Verdict::Unknown`.
-
-Reported by: registries, global.
-
 ## BUG-094 - `ccu -g` can give one install another's status
 
 Git and path results are joined back by crate name. **[external]** Cargo can hold two installs of one name from different
@@ -676,21 +607,6 @@ sources if their binaries differ. `check_git_updates` also skips a package with 
 package gets an entry.
 
 Reported by: global.
-
-## BUG-095 - `ccu -g` ignores `CARGO_HOME`
-
-`ccu/src/global.rs` uses `$HOME/.cargo`; `registry.rs` honours `CARGO_HOME`. With it set elsewhere, ccu reports nothing
-installed. The install root can also come from `CARGO_INSTALL_ROOT` or `install.root`, and `.filter(|p| p.exists())` turns a
-permission error into an empty machine. Owner: one `cargo_home.rs`.
-
-Reported by: version-model, registries, global.
-
-## BUG-096 - `ncu -g` exits 0 after a fatal discovery error
-
-Usable `npm list` output is now kept on a non-zero exit, but `run_global_mode` in `ncu/src/main.rs` still calls
-`discovery.discover()`, prints an empty result and exits 0 when discovery fails outright. Use `discovery.try_discover()?`.
-
-Reported by: registries, global, orchestration.
 
 ## BUG-097 - Global discovery drops packages whose version does not parse
 
@@ -712,21 +628,6 @@ The human path returns early; the JSON path on the same branch includes them.
 
 Reported by: global, orchestration.
 
-## BUG-100 - pcu reports a missing `uv` as a failure
-
-`UvPythonError::NotInstalled` is documented as benign. `discover_and_check` converts it to `anyhow::Error`, so pcu prints "Some sources
-could not be checked: uv python list: `uv` is not installed".
-
-Reported by: global, orchestration.
-
-## BUG-102 - pcu misreads some pipx installs **[external]**
-
-`parse_pipx_json` uses the virtualenv name as the package name, which differs under `--suffix`. The fallback looks only in
-`~/.local/pipx/venvs`; newer versions use another default and honour `PIPX_HOME`. It can also print `pipx upgrade-all` when pipx is not
-installed.
-
-Reported by: global.
-
 ## BUG-105 - pcu's Python release check ignores `--pre-release` **[external]**
 
 The toolchain code never receives the flag, so the header can advertise an alpha of the next Python if uv lists one.
@@ -738,3 +639,33 @@ Reported by: global.
 The ncu and pcu blocks fall back to the installed version, reporting a registry answer nobody gave.
 
 Reported by: global.
+
+## BUG-109 - `ccu -g` drops GitHub worker task failures
+
+A GitHub check task that panics or is cancelled is dropped at join time in `ccu/src/global.rs`, so its install gets no
+verdict and no error. The task needs to keep its package identity so the failure can be reported. Likewise
+`check_path_updates` calls `.unwrap_or_default()` on its `spawn_blocking` join, so a panic there drops every path
+install's verdict unreported.
+
+Reported by: a wave fixer, while wiring git failures into JSON.
+
+## BUG-110 - ccu omits the `Cargo-Protocol` header on sparse requests
+
+**[external]** Cargo sends `Cargo-Protocol: version=1` on sparse index requests; `ccu/src/registry.rs` does not. A registry
+that relies on the header may answer differently.
+
+Reported by: a wave fixer, while checking sparse 403 handling.
+
+## BUG-111 - ncu certifies the declared floor despite a non-npm yarn `defaultProtocol`
+
+A readable `.yarnrc.yml` with a non-npm `defaultProtocol` blocks the yarn lock lookup, but with no lock the declared
+floor is still granted, though resolution is redirected.
+
+Reported by: a wave fixer, while fixing unreadable-manifest handling in the ncu detector.
+
+## BUG-112 - A launcher with a missing interpreter reads as "not installed"
+
+Shared spawn-error handling in pcu global mode classifies a tool whose launcher script points at a missing interpreter
+(for example pipx with a dangling shebang) as absent rather than broken, so it is silently skipped.
+
+Reported by: a wave fixer, while fixing pipx discovery.

@@ -73,6 +73,13 @@ about. Dropping it from the table or the JSON is the worst outcome; showing it
 with an honest reason is the right one. "We could not check" and "up to date"
 must never render the same way.
 
+Line-based writes require a location recorded by the parser. An available
+target without that location carries the `unlocatable` blocker. Cargo and npm
+writers currently locate entries structurally by manifest key and section.
+Requirements with per-declaration pip hashes carry the `hash-pinned` blocker,
+including when the hash options appear on continuation lines. Neither blocker
+allows a write under the latest policy.
+
 The installed version is the same kind of fact. A lock-file version is used
 only when the lock file proves *this* declaration resolved to it: the right
 importer, the right edge, a registry release of the right package. A copy

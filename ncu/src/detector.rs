@@ -137,11 +137,35 @@ fn manifest_context(
         }
     };
     let pnpm = PnpmConfig::read(&root);
-    let npmrc = Npmrc::read(&root);
-    let lockfile = select_lockfile(&root, dir, &pnpm, &npmrc, diagnostics);
-    let lock_context = lock_context(&root);
+    let manifest_path = root.join("package.json");
+    let root_manifest = read_optional_config(&manifest_path).and_then(|content| {
+        content
+            .map(|content| {
+                serde_json::from_str::<serde_json::Value>(&content).map_err(|error| {
+                    format!("{} could not be read: {error}", manifest_path.display())
+                })
+            })
+            .transpose()
+    });
+    let manifest = root_manifest.as_ref().ok().and_then(Option::as_ref);
+    let lockfile = select_lockfile(&root, dir, &pnpm, diagnostics);
+    let lockfile = match (lockfile, &root_manifest) {
+        (
+            LockfileState::Found {
+                kind: LockfileType::Yarn,
+                ..
+            },
+            Err(error),
+        ) => LockfileState::Unknown(error.clone()),
+        (state, _) => state,
+    };
+    let lock_context = lock_context(&root, manifest);
     // pnpm runs a member's own hooks before the root's, so both count.
-    let resolution_altered = resolution_altered(&root, &pnpm)
+    let resolution_altered = root_manifest
+        .as_ref()
+        .err()
+        .cloned()
+        .or_else(|| resolution_altered(&root, &pnpm, manifest))
         .or_else(|| pnpmfile_at(dir))
         .or_else(|| lock_context.yarn_config_error.clone());
     ManifestContext {
@@ -648,8 +672,8 @@ struct Npmrc {
 }
 
 impl Npmrc {
-    fn read(dir: &Path) -> Self {
-        let entries = std::fs::read_to_string(dir.join(".npmrc"))
+    fn read(dir: &Path) -> Result<Self, String> {
+        let entries = read_optional_config(&dir.join(".npmrc"))?
             .map(|content| {
                 content
                     .lines()
@@ -660,7 +684,7 @@ impl Npmrc {
                     .collect()
             })
             .unwrap_or_default();
-        Self { entries }
+        Ok(Self { entries })
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -680,7 +704,6 @@ fn select_lockfile(
     root: &Path,
     project: &Path,
     pnpm: &PnpmConfig,
-    npmrc: &Npmrc,
     diagnostics: &mut Vec<String>,
 ) -> LockfileState {
     let locks = lockfiles_at(root);
@@ -698,6 +721,16 @@ fn select_lockfile(
 
     let pnpm_context = matches!(locks.first(), Some((_, LockfileType::Pnpm)))
         || (locks.is_empty() && root.join("pnpm-workspace.yaml").is_file());
+    let npmrc = if pnpm_context || matches!(locks.first(), None | Some((_, LockfileType::Npm))) {
+        match Npmrc::read(root) {
+            Ok(config) => config,
+            Err(error) => return LockfileState::Unknown(error),
+        }
+    } else {
+        Npmrc {
+            entries: Vec::new(),
+        }
+    };
 
     if pnpm_context {
         if let Some(error) = &pnpm.error {
@@ -755,10 +788,12 @@ fn select_lockfile(
 /// An override mechanism declared at the governing root, which means a project
 /// without a lock file may still have installed something other than its
 /// declared floor.
-fn resolution_altered(root: &Path, pnpm: &PnpmConfig) -> Option<String> {
-    if let Ok(content) = std::fs::read_to_string(root.join("package.json"))
-        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content)
-    {
+fn resolution_altered(
+    root: &Path,
+    pnpm: &PnpmConfig,
+    manifest: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(parsed) = manifest {
         for field in ["overrides", "resolutions"] {
             if parsed.get(field).is_some() {
                 return Some(format!("the root package.json declares `{field}`"));
@@ -789,11 +824,8 @@ fn pnpmfile_at(dir: &Path) -> Option<String> {
         .map(|hook| format!("{} can rewrite resolution", dir.join(hook).display()))
 }
 
-fn lock_context(root: &Path) -> LockContext {
-    let yarn_resolutions = std::fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-        .is_some_and(|p| p.get("resolutions").is_some());
+fn lock_context(root: &Path, manifest: Option<&serde_json::Value>) -> LockContext {
+    let yarn_resolutions = manifest.is_some_and(|p| p.get("resolutions").is_some());
     let yarnrc = root.join(".yarnrc.yml");
     let mut yarn_config_error = None;
     let mut yarn_default_protocol = None;
@@ -818,6 +850,23 @@ fn lock_context(root: &Path) -> LockContext {
         yarn_resolutions,
         yarn_default_protocol,
         yarn_config_error,
+    }
+}
+
+fn read_optional_config(path: &Path) -> Result<Option<String>, String> {
+    use std::io::ErrorKind;
+
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        // A dangling symlink is still a configuration entry.
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!("{} could not be read: {error}", path.display())),
     }
 }
 
@@ -1149,6 +1198,69 @@ mod tests {
         let ws = ProjectDetector::new(tmp.path().join("packages/core")).workspace()?;
         assert!(matches!(lockfile(&ws), LockfileState::None));
         assert!(ws.manifests[0].resolution_altered.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_pnpm_root_manifest_blocks_member_floors() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        pnpm_workspace(root)?;
+        fs::remove_file(root.join("pnpm-lock.yaml"))?;
+        let detector = ProjectDetector::new(root.join("packages/core"));
+
+        let ws = detector.workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::None));
+        assert!(ws.manifests[0].resolution_altered.is_none());
+
+        for invalid in [b"{ not json".as_slice(), &[0xff]] {
+            fs::write(root.join("package.json"), invalid)?;
+            let ws = detector.workspace()?;
+            assert!(matches!(lockfile(&ws), LockfileState::None));
+            assert!(
+                ws.manifests[0]
+                    .resolution_altered
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("package.json could not be read"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_root_manifest_blocks_yarn_lock_lookup() -> Result<()> {
+        let tmp = TempDir::new()?;
+        write_package_json(tmp.path(), "{ not json")?;
+        fs::write(tmp.path().join("yarn.lock"), "")?;
+
+        let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
+        assert!(matches!(
+            lockfile(&ws),
+            LockfileState::Unknown(reason) if reason.contains("package.json could not be read")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_npmrc_makes_pnpm_lock_selection_unknown() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        pnpm_workspace(root)?;
+        fs::write(root.join(".npmrc"), [0xff])?;
+
+        let detector = ProjectDetector::new(root.join("packages/core"));
+        let ws = detector.workspace()?;
+        assert!(matches!(
+            lockfile(&ws),
+            LockfileState::Unknown(reason) if reason.contains(".npmrc could not be read")
+        ));
+
+        fs::remove_file(root.join("pnpm-lock.yaml"))?;
+        let ws = detector.workspace()?;
+        assert!(matches!(
+            lockfile(&ws),
+            LockfileState::Unknown(reason) if reason.contains(".npmrc could not be read")
+        ));
         Ok(())
     }
 

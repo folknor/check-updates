@@ -104,19 +104,15 @@ fn print_unchecked(unchecked: &[Unchecked]) {
     }
 }
 
-/// Print registry failures under a header that matches what actually happened.
-///
-/// Only a 404 means "not on npm". A rate limit, a timeout or an outage says
-/// nothing about whether the package exists, and printing those under a
-/// "not found" header told the user their dependencies do not exist when the
-/// network was down.
+/// Print registry failures with the details reported by the client.
+/// The missing category includes unauthenticated 404s and unpublished packages.
 fn print_fetch_failures(failures: &[FetchError]) {
     let (missing, unchecked): (Vec<&FetchError>, Vec<&FetchError>) =
         failures.iter().partition(|f| f.kind.is_missing());
 
     if !missing.is_empty() {
         println!();
-        println!("{}", "Packages not found on npm:".dimmed());
+        println!("{}", "npm lookup failures:".dimmed());
         for failure in missing {
             println!("  {}", failure.detail.dimmed());
         }
@@ -160,7 +156,7 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
 enum LockSource {
     /// A parsed lock file, with the directory importer keys are relative to.
     Index(LockIndex, PathBuf),
-    /// The same declared or unknown baseline applies to every dependency.
+    /// The manifest's default declared or unknown baseline.
     Baseline(Installed),
 }
 
@@ -172,6 +168,13 @@ impl LockSource {
     ) -> Installed {
         let (index, lock_dir) = match self {
             LockSource::Index(index, dir) => (index, dir),
+            LockSource::Baseline(Installed::Declared(_))
+                if dep.section.as_deref() == Some("peerDependencies") =>
+            {
+                return Installed::Unknown(UnknownReason::UnsupportedResolution(
+                    "the peer range constrains what the consumer provides".to_string(),
+                ));
+            }
             LockSource::Baseline(installed) => return installed.clone(),
         };
 
@@ -324,7 +327,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     // 1. Discover global packages
     let discovery = GlobalPackageDiscovery::new();
-    let packages = discovery.discover();
+    let packages = discovery.try_discover()?;
 
     if packages.is_empty() {
         if args.json {
@@ -469,7 +472,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                         warnings.push(Warning::general(
                             "no-lockfile",
                             format!(
-                                "no lock file governs {}; installed versions are the declared ranges' floors",
+                                "no lock file governs {}; using declared range floors where applicable",
                                 file.path.display()
                             ),
                         ));
@@ -703,4 +706,37 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     print_unchecked(&unchecked);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use check_updates_core::VersionSpec;
+
+    #[test]
+    fn no_lock_baseline_does_not_use_a_peer_range_floor() {
+        let source = LockSource::Baseline(Installed::without_lock(Ok(())));
+        let manifests = HashMap::new();
+        let mut dep = Dependency {
+            name: "react".to_string(),
+            version_spec: VersionSpec::parse("^18.0.0").expect("valid npm range"),
+            source_file: PathBuf::from("package.json"),
+            line_number: None,
+            original_line: String::new(),
+            manifest_key: None,
+            section: Some("peerDependencies".to_string()),
+            registry: None,
+        };
+
+        assert!(matches!(
+            source.installed(&dep, &manifests),
+            Installed::Unknown(UnknownReason::UnsupportedResolution(_))
+        ));
+
+        dep.section = Some("devDependencies".to_string());
+        assert!(matches!(
+            source.installed(&dep, &manifests),
+            Installed::Declared(_)
+        ));
+    }
 }

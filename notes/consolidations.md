@@ -57,17 +57,6 @@ admit its target.
 
 Reported by: version-model, write-back, orchestration.
 
-## CON-002 - Can this declaration be rewritten at all?
-
-Answered by `VersionSpec::is_rewritable`, `to_npm_string` returning `None`, `line_number` being
-`None` in pcu, the resolver returning no spec for `Installed::Unknown`, and the `_ => {}` arm in
-ccu's `update_dep_value`. Nobody asks whether hashes pin the line. The repeated `is_rewritable`
-calls alone are a harmless re-check.
-
-**Owner:** `UpdateBlocker`, filled from parse-time facts, with `Unlocatable` and `HashPinned` added.
-
-Reported by: write-back.
-
 ## CON-003 - Are these two the same declaration, or the same package?
 
 | Question | ccu | pcu | ncu |

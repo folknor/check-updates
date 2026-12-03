@@ -114,6 +114,8 @@ fn reports_empty_global_installation() {
     let report = json_report(
         Command::new(env!("CARGO_BIN_EXE_ccu"))
             .env("HOME", home.path())
+            .env("CARGO_HOME", home.path().join(".cargo"))
+            .env_remove("CARGO_INSTALL_ROOT")
             .arg("--global"),
     );
 

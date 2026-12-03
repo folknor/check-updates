@@ -6,7 +6,7 @@ use check_updates_core::global::{CommandLine, Verdict};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 
@@ -15,7 +15,7 @@ use std::str::FromStr;
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum Origin {
     Uv,
-    Pipx,
+    Pipx { environment: String },
     PipUser { python_version: String },
 }
 
@@ -23,7 +23,7 @@ impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Origin::Uv => write!(f, "uv"),
-            Origin::Pipx => write!(f, "pipx"),
+            Origin::Pipx { .. } => write!(f, "pipx"),
             Origin::PipUser { .. } => write!(f, "pip"),
         }
     }
@@ -180,18 +180,15 @@ impl GlobalPackageDiscovery {
         // Try `pipx list --json` for structured output
         let probe = match Command::new("pipx").args(["list", "--json"]).output() {
             Ok(output) if output.status.success() => {
-                return match self.parse_pipx_json(&String::from_utf8_lossy(&output.stdout)) {
-                    Ok(packages) => vec![SourceOutcome::Found(packages)],
-                    Err(e) => vec![SourceOutcome::Failed(format!(
-                        "pipx list --json: unparseable ({e})"
-                    ))],
-                };
+                match self.parse_pipx_json(&String::from_utf8_lossy(&output.stdout)) {
+                    Ok(packages) => return vec![SourceOutcome::Found(packages)],
+                    Err(e) => SourceOutcome::Failed(format!("pipx list --json: unparseable ({e})")),
+                }
             }
             Ok(output) => failed_exit("pipx list --json", &output),
             Err(e) => classify_spawn_error("pipx list --json", &e),
         };
 
-        // Fall back to scanning ~/.local/pipx/venvs/
         let fallback = match self.discover_pipx_from_directory() {
             Ok(packages) => SourceOutcome::Found(packages),
             Err(e) => SourceOutcome::Failed(format!("pipx venv scan: {e}")),
@@ -203,50 +200,92 @@ impl GlobalPackageDiscovery {
     /// Parse pipx list --json output
     fn parse_pipx_json(&self, json_str: &str) -> Result<Vec<GlobalPackage>> {
         let data: serde_json::Value = serde_json::from_str(json_str)?;
-        let mut packages = Vec::new();
-
-        if let Some(venvs) = data.get("venvs").and_then(|v| v.as_object()) {
-            for (name, venv_data) in venvs {
-                let installed_version = venv_data
-                    .pointer("/metadata/main_package/package_version")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|version| Version::from_str(version).ok());
-                packages.push(GlobalPackage {
-                    name: name.clone(),
-                    installed_version,
-                    origin: Origin::Pipx,
-                });
-            }
-        }
-
-        Ok(packages)
+        let venvs = data
+            .get("venvs")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| anyhow::anyhow!("missing venvs object"))?;
+        Ok(venvs
+            .iter()
+            .map(|(environment, venv)| {
+                let main_package = &venv["metadata"]["main_package"];
+                GlobalPackage {
+                    name: pipx_distribution(main_package)
+                        .unwrap_or(environment)
+                        .to_string(),
+                    installed_version: pipx_recorded_version(main_package),
+                    origin: Origin::Pipx {
+                        environment: environment.clone(),
+                    },
+                }
+            })
+            .collect())
     }
 
-    /// Fall back: scan ~/.local/pipx/venvs/ directory
     fn discover_pipx_from_directory(&self) -> Result<Vec<GlobalPackage>> {
-        let pipx_dir = dirs::home_dir()
-            .map(|h| h.join(".local/pipx/venvs"))
-            .filter(|p| p.exists());
-
-        let Some(pipx_dir) = pipx_dir else {
+        let pipx_home = std::env::var_os("PIPX_HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .map(|path| {
+                if let Ok(relative) = path.strip_prefix("~")
+                    && let Some(home) = dirs::home_dir()
+                {
+                    return home.join(relative);
+                }
+                path
+            })
+            // pipx retains an existing legacy home before using the data directory.
+            .or_else(|| {
+                let home = dirs::home_dir()?;
+                [home.join(".local/pipx"), home.join("pipx")]
+                    .into_iter()
+                    .take(if cfg!(windows) { 2 } else { 1 })
+                    .find(|path| path.exists())
+            })
+            .or_else(|| {
+                if cfg!(windows) {
+                    dirs::data_local_dir().map(|data| data.join("pipx/pipx"))
+                } else {
+                    dirs::data_dir().map(|data| data.join("pipx"))
+                }
+            });
+        let Some(pipx_home) = pipx_home else {
             return Ok(Vec::new());
         };
 
+        self.scan_pipx_venvs(&pipx_home.join("venvs"))
+    }
+
+    fn scan_pipx_venvs(&self, venvs: &Path) -> Result<Vec<GlobalPackage>> {
+        let entries = match fs::read_dir(venvs) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
         let mut packages = Vec::new();
 
-        for entry in fs::read_dir(&pipx_dir)? {
+        for entry in entries {
             let entry = entry?;
-            if entry.path().is_dir() {
-                let name = entry.file_name().to_string_lossy().to_string();
-
-                // Try to get version from the package's metadata
-                if let Some(version) = self.get_pipx_package_version(&entry.path(), &name) {
-                    packages.push(GlobalPackage {
-                        name,
-                        installed_version: version,
-                        origin: Origin::Pipx,
-                    });
-                }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let environment = entry.file_name().to_string_lossy().into_owned();
+            let metadata: serde_json::Value = fs::read(path.join("pipx_metadata.json"))
+                .ok()
+                .and_then(|data| serde_json::from_slice(&data).ok())
+                .unwrap_or_default();
+            let main_package = &metadata["main_package"];
+            let distribution = pipx_distribution(main_package);
+            let name = distribution.unwrap_or(&environment);
+            let installed = self
+                .get_pipx_package_version(&path, name)
+                .or_else(|| distribution.map(|_| pipx_recorded_version(main_package)));
+            if let Some(installed_version) = installed {
+                packages.push(GlobalPackage {
+                    name: name.to_string(),
+                    installed_version,
+                    origin: Origin::Pipx { environment },
+                });
             }
         }
 
@@ -423,6 +462,18 @@ fn get_pip_user_path(python_version: &str) -> String {
         .unwrap_or_else(|| format!("~/.local/lib/python{python_version}"))
 }
 
+fn pipx_distribution(main_package: &serde_json::Value) -> Option<&str> {
+    main_package["package"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+}
+
+fn pipx_recorded_version(main_package: &serde_json::Value) -> Option<Version> {
+    main_package["package_version"]
+        .as_str()
+        .and_then(|version| Version::from_str(version).ok())
+}
+
 /// Generate upgrade commands for each source
 pub fn generate_upgrade_commands(checks: &[GlobalCheck]) -> Vec<UpgradeCommand> {
     upgrade_commands(checks, is_python_available)
@@ -445,11 +496,10 @@ fn upgrade_commands(
                 "uv",
                 ["tool", "install", "--", &format!("{name}=={target}")],
             ))),
-            // pipx upgrade takes a venv name and reuses its recorded requirement.
-            // A pinned reinstall needs the distribution and original install options,
-            // which discovery does not retain.
-            Origin::Pipx => commands.push(UpgradeCommand::Comment(format!(
-                "For pipx environment {name}, reinstall its package at {target} using the original install options."
+            // The directory fallback can find environments even when pipx
+            // cannot run, so give manual advice for the specific environment.
+            Origin::Pipx { environment } => commands.push(UpgradeCommand::Comment(format!(
+                "For pipx environment {environment}, reinstall its package at {target} using the original install options."
             ))),
             Origin::PipUser { python_version } => by_python
                 .entry(python_version)
@@ -528,13 +578,15 @@ ty v0.0.5
                 "black": {
                     "metadata": {
                         "main_package": {
+                            "package": "black",
                             "package_version": "24.10.0"
                         }
                     }
                 },
-                "ruff": {
+                "ruff-preview": {
                     "metadata": {
                         "main_package": {
+                            "package": "ruff",
                             "package_version": "0.14.9"
                         }
                     }
@@ -548,7 +600,41 @@ ty v0.0.5
             black.installed_version.as_ref().unwrap().to_string(),
             "24.10.0"
         );
-        assert_eq!(black.origin, Origin::Pipx);
+        let ruff = packages.iter().find(|p| p.name == "ruff").unwrap();
+        assert_eq!(
+            ruff.origin,
+            Origin::Pipx {
+                environment: "ruff-preview".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_pipx_fallback_reads_suffixed_environment() {
+        let discovery = GlobalPackageDiscovery::new(false);
+        let home = tempfile::tempdir_in(".").unwrap();
+        let venvs = home.path().join("venvs");
+        let venv = venvs.join("ruff-preview");
+        fs::create_dir_all(&venv).unwrap();
+        fs::write(
+            venv.join("pipx_metadata.json"),
+            r#"{"main_package":{"package":"ruff","package_version":"0.14.9"}}"#,
+        )
+        .unwrap();
+
+        let packages = discovery.scan_pipx_venvs(&venvs).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "ruff");
+        assert_eq!(
+            packages[0].installed_version.as_ref().unwrap().to_string(),
+            "0.14.9"
+        );
+        assert_eq!(
+            packages[0].origin,
+            Origin::Pipx {
+                environment: "ruff-preview".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -638,7 +724,13 @@ ty v0.0.5
     #[test]
     fn test_global_source_display() {
         assert_eq!(Origin::Uv.to_string(), "uv");
-        assert_eq!(Origin::Pipx.to_string(), "pipx");
+        assert_eq!(
+            Origin::Pipx {
+                environment: "ruff-preview".to_string(),
+            }
+            .to_string(),
+            "pipx"
+        );
         assert_eq!(
             Origin::PipUser {
                 python_version: "3.11".to_string()
@@ -669,7 +761,9 @@ ty v0.0.5
                 package: GlobalPackage {
                     name: "black".to_string(),
                     installed_version: Some(Version::from_str("24.1.0").unwrap()),
-                    origin: Origin::Pipx,
+                    origin: Origin::Pipx {
+                        environment: "black-preview".to_string(),
+                    },
                 },
                 verdict: test_verdict("24.1.0", "24.10.0"),
             },
@@ -711,7 +805,7 @@ ty v0.0.5
         );
         assert!(matches!(
             &commands[1],
-            UpgradeCommand::Comment(message) if message.contains("black") && message.contains("24.10.0")
+            UpgradeCommand::Comment(message) if message.contains("black-preview") && message.contains("24.10.0")
         ));
         assert_eq!(
             commands[2].to_string(),

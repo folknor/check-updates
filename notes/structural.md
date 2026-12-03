@@ -55,6 +55,9 @@ conda `pip:` list, manifests wants a span-aware YAML reader; write-back says it 
 
 Version-model proposes a typed location per tool in place of a byte span.
 
+Also: a Python requirement whose version specifier starts on a later physical line than its name can miss at write time, and
+npm silently skips a declaration whose structural lookup fails at write time. Both go away with parse-time spans.
+
 Reported by: version-model, manifests, write-back, orchestration.
 
 ## STR-002 - Give each ecosystem its own version and requirement types
@@ -296,15 +299,14 @@ Reported by: installed, manifests, registries, global, orchestration.
 
 ## STR-033 - Delete dead code and files
 
-- **Core:** `Dependency::original_line` (no production reads), `PackageInfo::latest_stable` and `VersionSpec::version_string` (test-only reads).
-- **Test-only callers kept for pending work:** ccu `lockfile_path` (wanted by CON-006); `wiremock` in pcu (wanted by STR-032). Delete if those land without them.
-- **Files:** `examples/environment.yml` is referenced by nothing.
-- **Fetch:** every registry client passes `None` for `latest_tag` to `core/src/fetch.rs`, so the parameter and its tag parsing and selection can go.
+- **Core:** `PackageInfo::latest_stable`, `VersionSpec::version_string` and `VersionSpec::is_rewritable` have only test readers.
+- **Test-only callers kept for pending work:** ccu `lockfile_path` (wanted by CON-006). Delete if that lands without it.
 
 Reported by: installed, version-model, manifests, registries, write-back, global, orchestration.
 
-## STR-034 - ccu's detector parses each manifest twice
+## STR-034 - ccu's detector and dependency parser parse each manifest separately
 
-`ccu/src/detector.rs` offers `detect_with_workspace_root()`, which shares one parse between discovery and workspace-root selection, but `ccu/src/main.rs` still calls `detect()` and `workspace_root()` separately: use `let (detected_files, workspace_root) = detector.detect_with_workspace_root()?;` and drop the later binding. The dependency parser also loads its own snapshot of the same files. The ccu README still calls discovery "auto-discovery" without the path-dependency rule Cargo uses, which the detector now follows.
+Discovery and workspace-root selection now share one parse, but the dependency parser in `ccu/src/parsers/cargo_toml.rs`
+loads its own snapshot of the same manifests. Sharing it needs changes to the detector and the parser together.
 
 Reported by: a wave fixer, while consolidating `[workspace.dependencies]` parsing.

@@ -27,7 +27,8 @@ pub struct Dependency {
     /// It is never a fabricated `1` or an out-of-range sentinel.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_number: Option<usize>,
-    /// Original line text (for updating)
+    /// Original declaration text. Requirements parsers can retain the joined
+    /// logical line so options on continuations are available during resolution.
     #[serde(skip_serializing)]
     pub original_line: String,
     /// Local table key when it differs from `name` - i.e. a Cargo.toml
@@ -57,6 +58,38 @@ pub struct Dependency {
     /// row or a count. `None` is the default registry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+}
+
+impl Dependency {
+    /// Rewrite restrictions known from the parsed declaration itself.
+    pub fn declaration_blocker(&self) -> Option<UpdateBlocker> {
+        if self.section.is_none()
+            && self
+                .original_line
+                .split_whitespace()
+                .take_while(|token| !token.starts_with('#'))
+                .any(|token| token == "--hash" || token.starts_with("--hash="))
+        {
+            return Some(UpdateBlocker::HashPinned);
+        }
+
+        // Cargo and npm currently locate entries by manifest key and section.
+        // Their display line is optional even when the writer can find the entry.
+        if self.line_number.is_none()
+            && !matches!(
+                self.source_file.file_name().and_then(|name| name.to_str()),
+                Some("Cargo.toml" | "package.json")
+            )
+        {
+            return Some(UpdateBlocker::Unlocatable);
+        }
+
+        match &self.version_spec {
+            VersionSpec::Complex(_) => Some(UpdateBlocker::UnmodellableSpec),
+            VersionSpec::Any => Some(UpdateBlocker::UnconstrainedSpec),
+            _ => None,
+        }
+    }
 }
 
 /// Package information from a registry (generic across ecosystems)
@@ -126,6 +159,10 @@ pub enum UpdateBlocker {
     /// so there is no baseline to compute a safe rewrite from. The row still
     /// names latest; reinstalling or fixing the lock file makes it writable.
     UnknownInstalled,
+    /// The line-based writer has no proven declaration location.
+    Unlocatable,
+    /// A pip requirement carries artifact hashes for its existing version.
+    HashPinned,
 }
 
 impl UpdateBlocker {
@@ -137,6 +174,8 @@ impl UpdateBlocker {
             UpdateBlocker::UnconstrainedSpec => "[not updatable: no constraint]",
             UpdateBlocker::NoWritableTarget => "[not updatable: no target]",
             UpdateBlocker::UnknownInstalled => "[not updatable: installed unknown]",
+            UpdateBlocker::Unlocatable => "[not updatable: declaration unlocated]",
+            UpdateBlocker::HashPinned => "[not updatable: hash pinned]",
         }
     }
 
@@ -153,6 +192,12 @@ impl UpdateBlocker {
             }
             UpdateBlocker::NoWritableTarget => {
                 "the target could not be expressed in this declaration's own syntax, so the update leaves it alone"
+            }
+            UpdateBlocker::Unlocatable => {
+                "the parser could not locate the declaration for write-back"
+            }
+            UpdateBlocker::HashPinned => {
+                "the requirement has artifact hashes; regenerate the requirement and its hashes together"
             }
             UpdateBlocker::UnknownInstalled => {
                 "the installed version could not be read from the lock file, so the row is compared against latest and -u leaves it alone; reinstall to refresh the lock file"
@@ -331,7 +376,10 @@ impl DependencyCheck {
 
     /// Select the validated replacement for this update policy.
     pub fn writable_spec(&self, mode: UpdateMode) -> Option<&WritableSpec> {
-        if self.check_failed {
+        if self.check_failed
+            || matches!(self.installed, Installed::Unknown(_))
+            || self.dependency.declaration_blocker().is_some()
+        {
             return None;
         }
         match (mode, self.severity) {
@@ -360,25 +408,32 @@ impl DependencyCheck {
     /// because the declaration can express that target under `--force`.
     pub fn update_blocker(&self) -> Option<UpdateBlocker> {
         let target = self.target.as_ref()?;
-        if self.check_failed
-            || self
-                .target_spec
-                .as_ref()
-                .is_some_and(|spec| spec.targets(target))
+        if self.check_failed {
+            return None;
+        }
+        let declaration_blocker = self.dependency.declaration_blocker();
+        if matches!(
+            declaration_blocker,
+            Some(UpdateBlocker::HashPinned | UpdateBlocker::Unlocatable)
+        ) {
+            return declaration_blocker;
+        }
+        if matches!(self.installed, Installed::Unknown(_)) {
+            return Some(UpdateBlocker::UnknownInstalled);
+        }
+        if declaration_blocker.is_some() {
+            return declaration_blocker;
+        }
+
+        if self
+            .target_spec
+            .as_ref()
+            .is_some_and(|spec| spec.targets(target))
             || (target.original == self.latest.original && self.will_update(UpdateMode::Latest))
         {
             return None;
         }
-
-        if matches!(self.installed, Installed::Unknown(_)) {
-            return Some(UpdateBlocker::UnknownInstalled);
-        }
-
-        Some(match &self.dependency.version_spec {
-            VersionSpec::Complex(_) => UpdateBlocker::UnmodellableSpec,
-            VersionSpec::Any => UpdateBlocker::UnconstrainedSpec,
-            _ => UpdateBlocker::NoWritableTarget,
-        })
+        Some(UpdateBlocker::NoWritableTarget)
     }
 
     /// Whether the displayed target has no rewrite blocker.
@@ -560,6 +615,8 @@ mod tests {
             UpdateBlocker::UnconstrainedSpec,
             UpdateBlocker::NoWritableTarget,
             UpdateBlocker::UnknownInstalled,
+            UpdateBlocker::Unlocatable,
+            UpdateBlocker::HashPinned,
         ];
 
         for (i, a) in all.iter().enumerate() {

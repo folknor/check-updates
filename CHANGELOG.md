@@ -22,6 +22,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `ccu -g` checks GitHub installs against their recorded branch, tag or revision and preserves that selector in reinstall commands.
+- `ccu -g` finds path installs in workspace members and percent-encoded paths, and fetches once per worktree.
+- `ccu -g` honors `CARGO_INSTALL_ROOT`, `install.root` and `CARGO_HOME`, and reports unreadable install tracking files.
+- `pcu -g` looks up pipx packages by distribution name for suffixed environments and checks the configured or default pipx home when listing fails.
+- `pcu -g` skips the uv-managed Python check when uv is absent and still reports failures from uv.
+- `ncu` reports installed versions as unknown when an unreadable workspace root `package.json` prevents it from checking for overrides before using declared floors or a Yarn lock. Unreadable `.npmrc` files also prevent npm or pnpm lock selection.
+- `pcu` reports hash-pinned requirements as blocked and leaves their versions and hashes intact, including with `-uf`.
+- `pcu` reports declarations with no known write location as blocked before attempting any edits.
+- The `pcu` Conda library updater preserves single-equals prefix spelling such as `numpy=1.24`.
+- `ccu` reports when a dependency key has no writable version value at write-back time.
+- `pcu` preserves Conda MatchSpec spelling in unchecked rows when it can locate the declaration and shows the package name alone when it cannot.
+- `ncu -g` exits with an error when npm discovery fails fatally.
+- `ncu` reports peer dependency versions as unknown when no lock file governs them.
+- `ncu` uses a neutral npm lookup-failure heading for unauthenticated 404s and unpublished packages.
+- `ccu -g --json` includes failed GitHub and local path checks in the top-level `errors` array.
 - `ncu` treats peer declarations as consumer constraints when reading locks, so a separate dev install cannot make the peer range look stale.
 - `ncu` reads registry aliases and peer suffixes in older pnpm lock files.
 - `ncu` reports malformed npm and Bun lock records and unsupported lock format versions as unreadable.
@@ -30,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Project updates report a blocker when a replacement would exclude its target, including prereleases. With `-uf`, project JSON reports the forced target and its blocker when one applies.
 - `ccu` strips build metadata from individual version literals when writing a requirement, preserving the rest of the constraint.
 - `ccu` treats sparse index responses 410 and 451 as absent crate entries.
+- `ccu` reports HTTP 403 from a sparse registry as a forbidden request without assuming authentication is required.
 - `ncu` reports unpublished npm packages and describes 404s as responses to unauthenticated lookups.
 - `ncu` excludes deprecated npm releases from update targets.
 - `ncu` selects update targets from published npm releases regardless of the `latest` dist-tag.

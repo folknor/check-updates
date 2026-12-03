@@ -161,7 +161,7 @@ impl NpmClient {
                 published_at: data.time.get(version).and_then(Value::as_str),
             });
         // Only eligible entries in the versions map can supply update targets.
-        package_info(name, data.name, releases, None, self.include_prerelease)
+        package_info(name, data.name, releases, self.include_prerelease)
     }
 
     /// Get multiple packages concurrently with progress callback and rate limiting

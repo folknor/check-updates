@@ -319,10 +319,14 @@ impl UvPythonDiscovery {
 
     /// Discover installed uv Python versions and check for updates
     ///
-    /// Errors are [`UvPythonError`] values: a missing or broken `uv` is no
-    /// longer reported as "no Pythons found".
+    /// A missing `uv` contributes no checks. A failed command or a listing
+    /// without download rows remains an error.
     pub async fn discover_and_check(&self) -> Result<Vec<UvPythonCheck>> {
-        let stdout = uv_python_list()?;
+        let stdout = match uv_python_list() {
+            Ok(stdout) => stdout,
+            Err(UvPythonError::NotInstalled) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
         let all_versions = self.parse_uv_python_list(stdout);
         Ok(self.checks_from_versions(all_versions)?)
     }

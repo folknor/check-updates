@@ -63,9 +63,11 @@ $ ccu -g --json | jq '.checks[] | {name: .package.name, source: .package.source,
 
 `package` carries `name`, `installed_version`, `source` (`registry` / `git` / `path`), `binaries`, `git_url`, `git_hash` and `local_path`. The check itself carries `latest_version`, `latest_hash`, `commits_behind`, `has_dirty_changes`, `has_update`, `check_failed` and `severity`. `check_failed: true` means `has_update: false` is "unknown", not "up to date".
 
+In global mode, `errors[]` also includes GitHub lookup failures with their fetch error kinds and failed local path checks with kind `git_check_failed`. Each entry gives the package and the failure reason in `message`.
+
 ## Supported files
 
-- `Cargo.toml` (root + workspace members, glob patterns, auto-discovery)
+- `Cargo.toml` (root and workspace members). Discovery expands `workspace.members` globs and follows path dependencies recursively. Path dependencies inside the workspace directory become members automatically, and those outside can join by pointing `package.workspace` at the root. Workspace exclusions apply, with explicit member paths taking precedence.
 - `Cargo.lock` (for installed version resolution)
 
 ## Related

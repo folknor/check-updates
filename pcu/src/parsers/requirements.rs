@@ -97,13 +97,13 @@ impl RequirementsParser {
             // `--hash=sha256:...` arrives as a continuation of the requirement
             // itself once physical lines are joined; strip it before parsing so
             // it is not mistaken for trailing garbage.
-            let body = strip_hashes(body);
-            let body = body.trim();
-            if body.is_empty() {
+            let requirement = strip_hashes(body);
+            let requirement = requirement.trim();
+            if requirement.is_empty() {
                 continue;
             }
 
-            let Some(req) = pep508::parse(body) else {
+            let Some(req) = pep508::parse(requirement) else {
                 continue;
             };
 
@@ -129,7 +129,8 @@ impl RequirementsParser {
                 // updater will not find it here and declines to write, which is
                 // the correct outcome for a line-based rewriter.
                 line_number: Some(logical.line_number),
-                original_line: logical.raw.clone(),
+                // Retain per-requirement options for rewrite eligibility.
+                original_line: body.to_string(),
                 manifest_key: None,
                 registry: None,
                 // requirements.txt is a flat list; there is no section to scope to.
@@ -335,6 +336,23 @@ mod tests {
         assert_eq!(deps[0].name, "requests");
         assert_eq!(deps[0].line_number, Some(1));
         assert!(matches!(deps[0].version_spec, VersionSpec::Pinned(_)));
+    }
+
+    #[test]
+    fn only_requirement_hash_options_block_rewrites() {
+        use check_updates_core::types::UpdateBlocker;
+
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "requests==2.28.0 --hash=sha256:abc").unwrap();
+        writeln!(file, "numpy==1.24.0 # --hash=sha256:def").unwrap();
+        let deps = RequirementsParser::new().parse(file.path()).unwrap();
+
+        assert_eq!(deps.len(), 2);
+        assert_eq!(
+            deps[0].declaration_blocker(),
+            Some(UpdateBlocker::HashPinned)
+        );
+        assert_eq!(deps[1].declaration_blocker(), None);
     }
 
     /// `#egg=` fragments used to be truncated by a first-`#` cut.

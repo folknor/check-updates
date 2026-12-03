@@ -105,6 +105,15 @@ fn unchecked_conda_message(dep: &Dependency) -> String {
     )
 }
 
+fn unchecked_conda_label(dep: &Dependency) -> String {
+    // The parser records the YAML list item when it can locate it. Decode
+    // the scalar to keep the MatchSpec spelling without YAML quotes or comments.
+    // Without a source line, the parsed spec cannot recover the original syntax.
+    serde_yaml::from_str::<[String; 1]>(&dep.original_line)
+        .ok()
+        .map_or_else(|| dep.name.clone(), |[spec]| spec)
+}
+
 /// Report parsed dependencies that were deliberately not resolved.
 ///
 /// Principle 3: a row that cannot be checked is still shown, with a reason.
@@ -123,10 +132,7 @@ fn print_unchecked(unchecked: &[&Dependency]) {
         .dimmed()
     );
     for dep in unchecked {
-        println!(
-            "  {}",
-            format!("{} {}", dep.name, dep.version_spec).dimmed()
-        );
+        println!("  {}", unchecked_conda_label(dep).dimmed());
     }
     println!();
 }
@@ -514,6 +520,10 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     let mut all_dependencies = Vec::new();
 
+    // RequirementsParser keeps include roles inside each parse. Its public
+    // result omits constraints, so it cannot distinguish a constraint-only
+    // file from one also reached through an explicit requirement include.
+    // Root selection needs the explicit include roles from the parser.
     for detected in &detected_files {
         let deps = if requirements_parser.can_parse(&detected.path) {
             requirements_parser.parse(&detected.path)?
@@ -884,12 +894,37 @@ mod tests {
             check_failed: false,
         };
         check.dependency.version_spec = VersionSpec::Pinned(Version::new(2, 28, 0));
+        check.dependency.line_number = Some(1);
+        check.dependency.original_line = "requests==2.28.0".to_string();
 
         let forced = retarget_forced(&check);
         assert_eq!(forced.target, Some(Version::new(3, 0, 0)));
         assert_eq!(forced.severity, Some(UpdateSeverity::Major));
         assert!(!forced.has_newer_available());
         assert!(forced.will_update(UpdateMode::Latest));
+    }
+
+    #[test]
+    fn unchecked_conda_labels_preserve_located_match_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment.yml");
+        std::fs::write(
+            &path,
+            "dependencies:\n  - numpy=1.24\n  - 'conda-forge::scipy=1.11=py311_0' # build\n",
+        )
+        .unwrap();
+        let dependencies = CondaParser::new().parse(&path).unwrap();
+        let labels: Vec<_> = dependencies.iter().map(unchecked_conda_label).collect();
+        assert_eq!(labels, ["numpy=1.24", "conda-forge::scipy=1.11=py311_0"]);
+    }
+
+    #[test]
+    fn unchecked_conda_label_uses_package_name_without_a_source_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment.yml");
+        std::fs::write(&path, "dependencies: [numpy=1.24]\n").unwrap();
+        let dependencies = CondaParser::new().parse(&path).unwrap();
+        assert_eq!(unchecked_conda_label(&dependencies[0]), "numpy");
     }
 
     #[test]

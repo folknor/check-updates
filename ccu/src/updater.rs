@@ -10,8 +10,7 @@ use toml_edit::{DocumentMut, Item, Value};
 /// The dependency-bearing tables that can live under `[target.<key>]`.
 const TARGET_KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
-/// A dependency the updater was asked to rewrite but could not locate in the
-/// manifest - a stale or wrong recorded `section`, or an entry that moved.
+/// A selected update whose version field could not be found in the manifest.
 #[derive(Debug, Clone)]
 pub struct NotApplied {
     pub name: String,
@@ -168,8 +167,7 @@ impl FileUpdater {
     ) -> bool {
         if let Some(section) = section {
             if let Some(dep) = Self::resolve_section(doc, section).and_then(|t| t.get_mut(name)) {
-                self.update_dep_value(dep, new_version);
-                return true;
+                return Self::update_dep_value(dep, new_version);
             }
             return false;
         }
@@ -183,8 +181,7 @@ impl FileUpdater {
             if let Some(deps) = doc.get_mut(section)
                 && let Some(dep) = deps.get_mut(name)
             {
-                self.update_dep_value(dep, new_version);
-                applied = true;
+                applied |= Self::update_dep_value(dep, new_version);
             }
         }
 
@@ -193,8 +190,7 @@ impl FileUpdater {
             && let Some(deps) = workspace.get_mut("dependencies")
             && let Some(dep) = deps.get_mut(name)
         {
-            self.update_dep_value(dep, new_version);
-            applied = true;
+            applied |= Self::update_dep_value(dep, new_version);
         }
 
         // Try target.*.{dependencies,dev-dependencies,build-dependencies}
@@ -206,8 +202,7 @@ impl FileUpdater {
                     if let Some(deps) = target_value.get_mut(kind)
                         && let Some(dep) = deps.get_mut(name)
                     {
-                        self.update_dep_value(dep, new_version);
-                        applied = true;
+                        applied |= Self::update_dep_value(dep, new_version);
                     }
                 }
             }
@@ -241,39 +236,29 @@ impl FileUpdater {
     }
 
     /// Update the version value in a dependency item
-    fn update_dep_value(&self, item: &mut Item, new_version: &str) {
-        match item {
-            // Simple string: serde = "1.0"
-            Item::Value(Value::String(s)) => {
-                let decor = s.decor().clone();
-                let mut new_str = toml_edit::Formatted::new(new_version.to_string());
-                *new_str.decor_mut() = decor;
-                *s = new_str;
-            }
-            // Inline table: serde = { version = "1.0", ... }
+    fn update_dep_value(item: &mut Item, new_version: &str) -> bool {
+        // The parsed declaration may have changed since resolution. A key
+        // in the expected section can now have a non-version value.
+        let version = match item {
+            Item::Value(Value::String(version)) => version,
             Item::Value(Value::InlineTable(table)) => {
-                if let Some(version) = table.get_mut("version")
-                    && let Value::String(s) = version
-                {
-                    let decor = s.decor().clone();
-                    let mut new_str = toml_edit::Formatted::new(new_version.to_string());
-                    *new_str.decor_mut() = decor;
-                    *s = new_str;
-                }
+                let Some(Value::String(version)) = table.get_mut("version") else {
+                    return false;
+                };
+                version
             }
-            // Full table: [dependencies.serde] version = "1.0"
             Item::Table(table) => {
-                if let Some(version_item) = table.get_mut("version")
-                    && let Item::Value(Value::String(s)) = version_item
-                {
-                    let decor = s.decor().clone();
-                    let mut new_str = toml_edit::Formatted::new(new_version.to_string());
-                    *new_str.decor_mut() = decor;
-                    *s = new_str;
-                }
+                let Some(Item::Value(Value::String(version))) = table.get_mut("version") else {
+                    return false;
+                };
+                version
             }
-            _ => {}
-        }
+            _ => return false,
+        };
+        let mut replacement = toml_edit::Formatted::new(new_version.to_string());
+        *replacement.decor_mut() = version.decor().clone();
+        *version = replacement;
+        true
     }
 }
 
@@ -288,19 +273,19 @@ impl Default for FileUpdater {
 pub struct UpdateResult {
     /// Files whose bytes actually changed
     pub modified_files: HashSet<PathBuf>,
-    /// Updates that were selected for writing but never found in the manifest
+    /// Selected updates whose version fields could not be found
     pub not_applied: Vec<NotApplied>,
 }
 
 impl UpdateResult {
-    /// Warn about selected updates that the manifest lookup never found. These
+    /// Warn about selected updates whose version fields were missing. These
     /// were displayed as updates, so staying silent would report a write that
     /// did not happen.
     pub fn print_not_applied(&self) {
         for miss in &self.not_applied {
             let section = miss.section.as_deref().unwrap_or("<unknown section>");
             eprintln!(
-                "warning: {} was not found in [{}] of {} - not updated",
+                "warning: no writable version for {} in [{}] of {} - not updated",
                 miss.name,
                 section,
                 miss.file.display()
@@ -358,6 +343,20 @@ mod tests {
             latest_released_at: None,
             check_failed: false,
         }
+    }
+
+    #[test]
+    fn dependency_key_without_a_version_is_not_reported_as_rewritten() -> Result<()> {
+        let mut doc: DocumentMut = "[dependencies]\nserde = { path = 'serde' }\n".parse()?;
+        let before = doc.to_string();
+        assert!(!FileUpdater::new().update_dependency(
+            &mut doc,
+            "serde",
+            "1.0.0",
+            Some("dependencies"),
+        ));
+        assert_eq!(doc.to_string(), before);
+        Ok(())
     }
 
     #[test]

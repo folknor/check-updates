@@ -10,8 +10,8 @@ use ccu::cli::Args;
 use ccu::cratesio::{CratesIoClient, FetchError};
 use ccu::detector::ProjectDetector;
 use ccu::global::{
-    GlobalCheck, GlobalPackageDiscovery, Origin, check_git_updates, check_path_updates,
-    generate_upgrade_commands,
+    GlobalCheck, GlobalPackageDiscovery, Origin, check_git_updates_with_failures,
+    check_path_updates, generate_upgrade_commands,
 };
 use ccu::output::GlobalTableRenderer;
 use ccu::parsers::cargo_toml::ManifestRedirection;
@@ -31,7 +31,7 @@ use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "ccu";
 
-/// One JSON object per failed registry lookup. `kind` is the stable tag from
+/// One JSON object per failed fetch. `kind` is the stable tag from
 /// `FetchErrorKind::as_str`, so a consumer can tell `not_found` from
 /// `rate_limited` without parsing `message`.
 fn errors_to_json(failures: &[FetchError]) -> Vec<serde_json::Value> {
@@ -375,13 +375,30 @@ fn emit_json_project(
     Ok(())
 }
 
+fn global_errors_to_json(checks: &[GlobalCheck], errors: &[FetchError]) -> Vec<serde_json::Value> {
+    let mut errors = errors_to_json(errors);
+    errors.extend(checks.iter().filter_map(|check| {
+        let (Origin::Path { .. }, Verdict::Unknown { reason, .. }) =
+            (&check.package.origin, &check.verdict)
+        else {
+            return None;
+        };
+        Some(serde_json::json!({
+            "package": check.package.name,
+            "kind": "git_check_failed",
+            "message": reason,
+        }))
+    }));
+    errors
+}
+
 fn emit_json_global(checks: &[GlobalCheck], errors: &[FetchError]) -> Result<()> {
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "mode": "global",
         "checks": checks,
-        "errors": errors_to_json(errors),
+        "errors": global_errors_to_json(checks, errors),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -448,7 +465,7 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     let registry_done_git = Arc::clone(&registry_done);
     let git_done_git = Arc::clone(&git_done);
 
-    let (path_statuses, cratesio_result, git_statuses) = tokio::join!(
+    let (path_statuses, cratesio_result, (git_statuses, git_failures)) = tokio::join!(
         check_path_updates(&packages),
         cratesio_client.get_packages(&registry_names, move |current, _total| {
             registry_done_reg.store(current, Ordering::Relaxed);
@@ -456,7 +473,7 @@ async fn run_global_mode(args: &Args) -> Result<()> {
             let pb = pb_for_registry.lock().expect("lock poisoned");
             pb.set_position(total as u64);
         }),
-        check_git_updates(&packages, move |current| {
+        check_git_updates_with_failures(&packages, move |current| {
             git_done_git.store(current, Ordering::Relaxed);
             let total = current + registry_done_git.load(Ordering::Relaxed);
             let pb = pb_for_git.lock().expect("lock poisoned");
@@ -468,7 +485,8 @@ async fn run_global_mode(args: &Args) -> Result<()> {
 
     let cratesio_result = cratesio_result?;
     let package_infos = cratesio_result.packages;
-    let fetch_failures = cratesio_result.failures;
+    let mut fetch_failures = cratesio_result.failures;
+    fetch_failures.extend(git_failures);
 
     let checks: Vec<GlobalCheck> = packages
         .into_iter()
@@ -536,7 +554,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     // 1. Detect Cargo.toml
     let detector = ProjectDetector::new(project_path.clone());
-    let detected_files = detector.detect()?;
+    let (detected_files, workspace_root) = detector.detect_with_workspace_root()?;
 
     if detected_files.is_empty() {
         if args.json {
@@ -555,7 +573,6 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // workspace root, not from the directory we were pointed at, so running against a
     // member crate must still read the root manifest - otherwise every
     // `.workspace = true` dependency silently drops out.
-    let workspace_root = detector.workspace_root();
     let root_cargo_toml = workspace_root.join("Cargo.toml");
     cargo_toml_parser.load_workspace_deps(&root_cargo_toml)?;
 
@@ -863,11 +880,61 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RequirementSyntax, UpdateMode, dedupe_declarations, retarget_forced};
+    use super::{
+        FetchError, GlobalCheck, Origin, RequirementSyntax, UpdateMode, Verdict,
+        dedupe_declarations, global_errors_to_json, retarget_forced,
+    };
+    use ccu::cratesio::FetchErrorKind;
+    use ccu::global::GlobalPackage;
     use check_updates_core::{
         Dependency, DependencyCheck, Installed, UpdateSeverity, Version, VersionSpec,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn global_json_errors_include_fetch_failures_and_unknown_path_checks() {
+        let path_check = |name: &str, verdict| GlobalCheck {
+            package: GlobalPackage {
+                name: name.to_owned(),
+                installed_version: None,
+                origin: Origin::Path {
+                    local_path: PathBuf::from(name),
+                },
+                binaries: Vec::new(),
+            },
+            verdict,
+        };
+        let checks = [
+            path_check("local", Verdict::unknown("git fetch failed")),
+            path_check(
+                "skipped",
+                Verdict::NotChecked {
+                    reason: "no upstream",
+                },
+            ),
+        ];
+        let failures = [FetchError::new(
+            "remote",
+            FetchErrorKind::Timeout,
+            "timed out",
+        )];
+
+        assert_eq!(
+            global_errors_to_json(&checks, &failures),
+            vec![
+                serde_json::json!({
+                    "package": "remote",
+                    "kind": "timeout",
+                    "message": "timed out",
+                }),
+                serde_json::json!({
+                    "package": "local",
+                    "kind": "git_check_failed",
+                    "message": "git fetch failed",
+                }),
+            ]
+        );
+    }
 
     /// One workspace-inherited declaration as the parser emits it: every
     /// inheriting member resolves to the same root manifest and the same line.

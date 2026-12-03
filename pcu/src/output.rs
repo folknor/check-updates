@@ -31,7 +31,7 @@ impl GlobalTableRenderer {
         for check in checks {
             match &check.package.origin {
                 Origin::Uv => uv_checks.push(check),
-                Origin::Pipx => pipx_checks.push(check),
+                Origin::Pipx { .. } => pipx_checks.push(check),
                 Origin::PipUser { python_version } => {
                     pip_by_python
                         .entry(python_series_key(python_version))
@@ -76,7 +76,13 @@ impl GlobalTableRenderer {
         render_global_versions(
             header,
             checks.iter().copied(),
-            |package| (&package.name, package.installed_version.as_ref()),
+            |package| {
+                let label = match &package.origin {
+                    Origin::Pipx { environment } => environment,
+                    _ => &package.name,
+                };
+                (label, package.installed_version.as_ref())
+            },
             self.show_colors,
         );
     }

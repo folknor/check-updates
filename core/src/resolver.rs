@@ -40,7 +40,8 @@ impl DependencyResolver {
                 .cloned(),
             None => Some(latest.clone()),
         };
-        let target_spec = current.and(target.as_ref()).and_then(|target| {
+        let writable_current = current.filter(|_| dependency.declaration_blocker().is_none());
+        let target_spec = writable_current.and(target.as_ref()).and_then(|target| {
             dependency
                 .version_spec
                 .rewrite(target, UpdateMode::Patch, syntax)
@@ -50,11 +51,13 @@ impl DependencyResolver {
         let severity = Self::calculate_severity(current, target.as_ref());
 
         // Calculate force spec (to absolute latest)
-        let force_spec = current.filter(|current| &latest > *current).and_then(|_| {
-            dependency
-                .version_spec
-                .rewrite(&latest, UpdateMode::Latest, syntax)
-        });
+        let force_spec = writable_current
+            .filter(|current| &latest > *current)
+            .and_then(|_| {
+                dependency
+                    .version_spec
+                    .rewrite(&latest, UpdateMode::Latest, syntax)
+            });
 
         // Look up registry-published dates for the three versions a consumer
         // might care about. Missing entries stay as None so the JSON stays

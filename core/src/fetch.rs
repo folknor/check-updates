@@ -198,7 +198,6 @@ pub fn package_info<'a>(
     name: &str,
     response_name: String,
     releases: impl IntoIterator<Item = Release<'a>>,
-    latest_tag: Option<&str>,
     include_prerelease: bool,
 ) -> Result<PackageInfo, FetchError> {
     let mut versions: Vec<Version> = Vec::new();
@@ -237,18 +236,6 @@ pub fn package_info<'a>(
             ),
         ));
     }
-    let tagged_latest = latest_tag
-        .map(str::parse::<Version>)
-        .transpose()
-        .map_err(|error| {
-            FetchError::new(
-                name,
-                FetchErrorKind::Parse,
-                format!("Latest version for '{name}' is unproven: unreadable latest tag ({error})"),
-            )
-        })?
-        .filter(|version| include_prerelease || !version.is_prerelease());
-
     versions.sort();
     let latest_stable = versions
         .iter()
@@ -266,10 +253,6 @@ pub fn package_info<'a>(
             ),
         )
     })?;
-    let latest = match tagged_latest {
-        Some(tag) => tag.max(latest),
-        None => latest,
-    };
     Ok(PackageInfo {
         name: response_name,
         versions,
@@ -322,7 +305,7 @@ mod tests {
             version,
             published_at: None,
         });
-        let error = package_info("demo", "demo".to_string(), releases, None, false)
+        let error = package_info("demo", "demo".to_string(), releases, false)
             .expect_err("latest is unproven");
         assert_eq!(error.kind, FetchErrorKind::Parse);
         assert!(error.detail.contains("not-a-version"));

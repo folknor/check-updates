@@ -347,16 +347,29 @@ impl FileUpdater {
             return Some(format!("{new_body}{comment}"));
         }
 
-        // The CLI only passes pip entries from environment files. Library
-        // callers can pass checks for Conda pins to apply_updates directly,
-        // where the parsed `==` pin is written using the source line's `=`.
-        let conda_old_spec = old_spec.replace("==", "=");
-        let conda_new_spec = new_spec.replace("==", "=");
-        if conda_old_spec == old_spec {
+        // A single-equals Conda prefix can be spelled with or without
+        // trailing `.*`. Keep the spelling used by the source declaration.
+        let old_value = old_spec.strip_prefix("==")?;
+        let new_value = new_spec.strip_prefix("==")?;
+        let explicit_old = format!("={old_value}");
+        let explicit_new = format!("={new_value}");
+        if let Some(new_body) =
+            replace_spec_after_name(body, package_name, &explicit_old, &explicit_new)
+        {
+            return Some(format!("{new_body}{comment}"));
+        }
+
+        let implicit_old = format!("={}", old_value.strip_suffix(".*")?);
+        let implicit_new = format!("={}", new_value.strip_suffix(".*")?);
+        let spec_start = name_anchor_end(body, package_name)?;
+        let tail = body[spec_start..]
+            .trim_start()
+            .strip_prefix(&implicit_old)?;
+        // Avoid matching a shorter prefix inside another version.
+        if !matches!(tail.trim_start(), "" | "\"" | "'") {
             return None;
         }
-        let new_body =
-            replace_spec_after_name(body, package_name, &conda_old_spec, &conda_new_spec)?;
+        let new_body = replace_spec_after_name(body, package_name, &implicit_old, &implicit_new)?;
         Some(format!("{new_body}{comment}"))
     }
 }
@@ -694,6 +707,74 @@ mod tests {
     }
 
     #[test]
+    fn conda_prefix_rewrite_preserves_wildcard_spelling() {
+        let updater = FileUpdater::new();
+        for (source, expected) in [
+            ("  - numpy=1.24", "  - numpy=1.26"),
+            ("  - numpy=1.24.*", "  - numpy=1.26.*"),
+            ("  - 'numpy=1.24' # note", "  - 'numpy=1.26' # note"),
+            ("  - numpy==1.24.*", "  - numpy==1.26.*"),
+        ] {
+            assert_eq!(
+                updater
+                    .replace_in_conda(source, "numpy", "==1.24.*", "==1.26.*")
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(
+            updater
+                .replace_in_conda("  - numpy=1.240", "numpy", "==1.24.*", "==1.26.*")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn requirements_hashes_block_patch_minor_and_force() -> Result<()> {
+        use crate::parsers::{DependencyParser, RequirementsParser};
+        use check_updates_core::types::UpdateBlocker;
+        use check_updates_core::{DependencyResolver, Installed, PackageInfo, Version};
+
+        let mut file = NamedTempFile::new()?;
+        let before = concat!(
+            "requests==2.28.0 \\\n",
+            "    --hash=sha256:abc \\\n",
+            "    --hash sha256:def\n",
+        );
+        file.write_all(before.as_bytes())?;
+        let dependencies = RequirementsParser::new().parse(file.path())?;
+
+        assert_eq!(dependencies.len(), 1);
+        let current = Version::new(2, 28, 0);
+        let latest = Version::new(2, 28, 1);
+        let info = PackageInfo {
+            name: "requests".to_string(),
+            versions: vec![current.clone(), latest.clone()],
+            latest: latest.clone(),
+            latest_stable: Some(latest.clone()),
+            published_at: HashMap::new(),
+        };
+        let check = DependencyResolver::new().resolve(
+            &dependencies[0],
+            &info,
+            &Installed::Locked(current),
+            RequirementSyntax::Python,
+        );
+
+        assert_eq!(check.target.as_ref(), Some(&latest));
+        assert_eq!(check.update_blocker(), Some(UpdateBlocker::HashPinned));
+        assert!(check.target_spec.is_none());
+        assert!(check.force_spec.is_none());
+        for mode in [UpdateMode::Patch, UpdateMode::Minor, UpdateMode::Latest] {
+            assert!(!check.will_update(mode));
+            let result = FileUpdater::new().apply_updates(std::slice::from_ref(&check), mode)?;
+            assert!(result.modified_files.is_empty());
+        }
+        assert_eq!(fs::read_to_string(file.path())?, before);
+        Ok(())
+    }
+
+    #[test]
     fn test_replace_preserves_trailing_comment() {
         let updater = FileUpdater::new();
 
@@ -898,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn test_no_match_reports_no_modified_file() -> Result<()> {
+    fn test_unlocatable_declaration_is_blocked_before_write() -> Result<()> {
         use crate::parsers::Dependency;
         use check_updates_core::{Version, VersionSpec};
 
@@ -933,6 +1014,10 @@ mod tests {
             check_failed: false,
         };
 
+        assert_eq!(
+            check.update_blocker(),
+            Some(check_updates_core::types::UpdateBlocker::Unlocatable)
+        );
         let updater = FileUpdater::new();
         let result = updater.apply_updates(&[check], UpdateMode::Patch)?;
 
@@ -940,8 +1025,7 @@ mod tests {
             result.modified_files.is_empty(),
             "nothing was written, so nothing may be reported"
         );
-        assert_eq!(result.not_applied.len(), 1, "{:?}", result.not_applied);
-        assert_eq!(result.not_applied[0].name, "requests");
+        assert!(result.not_applied.is_empty());
         assert_eq!(fs::read_to_string(&temp_path)?, before);
 
         Ok(())

@@ -68,7 +68,7 @@ $ ncu -g --json | jq '.checks[] | {name: .package.name, installed: .package.inst
 - `package.json` (root + workspace members; `node_modules` is skipped when expanding workspace globs)
 - Lock files: `package-lock.json` (npm), `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`
 
-Bun's text `bun.lock` is read for installed versions and is preferred when both bun lock files are present. The older binary `bun.lockb` is detected but cannot be read: ncu warns on stderr that the installed column is the ranges' base versions rather than what is installed, and suggests `bun install --save-text-lockfile`.
+Bun's text `bun.lock` is read for installed versions and is preferred when both bun lock files are present. When the binary `bun.lockb` governs, ncu reports installed versions as unknown and suggests `bun install --save-text-lockfile` to produce a readable lock file.
 
 ## Related
 
