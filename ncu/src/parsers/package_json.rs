@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
+use check_updates_core::manifest::{ManifestSource, substring_span};
+use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{Dependency, VersionSpec};
+use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 pub struct PackageJsonParser;
@@ -20,17 +24,26 @@ impl PackageJsonParser {
         let parsed: serde_json::Value = serde_json::from_str(&content)
             .with_context(|| format!("Failed to parse JSON in {}", path.display()))?;
 
+        let source = ManifestSource::new(path, &content);
+        let offsets = declaration_offsets(&content)?;
         let mut deps = Vec::new();
         let mut unchecked = Vec::new();
 
         // Each section is parsed under its own name so that the resulting
-        // `Dependency` records which table it came from; the updater needs that
-        // to avoid writing a `dependencies` bump into `peerDependencies`.
+        // `Dependency` records which table it came from.
         for section in SECTIONS {
             match parsed.get(section) {
                 None => {}
                 Some(serde_json::Value::Object(table)) => {
-                    deps.extend(self.parse_deps(table, section, path, &content, &mut unchecked));
+                    deps.extend(Self::parse_deps(
+                        table,
+                        section,
+                        path,
+                        &content,
+                        source.as_ref(),
+                        offsets.get(section),
+                        &mut unchecked,
+                    ));
                 }
                 Some(other) => unchecked.push(Unchecked {
                     file: path.to_path_buf(),
@@ -47,11 +60,12 @@ impl PackageJsonParser {
     }
 
     fn parse_deps(
-        &self,
         deps: &serde_json::Map<String, serde_json::Value>,
         section: &str,
         source_file: &Path,
         content: &str,
+        source: Option<&ManifestSource>,
+        offsets: Option<&KeyOffsets>,
         unchecked: &mut Vec<Unchecked>,
     ) -> Vec<Dependency> {
         let mut result = Vec::new();
@@ -86,17 +100,25 @@ impl PackageJsonParser {
                 let version_spec = Self::parse_npm_version(specifier.range)
                     .unwrap_or_else(|_| VersionSpec::Complex(specifier.range.to_string()));
                 {
-                    let line_number = Self::find_line_number(content, section, key);
-                    let original_line = line_number
-                        .and_then(|n| content.lines().nth(n.saturating_sub(1)))
-                        .unwrap_or("")
-                        .to_string();
+                    let found = offsets.and_then(|keys| keys.get(key)).copied();
+                    let line_number =
+                        found.map(|(key, _)| content[..key].matches('\n').count() + 1);
+                    let location = found
+                        .and_then(|(_, start)| {
+                            let relative = substring_span(version_str, specifier.range.trim())?;
+                            let body_start = start + 1;
+                            let body = content.get(start..)?.strip_prefix('"')?;
+                            let span = encoded_range(body, version_str, relative)?;
+                            source?.locate(
+                                body_start + span.start..body_start + span.end,
+                                RequirementSyntax::Npm,
+                            )
+                        })
+                        .or_else(|| {
+                            let (key, value) = found?;
+                            source?.identify(key..value)
+                        });
 
-                    // `Dependency::name` is contractually the *upstream* name on
-                    // the registry, so an `npm:` alias reports the aliased
-                    // package and keeps the local table key in `manifest_key` -
-                    // the same split ccu uses for Cargo `package = "..."`
-                    // renames. The updater writes back under `manifest_key`.
                     let (name, manifest_key) = match specifier.upstream {
                         Some(upstream) if upstream != key.as_str() => {
                             (upstream.to_string(), Some(key.clone()))
@@ -109,7 +131,8 @@ impl PackageJsonParser {
                         version_spec,
                         source_file: source_file.to_path_buf(),
                         line_number,
-                        original_line,
+                        original_line: String::new(),
+                        location,
                         manifest_key,
                         registry: None,
                         section: Some(section.to_string()),
@@ -129,54 +152,79 @@ impl PackageJsonParser {
         // ^1.2.3, ~1.2.3, >=1.0.0, 1.2.3, etc.
         VersionSpec::parse(s).map_err(|e| anyhow::anyhow!("{e}"))
     }
+}
 
-    /// Locate the key in the same top-level object used by serde_json.
-    /// The input has already been validated, so only strings and nesting
-    /// delimiters need to be tracked to identify object keys.
-    fn find_line_number(content: &str, section: &str, package_name: &str) -> Option<usize> {
-        let mut chars = content.char_indices();
-        let mut depth = 0;
-        let mut in_section = false;
-        let mut key_offset = None;
+type KeyOffsets = HashMap<String, (usize, usize)>;
 
-        while let Some((start, ch)) = chars.next() {
-            match ch {
-                '{' | '[' => depth += 1,
-                '}' | ']' => depth -= 1,
-                '"' => {
-                    while let Some((end, ch)) = chars.next() {
-                        if ch == '"' {
-                            let tail = content[end + 1..].trim_start();
-                            if (depth == 1 || (depth == 2 && in_section))
-                                && let Some(value) = tail.strip_prefix(':')
-                            {
-                                let key =
-                                    serde_json::from_str::<String>(&content[start..=end]).ok()?;
-                                if depth == 1 {
-                                    in_section =
-                                        key == section && value.trim_start().starts_with('{');
-                                    if key == section {
-                                        // serde_json retains the last occurrence of duplicate keys.
-                                        key_offset = None;
-                                    }
-                                } else if key == package_name {
-                                    key_offset = Some(start);
-                                }
-                            }
-                            break;
-                        }
-                        if ch == '\\' {
-                            // Consume the escaped character without treating it as a delimiter.
+/// Locate keys in the same top-level objects used by serde_json. Reset a
+/// section or key on each duplicate so the offsets follow serde's last value.
+fn declaration_offsets(content: &str) -> Result<HashMap<&'static str, KeyOffsets>> {
+    let mut chars = content.char_indices();
+    let mut depth = 0;
+    let mut section = None;
+    let mut sections = HashMap::<_, KeyOffsets>::new();
+
+    while let Some((start, ch)) = chars.next() {
+        match ch {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            '"' => {
+                let end = loop {
+                    let (offset, ch) = chars.next().context("Unterminated JSON string")?;
+                    match ch {
+                        '"' => break offset,
+                        '\\' => {
                             chars.next();
                         }
+                        _ => {}
+                    }
+                };
+                if (depth == 1 || (depth == 2 && section.is_some()))
+                    && let Some(value) = content[end + 1..].trim_start().strip_prefix(':')
+                {
+                    let key = serde_json::from_str::<String>(&content[start..=end])?;
+                    let value = value.trim_start();
+                    if depth == 1 {
+                        section = SECTIONS.into_iter().find(|name| *name == key);
+                        if let Some(name) = section {
+                            sections.remove(name);
+                            if value.starts_with('{') {
+                                sections.insert(name, HashMap::new());
+                            }
+                        }
+                    } else if let Some(keys) = section.and_then(|name| sections.get_mut(name)) {
+                        keys.insert(key, (start, content.len() - value.len()));
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
-
-        key_offset.map(|offset| content[..offset].bytes().filter(|&b| b == b'\n').count() + 1)
     }
+    Ok(sections)
+}
+
+/// Map decoded string boundaries through validated JSON escapes. The decoded
+/// value came from the same key, including when the key was repeated.
+fn encoded_range(raw: &str, decoded: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let mut offset = 0;
+    let mut start = None;
+    for (index, ch) in decoded.char_indices() {
+        if index == span.start {
+            start = Some(offset);
+        }
+        if index == span.end {
+            return Some(start?..offset);
+        }
+        let tail = raw.get(offset..)?;
+        offset += if tail.starts_with("\\u") {
+            if ch.len_utf8() == 4 { 12 } else { 6 }
+        } else if tail.starts_with('\\') {
+            2
+        } else {
+            ch.len_utf8()
+        };
+    }
+    (span.end == decoded.len()).then_some(start?..offset)
 }
 
 /// Why a declaration was not checked, coarsely: what the user can do about it
@@ -682,7 +730,9 @@ mod tests {
 }"#;
 
         assert_eq!(
-            PackageJsonParser::find_line_number(content, "dependencies", "react"),
+            declaration_offsets(content).unwrap()["dependencies"]
+                .get("react")
+                .map(|(offset, _)| content[..*offset].matches('\n').count() + 1),
             Some(3)
         );
     }

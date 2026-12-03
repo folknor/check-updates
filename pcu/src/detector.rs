@@ -179,7 +179,7 @@ pub fn classify_pyproject(pyproject_path: &Path) -> anyhow::Result<PackageManage
     // suggestions, so it stays the fallback. A dedicated "unknown / PEP 621"
     // label would be more honest, but adding an enum variant means revisiting
     // every exhaustive match on `PackageManager`, including the sync-advice
-    // tables in `pcu/src/updater.rs`.
+    // tables in the CLI.
     Ok(PackageManager::Uv)
 }
 

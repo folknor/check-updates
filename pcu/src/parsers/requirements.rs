@@ -2,6 +2,9 @@ use super::pep508;
 use super::requirement_lines::{logical_lines, strip_comment, strip_hashes};
 use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
+use check_updates_core::manifest::{ManifestSource, substring_span};
+use check_updates_core::version::RequirementSyntax;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,6 +54,7 @@ impl RequirementsParser {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read requirements file: {path:?}"))?;
 
+        let source = ManifestSource::new(path, &content);
         for logical in logical_lines(&content) {
             let body = strip_comment(&logical.text).trim();
             if body.is_empty() {
@@ -97,13 +101,16 @@ impl RequirementsParser {
             // `--hash=sha256:...` arrives as a continuation of the requirement
             // itself once physical lines are joined; strip it before parsing so
             // it is not mistaken for trailing garbage.
-            let requirement = strip_hashes(body);
-            let requirement = requirement.trim();
+            let requirement = if check_updates_core::types::has_pip_hash(body) {
+                Cow::Owned(strip_hashes(body))
+            } else {
+                Cow::Borrowed(body)
+            };
             if requirement.is_empty() {
                 continue;
             }
 
-            let Some(req) = pep508::parse(requirement) else {
+            let Some(req) = pep508::parse(&requirement) else {
                 continue;
             };
 
@@ -116,6 +123,16 @@ impl RequirementsParser {
                 continue;
             }
 
+            let location = req
+                .specifier_span
+                .clone()
+                .and_then(|span| {
+                    let base = substring_span(&logical.text, &requirement)?.start;
+                    logical.source_span(base + span.start..base + span.end)
+                })
+                .and_then(|span| source.as_ref()?.locate(span, RequirementSyntax::Python))
+                .or_else(|| source.as_ref()?.identify(logical.declaration_span()?));
+
             // Two entries for the same distribution under different markers
             // (`pkg==1.0; python_version<'3.8'` and `pkg==2.0` otherwise) are
             // distinct requirements on distinct lines. Both are kept so each
@@ -124,11 +141,8 @@ impl RequirementsParser {
                 name: req.normalized_name(),
                 version_spec: req.version_spec(),
                 source_file: path.to_path_buf(),
-                // The line a logical requirement *starts* on. When a `\`
-                // continuation puts the specifier on a later physical line the
-                // updater will not find it here and declines to write, which is
-                // the correct outcome for a line-based rewriter.
                 line_number: Some(logical.line_number),
+                location,
                 // Retain per-requirement options for rewrite eligibility.
                 original_line: body.to_string(),
                 manifest_key: None,

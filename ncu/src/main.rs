@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use check_updates_core::global::Verdict;
 use check_updates_core::installed::UnknownReason;
+use check_updates_core::manifest::write_requirements;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
@@ -17,7 +18,6 @@ use ncu::global::{GlobalCheck, GlobalPackageDiscovery, generate_upgrade_commands
 use ncu::npm::{FetchError, NpmClient};
 use ncu::output::{GlobalTableRenderer, TableRenderer};
 use ncu::parsers::{LockIndex, PackageJsonParser, Request, Unchecked, UncheckedClass};
-use ncu::updater::FileUpdater;
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "ncu";
@@ -136,7 +136,7 @@ fn print_fetch_failures(failures: &[FetchError]) {
 /// right and the row was wrong. This retargets the row onto `latest` and
 /// recomputes the severity from the same pair, for display only: `force_spec`
 /// is untouched, so the forced policy selects the same replacement
-/// and `apply_updates` still sees the original checks.
+/// and write selection still uses the original checks.
 fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
     // Only rows with an available update can be retargeted.
     if !check.has_update() {
@@ -524,21 +524,10 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    // Deduplicate by declaration site, not by package name. The same package may be
-    // declared in several workspace members, or in both `dependencies` and
-    // `devDependencies` of one manifest, each with its own range. Collapsing those by
-    // name reported only the first and silently hid the rest.
-    //
-    // The local key is part of the identity: two `npm:` aliases of one
-    // package in one table are two declarations with their own lock edges.
     let mut seen = HashSet::new();
-    all_deps.retain(|d| {
-        seen.insert((
-            d.source_file.clone(),
-            d.section.clone(),
-            d.name.clone(),
-            d.manifest_key.clone(),
-        ))
+    all_deps.retain(|dep| {
+        dep.declaration_id()
+            .is_none_or(|id| seen.insert(id.clone()))
     });
 
     // Query npm registry. The registry answer is per package, so ask once per distinct
@@ -607,18 +596,26 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // would print identically.
     //
     // Under `-uf` the rows are retargeted onto `latest` first, because that is
-    // what `apply_updates` will write. The retargeting is a display copy; the
+    // what the update will write. The retargeting is a display copy; the
     // write below still goes through `checks`.
     let forced_display: Option<Vec<DependencyCheck>> = (args.update
         && update_mode == UpdateMode::Latest)
         .then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
+    let write_updates = || {
+        write_requirements(checks.iter().filter_map(|check| {
+            check
+                .dependency
+                .location
+                .as_ref()
+                .zip(check.writable_spec(update_mode))
+        }))
+    };
 
     if args.json {
         // Apply updates as a side effect if requested, then emit JSON (no human text).
         if args.update {
-            let updater = FileUpdater::new();
-            let _ = updater.apply_updates(&checks, update_mode)?;
+            write_updates()?;
         }
         emit_json_project(display_checks, &errors, &warnings, &unchecked)?;
         return Ok(());
@@ -641,18 +638,20 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         .collect();
 
     // Count policy skips and targets that have no writable replacement.
-    let skipped: HashSet<&str> = display_checks
+    let skipped: HashSet<_> = display_checks
         .iter()
         .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(update_mode))
-        .map(|c| c.dependency.name.as_str())
+        .map(|c| c.dependency.package_id())
         .collect();
     let skipped = skipped.len();
-    let blocked: HashSet<&str> = display_checks
+    let blocked: HashSet<_> = display_checks
         .iter()
         .filter(|c| !c.is_actionable())
-        .map(|c| c.dependency.name.as_str())
+        .map(|c| c.dependency.package_id())
         .collect();
     let blocked = blocked.len();
+
+    let modified = args.update.then(write_updates).transpose()?;
 
     // Render output
     let renderer = TableRenderer::new(true);
@@ -668,13 +667,16 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     }
 
     // Apply updates if requested
-    if args.update {
-        let updater = FileUpdater::new();
-        let result = updater.apply_updates(&checks, update_mode)?;
+    if let Some(modified) = modified {
         let mut commands: Vec<&str> = workspace
             .manifests
             .iter()
-            .filter(|c| result.modified_files.contains(&c.file.path))
+            .filter(|c| {
+                c.file
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|path| modified.contains_key(&path))
+            })
             .filter_map(|c| match &c.lockfile {
                 LockfileState::Found { kind, .. } => Some(kind.install_command()),
                 _ => None,
@@ -682,7 +684,15 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             .collect();
         commands.sort_unstable();
         commands.dedup();
-        result.print_summary(&commands);
+        if !modified.is_empty() {
+            println!();
+            if commands.is_empty() {
+                println!("Run your package manager's install to install updated packages");
+            } else {
+                let quoted: Vec<String> = commands.iter().map(|c| format!("`{c}`")).collect();
+                println!("Run {} to install updated packages", quoted.join(" and "));
+            }
+        }
 
         if skipped > 0 && update_mode != UpdateMode::Latest {
             println!("{skipped} update(s) skipped under the selected policy.");
@@ -722,6 +732,7 @@ mod tests {
             version_spec: VersionSpec::parse("^18.0.0").expect("valid npm range"),
             source_file: PathBuf::from("package.json"),
             line_number: None,
+            location: None,
             original_line: String::new(),
             manifest_key: None,
             section: Some("peerDependencies".to_string()),

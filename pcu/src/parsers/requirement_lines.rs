@@ -1,11 +1,33 @@
 //! Shared preprocessing for pip requirements manifests and lock files.
 
+use std::ops::Range;
+
 /// One logical requirement line: physical line-continuations (`\` at end of
 /// line) joined into a single string, tagged with the 1-indexed line number the
 /// logical line *started* on.
 pub(super) struct LogicalLine {
     pub(super) line_number: usize,
     pub(super) text: String,
+    segments: Vec<(Range<usize>, usize)>,
+}
+
+impl LogicalLine {
+    pub(super) fn declaration_span(&self) -> Option<Range<usize>> {
+        let (segment, offset) = self
+            .segments
+            .iter()
+            .find(|(segment, _)| !segment.is_empty())?;
+        Some(*offset..*offset + segment.len())
+    }
+
+    /// Map a specifier contained in one original physical line.
+    pub(super) fn source_span(&self, span: Range<usize>) -> Option<Range<usize>> {
+        let (segment, offset) = self
+            .segments
+            .iter()
+            .find(|(segment, _)| segment.start <= span.start && span.end <= segment.end)?;
+        Some(offset + (span.start - segment.start)..offset + (span.end - segment.start))
+    }
 }
 
 /// Join physical lines ending in `\` into logical lines.
@@ -14,29 +36,35 @@ pub(super) fn logical_lines(content: &str) -> Vec<LogicalLine> {
     let mut buf = String::new();
     let mut start = 0usize;
 
-    for (idx, physical) in content.lines().enumerate() {
+    let mut segments = Vec::new();
+    let mut offset = 0;
+    for (idx, physical) in content.split_inclusive('\n').enumerate() {
         if buf.is_empty() {
             start = idx + 1;
         }
 
         let trimmed = physical.trim_end();
-        if let Some(head) = trimmed.strip_suffix('\\') {
-            buf.push_str(head);
+        let head = trimmed.strip_suffix('\\');
+        let segment = head.unwrap_or(trimmed);
+        segments.push((buf.len()..buf.len() + segment.len(), offset));
+        buf.push_str(segment);
+        offset += physical.len();
+        if head.is_some() {
             buf.push(' ');
-            continue;
+        } else {
+            out.push(LogicalLine {
+                line_number: start,
+                text: std::mem::take(&mut buf),
+                segments: std::mem::take(&mut segments),
+            });
         }
-
-        buf.push_str(trimmed);
-        out.push(LogicalLine {
-            line_number: start,
-            text: std::mem::take(&mut buf),
-        });
     }
 
     if !buf.is_empty() {
         out.push(LogicalLine {
             line_number: start,
             text: buf,
+            segments,
         });
     }
 

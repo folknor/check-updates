@@ -17,13 +17,14 @@
 //! boundary.
 
 use check_updates_core::VersionSpec;
+use check_updates_core::manifest::substring_span;
+use std::ops::Range;
 
 /// A parsed PEP 508 requirement.
 ///
 /// Every field is kept verbatim as it appeared in the source. Nothing here
 /// discards information: a caller that wants only the name can ignore the rest,
-/// but a caller that needs to rewrite the source text in place (which pcu's
-/// updater does) needs the original bytes to anchor on.
+/// and manifest parsers use the specifier span for write-back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requirement {
     /// Distribution name exactly as written, before normalization.
@@ -33,6 +34,7 @@ pub struct Requirement {
     /// The full version specifier set, verbatim and including every clause:
     /// `">=2.0,<3.0"`, `"==1.2.*"`, `"~=7.0"`. Empty when unconstrained.
     pub specifier: String,
+    pub(super) specifier_span: Option<Range<usize>>,
     /// Environment marker text after `;`, without the semicolon. `None` when
     /// absent. Two entries for the same distribution with different markers are
     /// genuinely different requirements and callers must keep both.
@@ -116,12 +118,12 @@ pub fn normalize_name(name: &str) -> String {
 /// with a direct reference; this function reports it rather than inventing a
 /// package literally named `"pkg @ https://..."`.
 pub fn parse(input: &str) -> Option<Requirement> {
-    let input = input.trim();
-    if input.is_empty() || input.starts_with('#') {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
 
-    let (requirement, marker) = split_marker(input);
+    let (requirement, marker) = split_marker(trimmed);
     let requirement = requirement.trim();
     if requirement.is_empty() {
         return None;
@@ -148,6 +150,7 @@ pub fn parse(input: &str) -> Option<Requirement> {
                 name: String::new(),
                 extras: Vec::new(),
                 specifier: String::new(),
+                specifier_span: None,
                 marker,
                 url: Some(requirement.to_string()),
             });
@@ -167,6 +170,7 @@ pub fn parse(input: &str) -> Option<Requirement> {
             name: name.to_string(),
             extras,
             specifier: String::new(),
+            specifier_span: None,
             marker,
             url: Some(url.to_string()),
         });
@@ -189,6 +193,7 @@ pub fn parse(input: &str) -> Option<Requirement> {
         name: name.to_string(),
         extras,
         specifier: rest.to_string(),
+        specifier_span: substring_span(input, rest).filter(|span| !span.is_empty()),
         marker,
         url: None,
     })

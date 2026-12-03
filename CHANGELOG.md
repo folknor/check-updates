@@ -22,6 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `pcu` checks and updates each requirements declaration once when several discovered files include it.
+- `pcu` updates same-line Python dependencies independently, including when a dependency group and a package share a name.
+- `pcu` uses the exact TOML section and array position, leaving identical literals in comments and unrelated sections intact.
+- `pcu` updates spaced and parenthesized specifiers and bare Poetry pins and wildcards when it can locate their source bytes.
+- `ccu` no longer reports a removed dependency as updated or creates a table for it.
+- `ccu` preserves manifest line endings during updates.
+- `ccu` preserves version quote style during updates.
+- `ccu`, `pcu`, and `ncu` verify the parsed snapshot before replacing a manifest and reject conflicting edits.
+- Update failures identify files the tools already replaced before the failure.
+- `ncu` preserves npm alias prefixes and surrounding whitespace.
+- `ncu` updates the same occurrence of a duplicate JSON key that it checks.
 - `ccu -g` checks GitHub installs against their recorded branch, tag or revision and preserves that selector in reinstall commands.
 - `ccu -g` finds path installs in workspace members and percent-encoded paths, and fetches once per worktree.
 - `ccu -g` honors `CARGO_INSTALL_ROOT`, `install.root` and `CARGO_HOME`, and reports unreadable install tracking files.

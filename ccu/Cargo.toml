@@ -32,7 +32,7 @@ colored.workspace = true
 anyhow.workspace = true
 
 # Cargo-specific
-toml_edit = "0.25.12"
+toml_edit.workspace = true
 glob = "0.3"
 # Cargo's own requirement semantics, prereleases included, for proving a
 # lock edge belongs to a declaration.

@@ -57,23 +57,6 @@ admit its target.
 
 Reported by: version-model, write-back, orchestration.
 
-## CON-003 - Are these two the same declaration, or the same package?
-
-| Question | ccu | pcu | ncu |
-|---|---|---|---|
-| Same declaration | `dependency_identity`: a joined string of name, file and line, else section and spec | name, section and spec, within `pyproject.toml` only | file, section, name and key |
-| Same package | `crate_identity`, a joined string, and `(String, String)` for answers | name | name |
-
-They disagree; pcu has no identity across files. ccu's and ncu's updaters survive duplicates only
-because their writes are idempotent.
-
-**Owner:** an id minted by the parser. Manifests and write-back want equality of the declaration's
-location in the file, over the canonical path. Orchestration wants `DeclarationId` and
-`PackageId { registry, name }` in core. Identical edits collapse; differing edits to one location are a
-conflict.
-
-Reported by: version-model, manifests, write-back, orchestration.
-
 ## CON-006 - Which lock file governs this manifest?
 
 | Tool | Where decided | Rule |

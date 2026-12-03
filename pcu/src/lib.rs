@@ -5,7 +5,6 @@ pub mod output;
 pub mod parsers;
 pub mod pypi;
 pub mod python;
-pub mod updater;
 pub mod uv_python;
 
 // Re-export core types for convenience

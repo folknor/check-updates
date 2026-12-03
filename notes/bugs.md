@@ -31,71 +31,11 @@ run.
 
 Reported by: version-model, orchestration.
 
-## BUG-007 - `pcu -u` applies one edit twice and corrupts the version
+## BUG-011 - pcu blocks some requirements it could write
 
-`requirements-dev.txt` containing `-r requirements.txt` is the usual layout. The
-detector finds both files and `RequirementsParser::parse` starts a fresh `visited`
-set per file, so every line of `requirements.txt` becomes two dependencies with the
-same path and line. Nothing in `pcu/src/main.rs` removes the repeat.
-
-`update_file` then edits the line twice. The second pass finds the old spec with
-`starts_with`, so it matches the new text: `requests>=2` becomes `>=2.32.3`, then
-`>=2.32.3.32.3`; `==1.2.1` to `1.2.10` becomes `==1.2.100`. When the old text is not
-a prefix of the new, the file is right but the user is warned that the dependency
-"was not updated". `--json` also emits the repeats in `checks`.
-
-A file included as `-r ../proj/base.txt` has a second spelling and gets a second
-pass, so identity needs the canonical path. Stopgap: deduplicate by file, line and
-name before `apply_updates`.
-
-Reported by: manifests, write-back, orchestration.
-
-## BUG-008 - `pcu -u` anchors on the first matching name in a line
-
-`["foo>=1.5; python_version < '3.9'", "foo>=1; python_version >= '3.9'"]` on one
-line reaches the same version corruption as a repeated edit, because the name search
-always anchors on the first `foo`.
-
-A group named after its package, `redis = ["redis>=4.0"]`, is never writable: the
-anchor stops at the key.
-
-Reported by: write-back, manifests.
-
-## BUG-010 - `pcu -u` edits a different declaration from the one it checked
-
-`SourceIndex::locate_array_item` searches the whole file for the quoted literal:
-
-```toml
-[tool.uv]
-constraint-dependencies = ["urllib3==2.0.0"]
-
-[project]
-dependencies = ["urllib3==2.0.0"]
-```
-
-The constraint's line is recorded for the dependency, so `-u` bumps the constraint,
-leaves the dependency, and the project no longer resolves. A commented-out copy above
-the real entry captures the location too.
-
-`locate_key` has the same weakness. A header with a trailing comment
-(`[tool.poetry.dependencies] # runtime`) is not recognised as a header, and the lookup
-falls back to the first matching key in the whole file.
-
-Reported by: manifests, write-back.
-
-## BUG-011 - pcu cannot write requirements whose text is not in canonical form
-
-pcu searches the file for `VersionSpec::to_string()`, which is not what the user
-wrote:
-
-- Spaces: `requests >= 2.28`, `"flask>=2.0, <3.0"`.
-- Parentheses: `pkg (>=1.0)`.
-- Bare Poetry pins: `"1.24.0"` is looked up as `"==1.24.0"`. `"1.24.*"` and `"2.*"`
-  miss the same way.
-
-The row is offered, JSON says `updatable: true`, the table lists it under
-"Dependencies updated:", and nothing is written. One test pins the spaced miss as
-expected (`test_unanchored_spec_is_reported_not_silently_dropped`).
+Parsers now record byte spans, so spaced, parenthesised and bare Poetry forms are written. A PEP 508
+specifier embedded in a TOML string with escapes, or a specifier split across physical lines, is still
+blocked as `unlocatable`.
 
 Reported by: version-model, manifests, write-back, orchestration.
 
@@ -126,64 +66,26 @@ Reported by: version-model, manifests, write-back.
 
 Reported by: version-model, manifests, write-back.
 
-## BUG-015 - ccu counts a missing key as written, and can add an empty table
+## BUG-018 - A file edited between the snapshot check and the rename is overwritten
 
-In `toml_edit`, `Item::get_mut("missing")` on an existing table inserts `Item::None` and
-returns `Some`. `update_dependency` therefore returns `true` and the miss that
-`NotApplied` exists to report becomes a success. If `[workspace]` exists without
-`dependencies`, the chained lookup also creates `dependencies = {}`. `update_dep_value`
-returns nothing, so an entry with no string `version` counts as applied too. The existing
-test passes because it removes the whole table, which goes through `Table::get_mut`.
+`core/src/manifest.rs` refuses a file whose text changed since parsing, but a narrow race remains between
+its last comparison and the atomic replacement.
 
 Reported by: write-back.
 
-## BUG-016 - `ccu -u` converts a CRLF `Cargo.toml` to LF
+## BUG-019 - A multi-file write can partly succeed, and `--json` hides it
 
-`toml_edit` drops every `\r` on output. The `new_content == content` guard then always
-sees a difference, so a run that changes no version still rewrites the file and reports
-it modified. pcu and ncu preserve CRLF.
-
-Reported by: write-back.
-
-## BUG-017 - `ccu -u` changes quote style
-
-A single-quoted version is rewritten with double quotes.
-
-Reported by: write-back.
-
-## BUG-018 - ccu and ncu overwrite a requirement edited while the registry was queried
-
-Nothing ties the recorded location to the text it was taken from, so both tools replace
-whatever is there at write time. The write should be refused when the file no longer
-holds what was parsed.
-
-Reported by: write-back.
-
-## BUG-019 - A failure on a later file hides the files already written
-
-`apply_updates` uses `?` per file in all three tools. If a later file fails, the
-modified-files list is dropped and the user sees only an error; under `--json` stdout is
-empty. ncu iterates a `HashMap`, so which files were written first varies. Staging every
-temporary file before renaming any would also move most failures ahead of the first
-change.
+Preflight failures in `core/src/manifest.rs` now happen before any replacement, and a later replacement
+failure names the earlier writes in its error. But a multi-file write can still partly succeed, and under
+`--json` stdout is empty on failure.
 
 Reported by: write-back, orchestration.
 
 ## BUG-020 - Rows are listed under "Dependencies updated:" though nothing was written
 
-The table is filtered by `will_update`, a prediction. Beyond the text-matching misses and
-phantom updates above, it is wrong when:
-
-- ncu: `~=1.2.3` passes the parser's range filter, `will_update` says yes, and
-  `to_npm_string` refuses. `UpdateBlocker::NoWritableTarget`, which exists for this, is not
-  raised.
-- pcu: `line_number` is `None`, so the updater is certain to refuse, but `update_blocker`
-  looks only at the spec.
-- `==1.24.*` moving from 1.24.0 to 1.24.4 yields the identical spec. A resolver test
-  asserts `true` here.
-
-pcu and ncu print the table before writing. ccu writes first, with a comment saying why
-order matters, but still prints the plan.
+The table is filtered by `will_update`, a prediction. A planned write that yields byte-identical text
+(for example `==1.24.*` moving from 1.24.0 to 1.24.4) is still listed as updated. pcu and ncu print the
+table before writing; ccu writes first but still prints the plan.
 
 Reported by: version-model, write-back, orchestration.
 
@@ -227,19 +129,6 @@ Reported by: write-back.
 consumer of the package.
 
 Reported by: version-model.
-
-## BUG-027 - ncu overwrites an alias that has a leading space
-
-`classify_specifier` trims the value and the updater's `replace_spec` does not, so it misses
-the `npm:` prefix and overwrites the alias.
-
-Reported by: write-back.
-
-## BUG-028 - ncu checks one duplicate JSON key and writes the other
-
-`serde_json` keeps the last duplicate; ncu's span scanner finds the first.
-
-Reported by: write-back.
 
 ## BUG-029 - The atomic writer never syncs the directory after the rename
 

@@ -373,6 +373,7 @@ mod tests {
                 version_spec: spec,
                 source_file: PathBuf::from("package.json"),
                 line_number: Some(3),
+                location: crate::manifest::test_location(crate::version::RequirementSyntax::Cargo),
                 original_line: String::new(),
                 manifest_key: None,
                 registry: None,

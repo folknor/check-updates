@@ -1,8 +1,16 @@
 pub use crate::installed::Installed;
+use crate::manifest::{DeclarationId, RequirementLocation};
 use crate::version::{Version, VersionSpec, WritableSpec};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// The upstream package identity within an ecosystem.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackageId<T> {
+    pub registry: Option<T>,
+    pub name: T,
+}
 
 /// A dependency as parsed from a file (generic across ecosystems)
 #[derive(Debug, Clone, Serialize)]
@@ -15,18 +23,12 @@ pub struct Dependency {
     pub version_spec: VersionSpec,
     /// Source file this dependency was found in
     pub source_file: PathBuf,
-    /// Line number in the source file (1-indexed), when the parser could prove
-    /// where the declaration is written.
-    ///
-    /// `None` means "this dependency is real, but its location in the file is
-    /// unknown": a multi-line TOML string, an escaped literal, a value that
-    /// only exists after workspace inheritance, or a locator that simply did
-    /// not find the text it was looking for. Line-based updaters must treat
-    /// `None` as "do not rewrite" - a guessed line is a wrong-line rewrite
-    /// waiting to happen, and the wave-1 findings record several of those.
-    /// It is never a fabricated `1` or an out-of-range sentinel.
+    /// One-based display line, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_number: Option<usize>,
+    /// Parser-proven source interval for write-back.
+    #[serde(skip_serializing)]
+    pub location: Option<RequirementLocation>,
     /// Original declaration text. Requirements parsers can retain the joined
     /// logical line so options on continuations are available during resolution.
     #[serde(skip_serializing)]
@@ -42,13 +44,6 @@ pub struct Dependency {
     /// `"dependencies"` / `"dev-dependencies"` / `"build-dependencies"` (with a
     /// `target.<cfg>.` prefix where applicable) for Cargo.toml, and the
     /// requirements file or PEP 621 table for Python.
-    ///
-    /// Updaters must rewrite only the section a dependency was read from. The
-    /// same package routinely appears in several sections at deliberately
-    /// different specs (an npm `peerDependencies` range is wide on purpose);
-    /// writing the resolved spec into all of them is a semantic change nobody
-    /// asked for. `None` means "unknown", and an updater seeing `None` falls
-    /// back to the old all-sections behaviour.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
     /// The registry the dependency resolves from, when it is not the
@@ -61,35 +56,43 @@ pub struct Dependency {
 }
 
 impl Dependency {
+    pub fn declaration_id(&self) -> Option<&DeclarationId> {
+        self.location.as_ref().map(RequirementLocation::id)
+    }
+
+    pub fn package_id(&self) -> PackageId<&str> {
+        PackageId {
+            registry: self.registry.as_deref(),
+            name: &self.name,
+        }
+    }
+
     /// Rewrite restrictions known from the parsed declaration itself.
     pub fn declaration_blocker(&self) -> Option<UpdateBlocker> {
-        if self.section.is_none()
-            && self
-                .original_line
-                .split_whitespace()
-                .take_while(|token| !token.starts_with('#'))
-                .any(|token| token == "--hash" || token.starts_with("--hash="))
-        {
+        if self.section.is_none() && has_pip_hash(&self.original_line) {
             return Some(UpdateBlocker::HashPinned);
-        }
-
-        // Cargo and npm currently locate entries by manifest key and section.
-        // Their display line is optional even when the writer can find the entry.
-        if self.line_number.is_none()
-            && !matches!(
-                self.source_file.file_name().and_then(|name| name.to_str()),
-                Some("Cargo.toml" | "package.json")
-            )
-        {
-            return Some(UpdateBlocker::Unlocatable);
         }
 
         match &self.version_spec {
             VersionSpec::Complex(_) => Some(UpdateBlocker::UnmodellableSpec),
             VersionSpec::Any => Some(UpdateBlocker::UnconstrainedSpec),
+            _ if !self
+                .location
+                .as_ref()
+                .is_some_and(RequirementLocation::is_writable) =>
+            {
+                Some(UpdateBlocker::Unlocatable)
+            }
             _ => None,
         }
     }
+}
+
+/// Detect pip hash options in a logical requirement line.
+pub fn has_pip_hash(line: &str) -> bool {
+    line.split_whitespace()
+        .take_while(|token| !token.starts_with('#'))
+        .any(|token| token == "--hash" || token.starts_with("--hash="))
 }
 
 /// Package information from a registry (generic across ecosystems)
@@ -159,7 +162,7 @@ pub enum UpdateBlocker {
     /// so there is no baseline to compute a safe rewrite from. The row still
     /// names latest; reinstalling or fixing the lock file makes it writable.
     UnknownInstalled,
-    /// The line-based writer has no proven declaration location.
+    /// The parser has no proven requirement span for writing.
     Unlocatable,
     /// A pip requirement carries artifact hashes for its existing version.
     HashPinned,
@@ -471,6 +474,7 @@ mod tests {
                 version_spec: VersionSpec::Caret(Version::new(6, 0, 0)),
                 source_file: PathBuf::from("Cargo.toml"),
                 line_number: Some(1),
+                location: crate::manifest::test_location(RequirementSyntax::Cargo),
                 original_line: "dirs = \"6.0.0\"".to_string(),
                 manifest_key: None,
                 registry: None,

@@ -205,6 +205,7 @@ mod tests {
             version_spec: VersionSpec::parse(spec_str).unwrap(),
             source_file: PathBuf::from("test.txt"),
             line_number: Some(1),
+            location: crate::manifest::test_location(RequirementSyntax::Python),
             original_line: format!("{name}=={spec_str}"),
             manifest_key: None,
             registry: None,

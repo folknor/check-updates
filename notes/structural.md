@@ -19,47 +19,6 @@ rewrites, each with what it buys. Wrong results these shapes already cause are i
 
 # Types
 
-## STR-001 - Record where each requirement is written, and splice there
-
-`Dependency` carries clues: a name, a section string, maybe a line number, maybe an
-alternative key. Each updater then searches the file again with its own second parser,
-and those disagree with the first ones. Today "where is this written?" is answered by:
-
-- ccu: `find_line_number` (which reparses the document per dependency) and
-  `resolve_section`
-- ncu: `find_line_number` and `find_value_span`
-- pcu: `locate_array_item`, `locate_key`, `YamlCursor`, `name_anchor_end` and
-  `replace_spec_after_name`
-
-Primitives hiding in `Dependency`:
-
-- `section: Option<String>` is a path in disguise. ccu formats
-  `target.cfg(unix).dependencies` and parses it back by prefix and suffix. `None` also means
-  "rewrite every section" in the ccu and ncu updaters; only tests reach that.
-- `name` plus `manifest_key` encodes upstream name and local key, and consumers repeat
-  `manifest_key.unwrap_or(name)`.
-- `line_number` is one-based and converted with `saturating_sub(1)`.
-- `original_line` is documented as "for updating" and read by no production code.
-
-**Move:** parsers return the byte span of the requirement text. One writer in `core` groups by
-file, deduplicates by location, refuses a file whose text changed since parsing, splices from the
-end backwards and writes atomically. The three `updater.rs` files go. Declarations that cannot be
-located become a blocker at parse time.
-
-**Buys:** one edit per declaration, no wrong-line edits, formatting and CRLF kept, and workspace
-inheritance as several consumers of one location. pnpm catalogs become the same case.
-
-Spans are available from `toml_edit`, which pcu would gain, from ncu's `find_value_span` run at parse
-time, and from `pep508::parse` slices. Requirements files need byte offsets on `LogicalLine`. For the
-conda `pip:` list, manifests wants a span-aware YAML reader; write-back says it is already line-based.
-
-Version-model proposes a typed location per tool in place of a byte span.
-
-Also: a Python requirement whose version specifier starts on a later physical line than its name can miss at write time, and
-npm silently skips a declaration whose structural lookup fails at write time. Both go away with parse-time spans.
-
-Reported by: version-model, manifests, write-back, orchestration.
-
 ## STR-002 - Give each ecosystem its own version and requirement types
 
 `Version` and `VersionSpec` are one type each for ecosystems that order, match, parse and print
@@ -278,16 +237,6 @@ polymorphically; a file no parser accepts is silently ignored. `discover_and_che
 Reported by: version-model, manifests, write-back, global, orchestration.
 
 # Tests and dead material
-
-## STR-031 - Test from manifest text to manifest text
-
-Parser and updater tests are separate, and updater tests build `DependencyCheck` by hand in shapes the parsers never produce. ccu's helper yields `Pinned` where the real parser yields `Caret`, so tests
-write `=1.0.200` and pass on `contains("1.0.200")`. It also uses `section: None`, exercising a sweep no real run reaches.
-
-**Move:** one table per format: manifest, registry versions and reach in; manifest out. Check on every case that the output admits the target, that bytes outside the planned edits are identical, and that a
-second run writes nothing. Run discovery tests with a relative root too, or make one unrepresentable.
-
-Reported by: version-model, manifests, write-back.
 
 ## STR-032 - Make the flow testable offline
 

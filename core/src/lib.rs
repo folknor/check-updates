@@ -2,6 +2,7 @@ pub mod fetch;
 pub mod fs;
 pub mod global;
 pub mod installed;
+pub mod manifest;
 pub mod output;
 pub mod progress;
 pub mod resolver;

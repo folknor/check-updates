@@ -73,12 +73,19 @@ about. Dropping it from the table or the JSON is the worst outcome; showing it
 with an honest reason is the right one. "We could not check" and "up to date"
 must never render the same way.
 
-Line-based writes require a location recorded by the parser. An available
-target without that location carries the `unlocatable` blocker. Cargo and npm
-writers currently locate entries structurally by manifest key and section.
-Requirements with per-declaration pip hashes carry the `hash-pinned` blocker,
-including when the hash options appear on continuation lines. Neither blocker
-allows a write under the latest policy.
+Every manifest write requires a parser-proven requirement span. An available
+target without a writable span carries the `unlocatable` blocker. Requirements
+with per-declaration pip hashes carry the `hash-pinned` blocker, including
+when the hash options appear on continuation lines. Both blockers apply to
+every update policy.
+
+A declaration is identified by its canonical file path and byte interval.
+Registry lookup uses package identity, which includes the registry and the
+upstream name. Shared declarations, including Cargo workspace requirements,
+can have several consumers. The writer collapses identical edits to one
+interval and rejects conflicts and overlaps. It compares each manifest with
+the parser's snapshot, edits only the planned intervals, and replaces each
+changed file atomically.
 
 The installed version is the same kind of fact. A lock-file version is used
 only when the lock file proves *this* declaration resolved to it: the right

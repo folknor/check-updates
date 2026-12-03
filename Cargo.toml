@@ -32,6 +32,7 @@ indicatif = "0.18.4"
 
 # TOML parsing
 toml = "1.1.2"
+toml_edit = "0.25.12"
 
 # Dev dependencies
 tempfile = "3.25.0"

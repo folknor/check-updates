@@ -2,20 +2,13 @@ use super::pep508;
 use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
+use check_updates_core::manifest::{CondaPrefix, ManifestSource, substring_span};
+use check_updates_core::version::RequirementSyntax;
 use serde_yaml::Value;
 use std::fs;
 use std::path::Path;
 
-/// Parser for conda environment.yml files
-///
-/// Line numbers come from a forward cursor over the raw text (see
-/// `YamlCursor`), and a dependency whose line cannot be proven carries
-/// `line_number: None`. The previous parser derived `line_number = idx + 2`
-/// from the *array index*, ignoring the `name:` and `channels:` blocks above
-/// it entirely - in the parser's own test fixture the first dependency sits on
-/// file line 6 and was reported as line 2. `pcu/src/updater.rs` indexes
-/// `lines[line_number - 1]`, so that was a licence to rewrite arbitrary lines
-/// of the file.
+/// Parser for conda environment.yml files.
 pub struct CondaParser;
 
 impl Default for CondaParser {
@@ -55,11 +48,15 @@ impl<'a> YamlCursor<'a> {
         }
     }
 
-    fn next_item(&mut self, item: &str, in_pip: bool) -> (Option<usize>, String) {
-        self.advance(item, in_pip).map_or_else(
-            || (None, String::new()),
-            |(idx, line)| (Some(idx + 1), line.trim_end().to_string()),
-        )
+    fn next_item(&mut self, item: &str, in_pip: bool) -> (Option<usize>, &'a str, &'a str) {
+        self.advance(item, in_pip)
+            .map_or((None, "", ""), |(idx, line)| {
+                (
+                    Some(idx + 1),
+                    line.trim_end(),
+                    list_item_body(line).unwrap_or(""),
+                )
+            })
     }
 
     fn next_mapping_key(&mut self, key: &str) {
@@ -237,12 +234,12 @@ impl CondaParser {
     /// everywhere else in pcu. They previously were not, so `typing_extensions`
     /// in a conda pip section produced a key that could never match the
     /// `typing-extensions` a lock file or a requirements.txt produced.
-    fn parse_pip_dependency(dep_str: &str) -> Option<(String, VersionSpec)> {
+    fn parse_pip_dependency(dep_str: &str) -> Option<pep508::Requirement> {
         let req = pep508::parse(strip_yaml_comment(dep_str))?;
         if req.name.is_empty() || req.is_direct_reference() {
             return None;
         }
-        Some((req.normalized_name(), req.version_spec()))
+        Some(req)
     }
 }
 
@@ -293,19 +290,40 @@ impl DependencyParser for CondaParser {
             .context(format!("Failed to parse YAML: {}", path.display()))?;
 
         let mut dependencies = Vec::new();
+        let source = ManifestSource::new(path, &content);
         let mut cursor = YamlCursor::new(&content);
 
         if let Some(deps) = yaml.get("dependencies").and_then(|v| v.as_sequence()) {
             for dep in deps {
                 if let Some(dep_str) = dep.as_str() {
-                    let (line_number, original_line) = cursor.next_item(dep_str, false);
+                    let (line_number, original_line, body) = cursor.next_item(dep_str, false);
                     if let Some((name, version_spec)) = Self::parse_conda_dependency(dep_str) {
+                        let location = leftmost_operator(body.rsplit("::").next().unwrap_or(body))
+                            .and_then(|(offset, operator)| {
+                                let unqualified = body.rsplit("::").next()?;
+                                let spec = unqualified.get(offset..)?.trim_end();
+                                let span = substring_span(&content, spec)?;
+                                let location =
+                                    source.as_ref()?.locate(span, RequirementSyntax::Python)?;
+                                if operator != "=" {
+                                    return Some(location);
+                                }
+                                let prefix = if matches!(version_spec, VersionSpec::Wildcard { .. })
+                                    && !spec.ends_with(".*")
+                                {
+                                    CondaPrefix::ImplicitWildcard
+                                } else {
+                                    CondaPrefix::Explicit
+                                };
+                                Some(location.with_conda_prefix(prefix))
+                            });
                         dependencies.push(Dependency {
                             name,
                             version_spec,
                             source_file: path.to_path_buf(),
                             line_number,
-                            original_line,
+                            original_line: original_line.to_string(),
+                            location,
                             manifest_key: None,
                             registry: None,
                             // Conda packages come from conda channels, pip
@@ -320,16 +338,24 @@ impl DependencyParser for CondaParser {
                     cursor.next_mapping_key("pip");
                     for pip_dep in pip_deps {
                         if let Some(pip_dep_str) = pip_dep.as_str() {
-                            let (line_number, original_line) = cursor.next_item(pip_dep_str, true);
-                            if let Some((name, version_spec)) =
-                                Self::parse_pip_dependency(pip_dep_str)
-                            {
+                            let (line_number, original_line, body) =
+                                cursor.next_item(pip_dep_str, true);
+                            if let Some(req) = Self::parse_pip_dependency(pip_dep_str) {
+                                let location = req.specifier_span.clone().and_then(|span| {
+                                    let base =
+                                        substring_span(&content, strip_yaml_comment(body))?.start;
+                                    source.as_ref()?.locate(
+                                        base + span.start..base + span.end,
+                                        RequirementSyntax::Python,
+                                    )
+                                });
                                 dependencies.push(Dependency {
-                                    name,
-                                    version_spec,
+                                    name: req.normalized_name(),
+                                    version_spec: req.version_spec(),
                                     source_file: path.to_path_buf(),
                                     line_number,
-                                    original_line,
+                                    original_line: original_line.to_string(),
+                                    location,
                                     manifest_key: None,
                                     registry: None,
                                     section: Some("dependencies.pip".to_string()),
@@ -442,19 +468,27 @@ mod tests {
 
     #[test]
     fn test_parse_pip_dependency() {
-        let (name, spec) = CondaParser::parse_pip_dependency("requests").unwrap();
+        let req = CondaParser::parse_pip_dependency("requests").unwrap();
+        let name = req.normalized_name();
+        let spec = req.version_spec();
         assert_eq!(name, "requests");
         assert!(matches!(spec, VersionSpec::Any));
 
-        let (name, spec) = CondaParser::parse_pip_dependency("requests==2.28.0").unwrap();
+        let req = CondaParser::parse_pip_dependency("requests==2.28.0").unwrap();
+        let name = req.normalized_name();
+        let spec = req.version_spec();
         assert_eq!(name, "requests");
         assert!(matches!(spec, VersionSpec::Pinned(_)));
 
-        let (name, spec) = CondaParser::parse_pip_dependency("numpy>=1.24.0,<2.0.0").unwrap();
+        let req = CondaParser::parse_pip_dependency("numpy>=1.24.0,<2.0.0").unwrap();
+        let name = req.normalized_name();
+        let spec = req.version_spec();
         assert_eq!(name, "numpy");
         assert!(matches!(spec, VersionSpec::Range { .. }));
 
-        let (name, spec) = CondaParser::parse_pip_dependency("flask~=2.0.0").unwrap();
+        let req = CondaParser::parse_pip_dependency("flask~=2.0.0").unwrap();
+        let name = req.normalized_name();
+        let spec = req.version_spec();
         assert_eq!(name, "flask");
         assert!(matches!(spec, VersionSpec::Compatible(_)));
     }
@@ -462,7 +496,8 @@ mod tests {
     /// Pip-section names must normalize like every other pip source.
     #[test]
     fn test_pip_names_are_normalized() {
-        let (name, _) = CondaParser::parse_pip_dependency("typing_extensions>=4.0").unwrap();
+        let req = CondaParser::parse_pip_dependency("typing_extensions>=4.0").unwrap();
+        let name = req.normalized_name();
         assert_eq!(name, "typing-extensions");
     }
 
@@ -470,7 +505,8 @@ mod tests {
     /// operator-list scan would have named this package `django<3.0,`.
     #[test]
     fn test_pip_reversed_range_keeps_the_name() {
-        let (name, _) = CondaParser::parse_pip_dependency("pkg<3.0,>=2.0").unwrap();
+        let req = CondaParser::parse_pip_dependency("pkg<3.0,>=2.0").unwrap();
+        let name = req.normalized_name();
         assert_eq!(name, "pkg");
     }
 

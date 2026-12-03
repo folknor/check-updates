@@ -255,12 +255,8 @@ impl ProjectDetector {
             return Ok(detected);
         }
 
-        // Identity of a dependency downstream is (source_file, section, name); the
-        // file half of that key is only sound if every detected path appears once and
-        // in one spelling. Overlapping workspace patterns ("packages/*" plus
-        // "packages/**") otherwise yield the same manifest twice, and the root
-        // manifest can arrive under a second spelling via a pattern such as ".".
-        // Canonicalize and dedup here so the caller never sees a repeat.
+        // Overlapping workspace patterns can discover the same manifest
+        // under several paths. Read each canonical file once.
         let mut seen = HashSet::new();
         seen.insert(normalize(&package_json));
         detected.push(DetectedFile {
@@ -875,9 +871,8 @@ fn read_optional_config(path: &Path) -> Result<Option<String>, String> {
 /// is safe: two spellings that both fail to canonicalize simply stay distinct.
 ///
 /// The canonical form is deliberately *not* what gets stored in `DetectedFile`.
-/// `Dependency::source_file` is what the updater writes back to and what the
-/// output shows the user, and that must stay the path the user pointed us at,
-/// not a symlink-resolved `/proc`-style rewrite of it.
+/// `Dependency::source_file` preserves the path shown in reports. The parser
+/// records the canonical path separately for declaration identity and writes.
 fn normalize(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

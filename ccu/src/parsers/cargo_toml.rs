@@ -1,6 +1,8 @@
 use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
+use check_updates_core::manifest::{ManifestSource, toml_string_span};
+use check_updates_core::version::RequirementSyntax;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,7 @@ struct Manifest {
     path: PathBuf,
     parsed: Value,
     document: Option<toml_edit::Document<String>>,
+    source: Option<ManifestSource>,
 }
 
 impl Manifest {
@@ -31,6 +34,7 @@ impl Manifest {
         Ok(Self {
             path: path.to_path_buf(),
             parsed,
+            source: ManifestSource::new(path, &content),
             document: toml_edit::Document::parse(content).ok(),
         })
     }
@@ -180,14 +184,31 @@ impl CargoTomlParser {
             Some(upstream) => (upstream, Some(key.to_string())),
             None => (key.to_string(), None),
         };
-        let (line_number, original_line) = match &manifest.document {
-            Some(document) => {
-                let line = Self::find_line_number(document, section, key);
-                let original = line.and_then(|n| document.raw().lines().nth(n - 1));
-                (line, original.unwrap_or("").to_string())
-            }
-            None => (None, String::new()),
-        };
+        let (line_number, location) = manifest.document.as_ref().map_or((None, None), |document| {
+            let Some((declared_key, item)) = Self::declaration_item(document, section, key) else {
+                return (None, None);
+            };
+            let raw = document.raw();
+            let declaration_span = declared_key.span().or_else(|| item.span());
+            let line = declaration_span
+                .clone()
+                .map(|span| raw[..span.start].matches('\n').count() + 1);
+            let version = match item.as_table_like() {
+                Some(table) => table.get("version"),
+                None => Some(item),
+            };
+            let location = version
+                .and_then(toml_edit::Item::span)
+                .and_then(|span| toml_string_span(raw, span))
+                .and_then(|span| {
+                    manifest
+                        .source
+                        .as_ref()?
+                        .locate(span, RequirementSyntax::Cargo)
+                })
+                .or_else(|| manifest.source.as_ref()?.identify(declaration_span?));
+            (line, location)
+        });
 
         // Keep the raw requirement for lock lookup even if core cannot model it.
         let version_spec = Self::parse_cargo_version(&requirement)
@@ -199,7 +220,8 @@ impl CargoTomlParser {
                 version_spec,
                 source_file: manifest.path.clone(),
                 line_number,
-                original_line,
+                original_line: String::new(),
+                location,
                 manifest_key,
                 section: Some(section.join(".")),
                 registry: source.identity(),
@@ -265,32 +287,16 @@ impl CargoTomlParser {
         }
     }
 
-    /// Find the line number a dependency is declared on.
-    ///
-    /// The lookup goes through `toml_edit`, which records a byte span for every
-    /// key it parses, so the answer is the span of *this* key inside *this*
-    /// section - not the first line of the file that happens to mention the
-    /// name. A text scan cannot tell `tokio = []` under `[features]` apart from
-    /// the real declaration; the span can.
-    ///
-    /// `None` when the section or key is not found, or when the document does
-    /// not reparse. ccu's updater edits through `toml_edit`, not by line, so
-    /// this is display and JSON data only - but it must still be honest: a
-    /// wrong line is worse than no line.
-    fn find_line_number(
-        doc: &toml_edit::Document<String>,
+    fn declaration_item<'a>(
+        doc: &'a toml_edit::Document<String>,
         section_path: &[&str],
         key: &str,
-    ) -> Option<usize> {
+    ) -> Option<(&'a toml_edit::Key, &'a toml_edit::Item)> {
         let mut item = doc.as_item();
         for segment in section_path {
             item = item.as_table_like()?.get(segment)?;
         }
-
-        let (found_key, value) = item.as_table_like()?.get_key_value(key)?;
-        let span = found_key.span().or_else(|| value.span())?;
-        let prefix = doc.raw().get(..span.start)?;
-        Some(prefix.matches('\n').count() + 1)
+        item.as_table_like()?.get_key_value(key)
     }
 }
 
@@ -407,7 +413,10 @@ mod tests {
             .expect("workspace entry");
         assert_eq!(inherited.dep.line_number, Some(12));
         assert_eq!(inherited.dep.line_number, declared.dep.line_number);
-        assert_eq!(inherited.dep.original_line, declared.dep.original_line);
+        assert_eq!(
+            inherited.dep.declaration_id(),
+            declared.dep.declaration_id()
+        );
         assert_eq!(inherited.dep.source_file, declared.dep.source_file);
         // Written at the workspace declaration, not the root's [dependencies].
         assert_eq!(
@@ -531,7 +540,12 @@ tokio = {{ version = "1.0", features = ["full"] }}
         // The declaration is the [dependencies] entry, not `tokio = []`
         // under [features] eight lines earlier.
         assert_eq!(tokio_dep.line_number, Some(11));
-        assert!(tokio_dep.original_line.contains("version"));
+        assert!(
+            tokio_dep
+                .location
+                .as_ref()
+                .is_some_and(check_updates_core::manifest::RequirementLocation::is_writable)
+        );
 
         Ok(())
     }

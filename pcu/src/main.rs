@@ -1,6 +1,7 @@
 use anyhow::Result;
 use check_updates_core::global::Verdict;
 use check_updates_core::installed::UnknownReason;
+use check_updates_core::manifest::{DeclarationId, write_requirements};
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
 };
@@ -8,7 +9,7 @@ use check_updates_core::{types::UpdateMode, version::RequirementSyntax};
 use clap::Parser;
 use colored::Colorize;
 use pcu::cli::Args;
-use pcu::detector::ProjectDetector;
+use pcu::detector::{PackageManager, ProjectDetector};
 use pcu::global::{GlobalCheck, GlobalPackageDiscovery, UpgradeCommand, generate_upgrade_commands};
 use pcu::output::{GlobalTableRenderer, TableRenderer, UvPythonTableRenderer};
 use pcu::parsers::{
@@ -16,10 +17,9 @@ use pcu::parsers::{
 };
 use pcu::pypi::{FetchError, PyPiClient};
 use pcu::python::get_python_info;
-use pcu::updater::FileUpdater;
 use pcu::uv_python::{UvPythonCheck, UvPythonDiscovery, generate_uv_python_upgrade_commands};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Inspect project-local uv settings that can change the resolution of a
@@ -209,7 +209,7 @@ fn print_fetch_failures(failures: &[FetchError]) {
 /// right and the row was wrong. This retargets the row onto `latest` and
 /// recomputes the severity from the same pair, for display only: `force_spec`
 /// is untouched, so the forced policy selects the same replacement
-/// and `apply_updates` still sees the original checks.
+/// and write selection still uses the original checks.
 fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
     // Only rows with an available update can be retargeted.
     if !check.has_update() {
@@ -538,6 +538,12 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         all_dependencies.extend(deps);
     }
 
+    let mut seen = HashSet::new();
+    all_dependencies.retain(|dep| {
+        dep.declaration_id()
+            .is_none_or(|id| seen.insert(id.clone()))
+    });
+
     // Split off the conda-channel dependencies before anything is sent to PyPI.
     // They stay visible - `print_unchecked` and the JSON `errors` array both
     // name them - but they are never resolved against a registry that does not
@@ -628,7 +634,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         };
         if !args.json
             && let Some(reason) = installed.unknown_reason()
-            && warned.insert((&dependency.name, reason.to_string()))
+            && warned.insert((dependency.package_id(), reason.to_string()))
         {
             eprintln!(
                 "warning: installed version unknown for {}: {reason}",
@@ -650,12 +656,21 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // 5. Deduplicate for display (same package with same target).
     //
     // Under `-uf` the rows are retargeted onto `latest` first, because that is
-    // what `apply_updates` will write. The retargeting is a display copy; every
+    // what the update will write. The retargeting is a display copy; every
     // write below still goes through `checks`.
     let forced_display: Option<Vec<DependencyCheck>> = (args.update
         && update_mode == UpdateMode::Latest)
         .then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
+    let write_updates = || {
+        write_requirements(checks.iter().filter_map(|check| {
+            check
+                .dependency
+                .location
+                .as_ref()
+                .zip(check.writable_spec(update_mode))
+        }))
+    };
 
     let mut seen: HashSet<String> = HashSet::new();
     let deduplicated: Vec<&DependencyCheck> = display_checks
@@ -691,28 +706,27 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // 6. Display results table
     if args.json {
         if args.update {
-            let updater = FileUpdater::new();
-            let result = updater.apply_updates(&checks, update_mode)?;
-            result.print_not_applied();
+            write_updates()?;
         }
         emit_json_project(display_checks, &fetch_failures, &unchecked)?;
         return Ok(());
     }
 
     // Count policy skips and targets that have no writable replacement.
-    let skipped: HashSet<&str> = display_checks
+    let skipped: HashSet<_> = display_checks
         .iter()
         .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(update_mode))
-        .map(|c| c.dependency.name.as_str())
+        .map(|c| c.dependency.package_id())
         .collect();
     let skipped = skipped.len();
-    let blocked: HashSet<&str> = display_checks
+    let blocked: HashSet<_> = display_checks
         .iter()
         .filter(|c| !c.is_actionable())
-        .map(|c| c.dependency.name.as_str())
+        .map(|c| c.dependency.package_id())
         .collect();
     let blocked = blocked.len();
 
+    let modified = args.update.then(write_updates).transpose()?;
     let renderer = TableRenderer::new(true);
     if args.update && deduplicated.is_empty() {
         println!("No dependencies updated.");
@@ -726,20 +740,16 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     }
 
     // 7. If --update, apply updates based on severity filter
-    if args.update {
-        let updater = FileUpdater::new();
-        let result = updater.apply_updates(&checks, update_mode)?;
-        result.print_not_applied();
-
+    if let Some(modified) = modified {
         println!();
-        if !result.modified_files.is_empty() {
-            println!("Updated {} file(s):", result.modified_files.len());
-            for file in &result.modified_files {
+        if !modified.is_empty() {
+            println!("Updated {} file(s):", modified.len());
+            for file in modified.keys() {
                 println!("  - {}", file.display());
             }
         }
 
-        result.print_summary();
+        print_update_summary(&modified, &checks);
 
         if skipped > 0 && update_mode != UpdateMode::Latest {
             println!("{skipped} update(s) skipped under the selected policy.");
@@ -764,6 +774,88 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     Ok(())
 }
 
+/// Detect package manager from file path
+fn detect_package_manager(path: &Path) -> Option<PackageManager> {
+    let file_name = path.file_name()?.to_str()?;
+
+    if file_name.starts_with("requirements") {
+        Some(PackageManager::Pip)
+    } else if file_name == "pyproject.toml" {
+        // A pyproject.toml alone does not say which manager owns the project, and
+        // telling a Poetry or PDM user to run `uv lock` is actively wrong advice.
+        // Read the manifest's tool tables and adjacent lock files instead; fall back
+        // to uv (the most common) only when the file cannot be read at all.
+        Some(pcu::detector::classify_pyproject(path).unwrap_or(PackageManager::Uv))
+    } else if file_name.starts_with("environment.")
+        && (file_name.ends_with(".yml") || file_name.ends_with(".yaml"))
+    {
+        Some(PackageManager::Conda)
+    } else if file_name == "uv.lock" {
+        Some(PackageManager::Uv)
+    } else if file_name == "poetry.lock" {
+        Some(PackageManager::Poetry)
+    } else if file_name == "pdm.lock" {
+        Some(PackageManager::Pdm)
+    } else {
+        None
+    }
+}
+
+fn print_update_summary(
+    modified: &BTreeMap<PathBuf, BTreeSet<DeclarationId>>,
+    checks: &[DependencyCheck],
+) {
+    let mut package_managers = HashSet::new();
+    let mut package_files = HashMap::<_, HashSet<_>>::new();
+    let dependencies: HashMap<_, _> = checks
+        .iter()
+        .filter_map(|check| {
+            check
+                .dependency
+                .declaration_id()
+                .map(|id| (id, &check.dependency))
+        })
+        .collect();
+    for (path, ids) in modified {
+        for dep in ids.iter().filter_map(|id| dependencies.get(id)) {
+            package_files
+                .entry(dep.name.as_str())
+                .or_default()
+                .insert(path);
+            package_managers.extend(detect_package_manager(&dep.source_file));
+        }
+    }
+    let mut multi_file_packages: Vec<_> = package_files
+        .into_iter()
+        .filter_map(|(name, files)| (files.len() > 1).then_some(name))
+        .collect();
+    multi_file_packages.sort_unstable();
+
+    if multi_file_packages.is_empty() && package_managers.is_empty() {
+        return;
+    }
+
+    println!();
+
+    if !multi_file_packages.is_empty() {
+        println!(
+            "Note: The following packages were updated in multiple files: {}",
+            multi_file_packages.join(", ")
+        );
+    }
+
+    for pm in &package_managers {
+        let cmd = match pm {
+            PackageManager::Pip => "pip install -r requirements.txt",
+            PackageManager::Uv => "uv lock",
+            PackageManager::Poetry => "poetry lock",
+            PackageManager::Pdm => "pdm lock",
+            PackageManager::Conda => "conda env update",
+        };
+        println!("Run {cmd} to sync dependencies");
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -777,6 +869,7 @@ mod tests {
             version_spec: VersionSpec::Any,
             source_file: PathBuf::from(file),
             line_number: None,
+            location: None,
             original_line: String::new(),
             manifest_key: None,
             section: section.map(str::to_string),
@@ -871,8 +964,16 @@ mod tests {
     fn forced_rows_display_the_version_force_will_write() {
         use check_updates_core::{UpdateSeverity, Version};
 
-        let mut check = DependencyCheck {
-            dependency: dep("requests", "/p/requirements.txt", None),
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("requirements.txt");
+        std::fs::write(&path, "requests==2.28.0\n").unwrap();
+        let dependency = RequirementsParser::new()
+            .parse(&path)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let check = DependencyCheck {
+            dependency,
             installed: Installed::Locked(Version::new(2, 28, 0)),
             in_range: Some(Version::new(2, 30, 0)),
             latest: Version::new(3, 0, 0),
@@ -893,9 +994,6 @@ mod tests {
             latest_released_at: Some("2025-01-01".to_string()),
             check_failed: false,
         };
-        check.dependency.version_spec = VersionSpec::Pinned(Version::new(2, 28, 0));
-        check.dependency.line_number = Some(1);
-        check.dependency.original_line = "requests==2.28.0".to_string();
 
         let forced = retarget_forced(&check);
         assert_eq!(forced.target, Some(Version::new(3, 0, 0)));

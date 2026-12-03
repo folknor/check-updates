@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
 colored = "3"
 indicatif.workspace = true
 reqwest.workspace = true
