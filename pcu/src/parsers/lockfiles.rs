@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::types::{Dependency, Source};
+use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{Version, VersionSpec};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -152,7 +153,7 @@ fn check_constraint(spec: &VersionSpec, version: &Version) -> Result<(), Unknown
             "cannot evaluate this version constraint against the selected lock".to_string(),
         ));
     }
-    if !spec.satisfies(version) {
+    if !spec.satisfies_with_syntax(version, RequirementSyntax::Python) {
         return Err(UnknownReason::Stale(
             "no pin satisfies the version constraint; regenerate the lock file".to_string(),
         ));
@@ -448,7 +449,6 @@ impl LockfileParser {
             "uv.lock" | "poetry.lock" | "pdm.lock" | "pylock.toml" => {
                 return self.parse_toml_lock(path, filename);
             }
-            "Pipfile.lock" => self.parse_pipfile_lock(path),
             "requirements.lock" => self.parse_pinned_requirements(path),
             "conda-lock.yml" | "conda-lock.yaml" => self.parse_conda_lock(path),
             _ => anyhow::bail!("Unsupported lock file: {filename}"),
@@ -612,42 +612,6 @@ impl LockfileParser {
             return Some(Source::Direct);
         }
         Some(Source::AmbiguousRegistry)
-    }
-
-    /// Parse `Pipfile.lock` (JSON). `default` and `develop` each hold one pin
-    /// per distribution, written as a `==` specifier, so every entry is the
-    /// copy the project resolved to.
-    fn parse_pipfile_lock(&self, path: &Path) -> Result<Candidates> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-
-        let parsed: serde_json::Value = serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", path.display()))?;
-
-        // A package locked in both `default` and `develop` at one version is one pin.
-        let mut candidates = Candidates {
-            allow_agreeing_pins: true,
-            ..Candidates::default()
-        };
-        for section in ["default", "develop"] {
-            let Some(entries) = parsed.get(section).and_then(|v| v.as_object()) else {
-                continue;
-            };
-            for (name, entry) in entries {
-                let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
-                    if ["git", "hg", "svn", "bzr", "path", "file"]
-                        .into_iter()
-                        .any(|key| entry.get(key).is_some())
-                    {
-                        candidates.record_source(name, Source::Direct);
-                    }
-                    continue;
-                };
-                candidates.add(name, version.strip_prefix("=="));
-            }
-        }
-
-        Ok(candidates)
     }
 
     /// Parse a fully pinned requirements file used as a lock file: rye's
@@ -1019,8 +983,7 @@ index = "https://pypi.org/simple"
             // Every discoverable name must have a parse arm. The content below is
             // an empty but valid document in each format, so the only way this
             // errors is a missing arm.
-            let empty = if name == "Pipfile.lock" { "{}" } else { "" };
-            let path = write_lock(temp_dir.path(), name, empty);
+            let path = write_lock(temp_dir.path(), name, "");
             assert!(
                 parser.parse(&path).is_ok(),
                 "parse refused discoverable lock file {name}"
@@ -1149,28 +1112,17 @@ index = "https://pypi.org/simple"
     }
 
     #[test]
-    fn pipfile_lock_pins_are_read() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        write_lock(
-            temp_dir.path(),
-            "Pipfile.lock",
-            r#"{
-  "_meta": {},
-  "default": {
-    "requests": { "version": "==2.31.0" },
-    "from-git": { "git": "https://example.invalid/x.git" }
-  },
-  "develop": { "pytest": { "version": "==8.0.0" } }
-}"#,
-        );
+    fn pipfile_lock_is_ignored_by_discovery_and_rejected_by_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        write_lock(dir.path(), "Pipfile", "[packages]\nrequests = \"*\"\n");
+        let lock = write_lock(dir.path(), "Pipfile.lock", "{}");
 
-        let versions = LockfileParser::new()
-            .find_and_parse(temp_dir.path())
-            .unwrap()
-            .unwrap();
-        assert_eq!(versions.lookup("requests").unwrap().to_string(), "2.31.0");
-        assert_eq!(versions.lookup("pytest").unwrap().to_string(), "8.0.0");
-        assert_eq!(versions.source_exception("from-git"), Some(&Source::Direct));
+        let parser = LockfileParser::new();
+        assert!(parser.find_and_parse(dir.path()).unwrap().is_none());
+        assert_eq!(
+            parser.parse(&lock).unwrap_err().to_string(),
+            "Unsupported lock file: Pipfile.lock"
+        );
     }
 
     #[test]

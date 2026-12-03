@@ -1,3 +1,4 @@
+use anyhow::Context;
 use check_updates_core::installed::UnknownReason;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,14 +6,13 @@ use std::path::{Path, PathBuf};
 /// Lock filenames accepted by generic library discovery, in preference order.
 ///
 /// `uv.lock`, `poetry.lock`, `pdm.lock` and `pylock.toml` are TOML with a
-/// package array; `Pipfile.lock` is JSON; `conda-lock.yml` and `conda-lock.yaml` are YAML;
+/// package array; `conda-lock.yml` and `conda-lock.yaml` are YAML;
 /// `requirements.lock` (rye, pip-compile) is a pinned requirements file.
-pub(crate) const LOCK_FILES: [&str; 8] = [
+pub(crate) const LOCK_FILES: [&str; 7] = [
     "uv.lock",
     "poetry.lock",
     "pdm.lock",
     "pylock.toml",
-    "Pipfile.lock",
     "requirements.lock",
     "conda-lock.yml",
     "conda-lock.yaml",
@@ -126,24 +126,31 @@ impl ProjectDetector {
     /// Discovery is deliberately non-recursive: it looks only at the top level
     /// of `project_path`.
     pub fn detect(&self) -> anyhow::Result<Vec<DetectedFile>> {
+        let (files, unreadable_pyproject) = self.detect_with_diagnostics();
+        match unreadable_pyproject {
+            Some(error) => Err(error),
+            None => Ok(files),
+        }
+    }
+
+    /// Return parseable candidates alongside any pyproject read failure.
+    pub fn detect_with_diagnostics(&self) -> (Vec<DetectedFile>, Option<anyhow::Error>) {
         let mut detected_files = Vec::new();
+        let mut unreadable_pyproject = None;
 
         // Manager selection determines the lock and sync advice. A plain
         // setuptools or dependency-groups manifest still reaches the parser.
         let pyproject_path = self.project_path.join("pyproject.toml");
-        if pyproject_path.is_file() {
-            match pyproject_context(&pyproject_path) {
-                Ok((pm, lock)) => detected_files.push(self.manifest(pyproject_path, pm, lock)),
-                // Failure policy: an unreadable individual file is a warning,
-                // not an abort. Previously the `?` here killed the whole run
-                // while `read_dir` errors below were swallowed silently.
-                Err(err) => {
-                    eprintln!(
-                        "warning: could not read {}: {err}",
-                        pyproject_path.display()
-                    );
-                }
-            }
+        let pyproject = match fs::metadata(&pyproject_path) {
+            Ok(metadata) if metadata.is_file() => pyproject_context(&pyproject_path).map(Some),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        };
+        match pyproject.with_context(|| format!("could not read {}", pyproject_path.display())) {
+            Ok(Some((pm, lock))) => detected_files.push(self.manifest(pyproject_path, pm, lock)),
+            Ok(None) => {}
+            Err(error) => unreadable_pyproject = Some(error),
         }
 
         // requirements*.txt (pip). `read_dir` yields entries in unspecified
@@ -185,10 +192,11 @@ impl ProjectDetector {
             }
         }
 
-        Ok(detected_files)
+        (detected_files, unreadable_pyproject)
     }
 
     /// Additional manifest names that mark an independent Python project.
+    /// Even unsupported manifests such as Pipfile mark a lock search boundary.
     const MANIFESTS: [&'static str; 6] = [
         "pyproject.toml",
         "setup.py",
@@ -422,6 +430,31 @@ mod tests {
                 .iter()
                 .all(|d| d.package_manager == PackageManager::Pip)
         );
+    }
+
+    #[test]
+    fn unreadable_pyproject_is_reported_alongside_readable_manifests() {
+        let dir = TempDir::new().unwrap();
+        let pyproject = dir.path().join("pyproject.toml");
+        let requirements = dir.path().join("requirements.txt");
+        fs::write(&pyproject, [0xff]).unwrap();
+        fs::write(&requirements, "requests==2.28.0\n").unwrap();
+
+        let detector = ProjectDetector::new(dir.path().to_path_buf());
+        let (files, error) = detector.detect_with_diagnostics();
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, requirements);
+        let error = error.unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("could not read {}", pyproject.display())
+        );
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(detector.detect().is_err());
     }
 
     #[test]

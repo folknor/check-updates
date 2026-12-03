@@ -1,10 +1,9 @@
 //! Shared HTTP policy and registry release selection.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::Version;
 use crate::version::RequirementSyntax;
-use crate::{PackageInfo, Version};
 
 /// Why a registry fetch failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,8 +24,6 @@ pub enum FetchErrorKind {
     Parse,
     /// The registry answered, but not one version string was usable.
     NoUsableVersions,
-    /// Versions exist but all are prereleases and `--pre-release` is off.
-    NoStableVersions,
     /// The worker task panicked or was cancelled.
     TaskFailed,
     /// The request names a source outside this registry client.
@@ -50,7 +47,6 @@ impl FetchErrorKind {
             Self::Network => "network",
             Self::Parse => "parse",
             Self::NoUsableVersions => "no_usable_versions",
-            Self::NoStableVersions => "no_stable_versions",
             Self::TaskFailed => "task_failed",
             Self::UnsupportedRegistry => "registry_unsupported",
         }
@@ -66,7 +62,7 @@ pub struct FetchError {
     pub kind: FetchErrorKind,
     pub detail: String,
     /// Unreadable eligible version strings retained by the common release parser.
-    /// CLI error envelopes currently expose the diagnostic through `detail`.
+    /// The JSON error includes the full list when it is non-empty.
     pub unreadable_versions: Vec<String>,
 }
 
@@ -85,12 +81,33 @@ impl FetchError {
         }
     }
 
+    pub fn json_error(&self) -> FetchErrorReport<'_> {
+        FetchErrorReport {
+            package: &self.package,
+            kind: self.kind.as_str(),
+            message: &self.detail,
+            registry: self.registry.as_deref(),
+            unreadable_versions: &self.unreadable_versions,
+        }
+    }
+
     /// Attribute the failure to a non-default registry.
     #[must_use]
     pub fn in_registry(mut self, registry: &str) -> Self {
         self.registry = Some(registry.to_string());
         self
     }
+}
+
+#[derive(serde::Serialize)]
+pub struct FetchErrorReport<'a> {
+    package: &'a str,
+    kind: &'static str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unreadable_versions: &'a [String],
 }
 
 impl std::fmt::Display for FetchError {
@@ -199,47 +216,154 @@ impl FetchClient {
     }
 }
 
-/// An eligible registry release and its optional publication date.
+/// Why a registry release is excluded from update targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Withdrawal {
+    Yanked,
+    Deprecated,
+}
+
+impl Withdrawal {
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::Yanked => "[installed release yanked]",
+            Self::Deprecated => "[installed release deprecated]",
+        }
+    }
+}
+
+/// Registry metadata before version parsing.
 pub struct Release<'a> {
     pub version: &'a str,
     pub published_at: Option<&'a str>,
+    pub withdrawal: Option<Withdrawal>,
 }
 
-/// Select the highest eligible release and retain dates for installed prereleases.
-/// Callers supply the releases admitted by their endpoint's schema and metadata.
-/// The shared comparison parser accepts multiple ecosystems' version syntax, so
-/// it cannot validate the schema of a specific registry.
-/// An unreadable eligible release makes the latest version unproven.
-/// This constructor applies the registry client's prerelease setting before
-/// any dependency is known. Project resolution needs the unfiltered candidates
-/// and the setting, including when the registry has only prereleases. Global
-/// callers currently rely on `versions` and `latest` reflecting this filter.
-/// Adapters omit withdrawn releases here, so reporting a withdrawn installed
-/// version needs withdrawal metadata from the adapter alongside the candidates.
+#[derive(Debug, Clone)]
+struct ParsedRelease {
+    version: Version,
+    published_at: Option<String>,
+    withdrawal: Option<Withdrawal>,
+}
+
+/// A non-empty registry answer ordered by ecosystem release precedence.
+#[derive(Debug, Clone)]
+pub struct Releases {
+    entries: Vec<ParsedRelease>,
+    syntax: RequirementSyntax,
+    include_prerelease: bool,
+}
+
+/// Prerelease eligibility for a particular installed version and declaration.
+#[derive(Default)]
+pub struct PrereleasePolicy<'a> {
+    anchors: [Option<&'a Version>; 3],
+}
+
+impl<'a> PrereleasePolicy<'a> {
+    pub fn new(
+        installed: Option<&'a Version>,
+        declared: Option<&'a Version>,
+        upper: Option<&'a Version>,
+    ) -> Self {
+        Self {
+            anchors: [installed, declared, upper],
+        }
+    }
+
+    fn admits(&self, version: &Version, syntax: RequirementSyntax) -> bool {
+        !syntax.is_prerelease(version)
+            || self.anchors.iter().flatten().any(|anchor| {
+                syntax.is_prerelease(anchor)
+                    && anchor.epoch == version.epoch
+                    && anchor
+                        .release
+                        .iter()
+                        .rev()
+                        .skip_while(|part| **part == 0)
+                        .eq(version.release.iter().rev().skip_while(|part| **part == 0))
+            })
+    }
+}
+
+impl Releases {
+    pub fn candidates<'a>(
+        &'a self,
+        policy: &'a PrereleasePolicy<'_>,
+    ) -> impl DoubleEndedIterator<Item = &'a Version> + 'a {
+        self.entries
+            .iter()
+            .filter_map(move |entry| self.is_candidate(entry, policy).then_some(&entry.version))
+    }
+
+    pub fn latest(&self, policy: &PrereleasePolicy<'_>) -> Option<&Version> {
+        // Keep the policy borrow independent of the returned release.
+        self.entries
+            .iter()
+            .rfind(|entry| self.is_candidate(entry, policy))
+            .map(|entry| &entry.version)
+    }
+
+    fn is_candidate(&self, entry: &ParsedRelease, policy: &PrereleasePolicy<'_>) -> bool {
+        entry.withdrawal.is_none()
+            && (self.include_prerelease || policy.admits(&entry.version, self.syntax))
+    }
+
+    pub(crate) fn syntax(&self) -> RequirementSyntax {
+        self.syntax
+    }
+
+    /// Releases equal to `version` under the same ordering that sorted them.
+    fn matching(&self, version: &Version) -> std::slice::Iter<'_, ParsedRelease> {
+        let start = self
+            .entries
+            .partition_point(|entry| self.syntax.compare(&entry.version, version).is_lt());
+        let end = start
+            + self.entries[start..]
+                .partition_point(|entry| self.syntax.compare(&entry.version, version).is_eq());
+        self.entries[start..end].iter()
+    }
+
+    pub fn published_at(&self, version: &Version) -> Option<&str> {
+        self.matching(version)
+            .filter_map(|entry| entry.published_at.as_deref())
+            .min()
+    }
+
+    pub fn withdrawal(&self, version: &Version) -> Option<Withdrawal> {
+        let mut matching = self.matching(version);
+        let first = matching.next()?.withdrawal?;
+        matching
+            .all(|entry| entry.withdrawal == Some(first))
+            .then_some(first)
+    }
+}
+
+/// Parse registry releases before the caller applies its prerelease policy.
+/// An unreadable release that could supply a target makes latest unproven.
 pub fn package_info<'a>(
     registry: Registry,
     name: &str,
-    response_name: String,
     releases: impl IntoIterator<Item = Release<'a>>,
     include_prerelease: bool,
-) -> Result<PackageInfo, FetchError> {
+) -> Result<Releases, FetchError> {
     let syntax = match registry {
         Registry::CratesIo | Registry::Sparse => RequirementSyntax::Cargo,
         Registry::Npm => RequirementSyntax::Npm,
         Registry::PyPi => RequirementSyntax::Python,
     };
-    let mut versions: Vec<Version> = Vec::new();
-    let mut published_at = BTreeMap::new();
+    let mut versions = Vec::new();
     let mut unreadable = Vec::new();
     for release in releases {
         match release.version.parse::<Version>() {
-            Ok(version) => {
-                if let Some(date) = release.published_at {
-                    published_at.insert(syntax.release_key(&version), date.to_string());
-                }
-                versions.push(version);
-            }
-            Err(_) => unreadable.push(release.version),
+            Ok(version) => versions.push(ParsedRelease {
+                version,
+                published_at: release.published_at.map(str::to_owned),
+                withdrawal: release.withdrawal,
+            }),
+            Err(_) if release.withdrawal.is_none() => unreadable.push(release.version),
+            Err(_) => {}
         }
     }
     if versions.is_empty() || !unreadable.is_empty() {
@@ -268,29 +392,15 @@ pub fn package_info<'a>(
         error.unreadable_versions = unreadable.into_iter().map(str::to_owned).collect();
         return Err(error);
     }
-    versions.sort();
-    let latest_stable = versions
-        .iter()
-        .rfind(|version| !version.is_prerelease())
-        .cloned();
-    if !include_prerelease {
-        versions.retain(|version| !version.is_prerelease());
-    }
-    let latest = versions.last().cloned().ok_or_else(|| {
-        FetchError::new(
-            name,
-            FetchErrorKind::NoStableVersions,
-            format!(
-                "No stable versions found for '{name}' (use --pre-release to include pre-releases)"
-            ),
-        )
-    })?;
-    Ok(PackageInfo {
-        name: response_name,
-        versions,
-        latest,
-        latest_stable,
-        published_at,
+    versions.sort_by(|left, right| {
+        syntax
+            .compare(&left.version, &right.version)
+            .then_with(|| left.version.original.cmp(&right.version.original))
+    });
+    Ok(Releases {
+        entries: versions,
+        syntax,
+        include_prerelease,
     })
 }
 
@@ -336,9 +446,10 @@ mod tests {
         let releases = ["1.0.0", "not-a-version"].map(|version| Release {
             version,
             published_at: None,
+            withdrawal: None,
         });
-        let error = package_info(Registry::Npm, "demo", "demo".to_string(), releases, false)
-            .expect_err("latest is unproven");
+        let error =
+            package_info(Registry::Npm, "demo", releases, false).expect_err("latest is unproven");
         assert_eq!(error.kind, FetchErrorKind::Parse);
         assert!(error.detail.contains("not-a-version"));
         assert_eq!(error.unreadable_versions, ["not-a-version"]);

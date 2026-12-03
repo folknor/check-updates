@@ -1,8 +1,8 @@
+use crate::fetch::{PrereleasePolicy, Withdrawal};
 use crate::version::RequirementSyntax;
 use crate::{DependencyResolver, PackageInfo, UpdateSeverity, Version};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
-use std::cmp::Ordering;
 use std::fmt;
 
 /// A terminal suggestion for a global install.
@@ -131,6 +131,11 @@ pub enum Verdict {
         target: Version,
         latest: Version,
         severity: UpdateSeverity,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        installed_withdrawal: Option<Withdrawal>,
+    },
+    Withdrawn {
+        installed_withdrawal: Withdrawal,
     },
     SourceDrift {
         commits_behind: u64,
@@ -159,7 +164,8 @@ impl Verdict {
         info: Option<&PackageInfo>,
         same_major: bool,
     ) -> Self {
-        Self::registry_by(installed, info, same_major, Version::cmp)
+        let syntax = info.map_or(RequirementSyntax::Python, PackageInfo::syntax);
+        Self::registry_with_syntax(installed, info, same_major, syntax)
     }
 
     /// Compare registry releases using the ecosystem's version precedence.
@@ -169,17 +175,6 @@ impl Verdict {
         same_major: bool,
         syntax: RequirementSyntax,
     ) -> Self {
-        Self::registry_by(installed, info, same_major, |left, right| {
-            syntax.compare(left, right)
-        })
-    }
-
-    fn registry_by(
-        installed: Option<&Version>,
-        info: Option<&PackageInfo>,
-        same_major: bool,
-        compare: impl Fn(&Version, &Version) -> Ordering,
-    ) -> Self {
         let Some(installed) = installed else {
             return Self::NotChecked {
                 reason: "installed version unavailable",
@@ -188,37 +183,53 @@ impl Verdict {
         let Some(info) = info else {
             return Self::unknown("registry lookup failed");
         };
+        let policy = PrereleasePolicy::new(Some(installed), None, None);
+        let withdrawal = info.withdrawal(installed);
+        let Some(latest) = info.latest(&policy) else {
+            return withdrawal.map_or_else(
+                || Self::unknown("no eligible release"),
+                |installed_withdrawal| Self::Withdrawn {
+                    installed_withdrawal,
+                },
+            );
+        };
         let target = if same_major {
-            info.versions
-                .iter()
-                .filter(|version| version.major == installed.major)
-                .max_by(|left, right| compare(left, right))
+            info.candidates(&policy)
+                .rfind(|version| version.major == installed.major)
                 .unwrap_or(installed)
         } else {
-            &info.latest
+            latest
         };
-        let newer_target = Some(target).filter(|target| compare(target, installed).is_gt());
-        let severity = DependencyResolver::calculate_severity(Some(installed), newer_target);
-        Self::registry_comparison(target, &info.latest, severity)
+        let severity = DependencyResolver::calculate_severity_with_syntax(
+            Some(installed),
+            Some(target),
+            syntax,
+        );
+        Self::registry_comparison(target, latest, severity, withdrawal)
     }
 
     pub fn compare(installed: &Version, target: &Version, latest: &Version) -> Self {
         let severity = DependencyResolver::calculate_severity(Some(installed), Some(target));
-        Self::registry_comparison(target, latest, severity)
+        Self::registry_comparison(target, latest, severity, None)
     }
 
     fn registry_comparison(
         target: &Version,
         latest: &Version,
         severity: Option<UpdateSeverity>,
+        withdrawal: Option<Withdrawal>,
     ) -> Self {
-        match severity {
-            Some(severity) => Self::Outdated {
+        match (severity, withdrawal) {
+            (Some(severity), installed_withdrawal) => Self::Outdated {
                 target: target.clone(),
                 latest: latest.clone(),
                 severity,
+                installed_withdrawal,
             },
-            None => Self::Current {
+            (None, Some(installed_withdrawal)) => Self::Withdrawn {
+                installed_withdrawal,
+            },
+            (None, None) => Self::Current {
                 comparison: CurrentComparison::Registry {
                     target: target.clone(),
                 },
@@ -253,6 +264,19 @@ impl Verdict {
 
     pub fn can_upgrade(&self) -> bool {
         matches!(self, Self::Outdated { .. } | Self::SourceDrift { .. })
+    }
+
+    pub fn installed_withdrawal(&self) -> Option<Withdrawal> {
+        match self {
+            Self::Outdated {
+                installed_withdrawal,
+                ..
+            } => *installed_withdrawal,
+            Self::Withdrawn {
+                installed_withdrawal,
+            } => Some(*installed_withdrawal),
+            _ => None,
+        }
     }
 
     pub fn reason(&self) -> Option<&'static str> {
@@ -332,6 +356,21 @@ impl<P: Serialize> Serialize for GlobalCheck<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::{Registry, Release, package_info};
+
+    fn registry_info(registry: Registry, versions: &[&str]) -> PackageInfo {
+        package_info(
+            registry,
+            "test",
+            versions.iter().map(|version| Release {
+                version,
+                published_at: None,
+                withdrawal: None,
+            }),
+            false,
+        )
+        .expect("valid releases")
+    }
 
     #[test]
     fn renders_shell_arguments_and_working_directory_once() {
@@ -350,17 +389,11 @@ mod tests {
         let installed = "1.2.0-rc1".parse().expect("valid installed version");
         let target: Version = "1.2.0".parse().expect("valid target");
         let latest: Version = "2.0.0".parse().expect("valid latest");
-        let info = PackageInfo {
-            name: "test".to_string(),
-            versions: vec![target.clone(), latest.clone()],
-            latest: latest.clone(),
-            latest_stable: Some(latest.clone()),
-            published_at: Default::default(),
-        };
+        let info = registry_info(Registry::PyPi, &["1.2.0", "2.0.0"]);
 
         assert!(matches!(
             Verdict::registry(Some(&installed), Some(&info), true),
-            Verdict::Outdated { target: selected, latest: available, severity: UpdateSeverity::Patch }
+            Verdict::Outdated { target: selected, latest: available, severity: UpdateSeverity::Patch, .. }
                 if selected == target && available == latest
         ));
 
@@ -373,14 +406,7 @@ mod tests {
     #[test]
     fn cargo_registry_ignores_build_metadata_when_checking_for_updates() {
         let installed = "0.9.34".parse().expect("valid installed version");
-        let latest: Version = "0.9.34+deprecated".parse().expect("valid latest version");
-        let mut info = PackageInfo {
-            name: "test".to_string(),
-            versions: vec![latest.clone()],
-            latest: latest.clone(),
-            latest_stable: Some(latest),
-            published_at: Default::default(),
-        };
+        let info = registry_info(Registry::CratesIo, &["0.9.34+deprecated"]);
 
         for same_major in [false, true] {
             let verdict = Verdict::registry_with_syntax(
@@ -390,13 +416,11 @@ mod tests {
                 RequirementSyntax::Cargo,
             );
             assert!(matches!(verdict, Verdict::Current { .. }));
-            assert!(Verdict::registry(Some(&installed), Some(&info), same_major).can_upgrade());
+            assert!(!Verdict::registry(Some(&installed), Some(&info), same_major).can_upgrade());
         }
 
         let next: Version = "0.9.35+build".parse().expect("valid next version");
-        info.versions.push(next.clone());
-        info.latest = next.clone();
-        info.latest_stable = Some(next.clone());
+        let info = registry_info(Registry::CratesIo, &["0.9.34+deprecated", "0.9.35+build"]);
         let verdict = Verdict::registry_with_syntax(
             Some(&installed),
             Some(&info),
@@ -405,9 +429,40 @@ mod tests {
         );
         assert!(matches!(
             verdict,
-            Verdict::Outdated { target, latest, severity: UpdateSeverity::Patch }
+            Verdict::Outdated { target, latest, severity: UpdateSeverity::Patch, .. }
                 if target == next && latest == next
         ));
+    }
+
+    #[test]
+    fn registry_verdict_reports_withdrawal_with_or_without_an_update() {
+        let installed = "2.0.0-rc.1".parse().expect("valid installed version");
+        for next in [None, Some("2.0.0-rc.5")] {
+            let info = package_info(
+                Registry::Npm,
+                "test",
+                std::iter::once(Release {
+                    version: "2.0.0-rc.1",
+                    published_at: None,
+                    withdrawal: Some(Withdrawal::Deprecated),
+                })
+                .chain(next.map(|version| Release {
+                    version,
+                    published_at: None,
+                    withdrawal: None,
+                })),
+                false,
+            )
+            .expect("valid releases");
+            let verdict = Verdict::registry(Some(&installed), Some(&info), false);
+            assert!(verdict.needs_attention());
+            assert_eq!(verdict.installed_withdrawal(), Some(Withdrawal::Deprecated));
+            assert_eq!(
+                verdict.target().map(|version| version.original.as_str()),
+                next
+            );
+            assert_eq!(verdict.can_upgrade(), next.is_some());
+        }
     }
 
     #[test]

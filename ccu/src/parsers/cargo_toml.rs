@@ -1,13 +1,14 @@
 use super::{Dependency, DependencyParser};
-use anyhow::{Context, Result};
+use crate::detector::ManifestSnapshot;
+use anyhow::Result;
 use check_updates_core::VersionSpec;
 use check_updates_core::manifest::{ManifestSource, toml_string_span};
 use check_updates_core::types::Source;
 use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 use toml::Value;
 
 /// Parser for Cargo.toml files
@@ -23,24 +24,22 @@ struct WorkspaceManifest {
 }
 
 struct Manifest {
-    path: PathBuf,
-    parsed: Value,
-    document: Option<toml_edit::Document<String>>,
+    snapshot: ManifestSnapshot,
+    document: Option<toml_edit::Document<Arc<str>>>,
     source: Option<ManifestSource>,
 }
 
 impl Manifest {
-    fn load(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        let parsed = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse TOML in {}", path.display()))?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            parsed,
-            source: ManifestSource::new(path, &content),
-            document: toml_edit::Document::parse(content).ok(),
-        })
+    fn from_snapshot(snapshot: ManifestSnapshot) -> Self {
+        // The semantic values are shared with discovery. The editing document
+        // supplies spans into the original text for precise write-back.
+        let source = ManifestSource::new(&snapshot.path, &snapshot.content);
+        let document = toml_edit::Document::parse(Arc::clone(&snapshot.content)).ok();
+        Self {
+            snapshot,
+            document,
+            source,
+        }
     }
 }
 
@@ -93,17 +92,26 @@ impl CargoTomlParser {
 
     /// Load the root manifest before parsing packages that inherit from it.
     pub fn load_workspace_deps(&mut self, root_cargo_toml: &Path) -> Result<()> {
-        let manifest = Manifest::load(root_cargo_toml)?;
+        self.load_workspace_snapshot(ManifestSnapshot::load(root_cargo_toml)?);
+        Ok(())
+    }
+
+    /// Load workspace dependencies from the snapshot selected by discovery.
+    pub fn load_workspace_snapshot(&mut self, snapshot: ManifestSnapshot) {
+        let manifest = Manifest::from_snapshot(snapshot);
         let dependencies = Self::workspace_declarations(&manifest);
         self.workspace = Some(WorkspaceManifest {
             manifest,
             dependencies,
         });
-        Ok(())
     }
 
     pub fn workspace_redirection(&self) -> ManifestRedirection {
-        match self.workspace.as_ref().map(|root| &root.manifest.parsed) {
+        match self
+            .workspace
+            .as_ref()
+            .map(|root| &root.manifest.snapshot.parsed)
+        {
             Some(root) if root.get("patch").is_some() => ManifestRedirection::Patch,
             Some(root) if root.get("replace").is_some() => ManifestRedirection::Replace,
             _ => ManifestRedirection::None,
@@ -113,6 +121,7 @@ impl CargoTomlParser {
     fn workspace_declarations(manifest: &Manifest) -> BTreeMap<String, ParsedDeclaration> {
         let section = ["workspace", "dependencies"];
         let Some(deps) = manifest
+            .snapshot
             .parsed
             .get("workspace")
             .and_then(|workspace| workspace.get("dependencies"))
@@ -165,7 +174,7 @@ impl CargoTomlParser {
                     ),
                 };
                 Err(Box::new(Unchecked::new(
-                    &manifest.path,
+                    &manifest.snapshot.path,
                     &section.join("."),
                     key,
                     value.to_string(),
@@ -198,7 +207,7 @@ impl CargoTomlParser {
                     _ => "expected a version string or a dependency table",
                 };
                 return Err(Box::new(Unchecked::new(
-                    &manifest.path,
+                    &manifest.snapshot.path,
                     &section.join("."),
                     key,
                     value.to_string(),
@@ -249,7 +258,7 @@ impl CargoTomlParser {
             dep: Dependency {
                 name,
                 version_spec,
-                source_file: manifest.path.clone(),
+                source_file: manifest.snapshot.path.clone(),
                 line_number,
                 original_line,
                 location,
@@ -312,7 +321,7 @@ impl CargoTomlParser {
     }
 
     fn declaration_item<'a>(
-        doc: &'a toml_edit::Document<String>,
+        doc: &'a toml_edit::Document<Arc<str>>,
         section_path: &[&str],
         key: &str,
     ) -> Option<(&'a toml_edit::Key, &'a toml_edit::Item)> {
@@ -338,18 +347,33 @@ impl CargoTomlParser {
 
     /// Every declaration in `path`, including entries that could not be read.
     pub fn parse_all(&self, path: &Path) -> Result<ParsedDeclarations<Declaration>> {
-        let loaded;
-        let workspace = self
+        if let Some(root) = self
             .workspace
             .as_ref()
-            .filter(|root| root.manifest.path == path);
-        let manifest = if let Some(root) = workspace {
-            &root.manifest
-        } else {
-            loaded = Manifest::load(path)?;
-            &loaded
-        };
-        let parsed = &manifest.parsed;
+            .filter(|root| root.manifest.snapshot.path == path)
+        {
+            return Ok(self.parse_manifest(&root.manifest, Some(root)));
+        }
+        Ok(self.parse_snapshot(&ManifestSnapshot::load(path)?))
+    }
+
+    /// Parse declarations and write locations from the manifest discovered on disk.
+    pub fn parse_snapshot(&self, snapshot: &ManifestSnapshot) -> ParsedDeclarations<Declaration> {
+        if let Some(root) = self.workspace.as_ref().filter(|root| {
+            let loaded = &root.manifest.snapshot;
+            loaded.path == snapshot.path && Arc::ptr_eq(&loaded.parsed, &snapshot.parsed)
+        }) {
+            return self.parse_manifest(&root.manifest, Some(root));
+        }
+        self.parse_manifest(&Manifest::from_snapshot(snapshot.clone()), None)
+    }
+
+    fn parse_manifest(
+        &self,
+        manifest: &Manifest,
+        workspace: Option<&WorkspaceManifest>,
+    ) -> ParsedDeclarations<Declaration> {
+        let parsed = &manifest.snapshot.parsed;
         let consumer = parsed
             .get("package")
             .and_then(|p| p.get("name"))
@@ -397,7 +421,7 @@ impl CargoTomlParser {
                 Err(unchecked) => parsed.1.push(*unchecked),
             }
         }
-        Ok(parsed)
+        parsed
     }
 }
 
@@ -425,6 +449,45 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
+
+    #[test]
+    fn discovery_snapshots_supply_member_and_workspace_declarations() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let root_manifest = root.join("Cargo.toml");
+        let member = root.join("member");
+        let member_manifest = member.join("Cargo.toml");
+        fs::create_dir(&member)?;
+        fs::write(
+            &root_manifest,
+            "[workspace]\nmembers = [\"member\"]\n[workspace.dependencies]\nserde = \"1\"\n",
+        )?;
+        fs::write(
+            &member_manifest,
+            "[package]\nname = \"member\"\n[dependencies]\nserde.workspace = true\n",
+        )?;
+
+        let detector = crate::detector::ProjectDetector::new(member);
+        let (manifests, workspace, workspace_manifest) = detector.detect_with_manifests()?;
+        assert_eq!(workspace.root, root);
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].path(), member_manifest);
+
+        fs::write(&root_manifest, "[invalid")?;
+        fs::write(&member_manifest, "[invalid")?;
+        let mut parser = CargoTomlParser::new();
+        parser.load_workspace_snapshot(workspace_manifest.expect("workspace snapshot"));
+        let (declarations, unchecked) = parser.parse_snapshot(&manifests[0]);
+        assert!(unchecked.is_empty());
+        assert_eq!(declarations.len(), 1);
+        let inherited = &declarations[0];
+        assert_eq!(inherited.consumer.as_deref(), Some("member"));
+        assert_eq!(inherited.requirement, "1");
+        assert_eq!(inherited.dep.source_file, root_manifest);
+        assert_eq!(inherited.dep.line_number, Some(4));
+        assert!(inherited.dep.declaration_id().is_some());
+        Ok(())
+    }
 
     // A root package that inherits its own [workspace.dependencies] entry shares
     // the write declaration (same file and line) with every inheriting member,

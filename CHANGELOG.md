@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` checks `registry = "name"` dependencies against that registry's sparse index, found through Cargo configuration (`CARGO_REGISTRIES_<NAME>_INDEX`, `.cargo/config.toml` in the workspace root and its ancestors, then Cargo home). They used to be checked against the crates.io crate of the same name. Registries that require authentication, git-protocol indexes, unconfigured names, `registry-index` and unreadable configuration are listed as not checked, with the reason. Rows from a non-default registry show it after the crate name, and `--json` carries `registry` on the dependency and its errors.
 - `ncu` reads `npm-shrinkwrap.json`, preferring it over `package-lock.json` as npm does.
 - **JSON:** every check carries `installed_status` (`locked`, `declared` or `unknown`) and, when unknown, `installed_unknown_reason`. `ncu --json` adds a top-level `warnings` array.
+- **JSON:** project reports from `ccu`, `ncu`, and `pcu` carry a top-level `writes` array with one entry per declaration submitted under `-u`: its `declaration` (`file`, `start`, `end`) and a `status` of `written`, `unchanged`, `failed` (with `reason`), or `skipped`. It is emitted even when a write fails, and the process still exits nonzero.
 
 ### Changed
 - `ccu -g` GitHub requests use the shared HTTP client, current tool version, and 30-second timeout.
@@ -22,13 +23,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- Cargo and npm version comparisons use SemVer prerelease precedence for tags such as `-r1`, `-post1`, and `-canary`.
+- Python release ordering and matching treat `c`, `pre`, and `preview` as aliases of `rc`.
+- Python ordered requirements ignore candidate local labels and apply PEP 440 exclusions at strict bounds, so `<=1.0` accepts `1.0+cpu` and `>1.0` excludes `1.0.post1`.
+- Manifest updates now recheck the parsed file contents after syncing the replacement, immediately before renaming it, and write a symlinked manifest through its target.
+- `pcu` reports requirements and constraints includes that resolve outside the project directory as unchecked and leaves their files untouched.
+- `pcu` reports unreadable `pyproject.toml` files as errors, in `--json` too, instead of silently skipping them, and still checks the project's other manifests.
+- `-u` lists under "Dependencies updated" only declarations whose bytes were written, so byte-identical rewrites and failed writes are no longer claimed. On a partial failure the files already written, the `cargo update` hint, and install or sync advice are still printed before the error.
+- `pcu` no longer discovers or parses `Pipfile.lock`. Its governing `Pipfile` manifest is unsupported.
+- `ncu` checks explicit `npm:` aliases even without a lock file when Yarn sets a non-npm `defaultProtocol` and the aliases use the public npm registry.
 - `pcu` reports conflicting lock pins as unknown, uses a proven uv project edge for installed versions, and excludes native conda records from Python installed-version checks.
 - `ccu` reports missing or invalid dependency versions and unresolved workspace dependencies. `pcu` reports malformed requirements, unnamed direct references, editable installs, skipped requirements includes, and Poetry constraint lists. Project JSON uses shared unchecked declaration fields across all three tools and retains the `registry_unsupported` kind.
 - `ncu` preserves the meaning and precision of partial npm versions such as `18` and `1.2` when matching and rewriting requirements, so an in-range release such as `18.3.1` is no longer skipped.
 - `ccu` preserves the precision of short Cargo requirements such as `0` and `=1.2` when matching and rewriting them, so an in-range release such as `0.5.2` for `^0` is no longer skipped.
 - `ccu -g` reports path installs whose Git worktree cannot be found.
 - `ccu -g` reports a missing or invalid install table in an existing `.crates.toml`.
+- `ccu`, `ncu`, and `pcu` find newer prereleases of an installed prerelease in the same release series without requiring `--pre-release`.
+- Project and global checks flag yanked installed releases and deprecated npm installs, even when there is no newer eligible target.
+- Registry fetch errors in `--json` include the complete `unreadable_versions` list when available.
 - `pcu -g` reports malformed uv tool listings.
+- `pcu -g` reports diagnostics from successful `uv tool list` runs while still checking the tools uv lists.
 - `pcu -g` reports unreadable versions in recognized uv Python listings.
 - `pcu -g` keeps identifiable Python package installs with unreadable dist-info versions.
 - `ccu` follows Cargo config includes for project registries, patches, and global install roots.

@@ -16,7 +16,7 @@
 //! and Cargo.lock records the original source identity.
 
 use check_updates_core::fetch::{
-    FetchClient, FetchError, FetchErrorKind, Registry, Release, classify_status,
+    FetchClient, FetchError, FetchErrorKind, Registry, Release, Withdrawal, classify_status,
     classify_transport, package_info,
 };
 use check_updates_core::{PackageInfo, Version};
@@ -524,22 +524,16 @@ fn parse_index_file(
                     record.vers
                 ))
             })?;
-        } else {
-            candidates.push(record.vers);
         }
+        candidates.push((record.vers, record.yanked));
     }
 
-    let candidates = candidates.iter().map(|version| Release {
+    let candidates = candidates.iter().map(|(version, yanked)| Release {
         version,
         published_at: None,
+        withdrawal: yanked.then_some(Withdrawal::Yanked),
     });
-    package_info(
-        Registry::Sparse,
-        name,
-        name.to_string(),
-        candidates,
-        include_prerelease,
-    )
+    package_info(Registry::Sparse, name, candidates, include_prerelease)
 }
 
 /// Reads crates from sparse registry indexes.
@@ -716,6 +710,7 @@ impl SparseClient {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use check_updates_core::fetch::PrereleasePolicy;
     use tempfile::TempDir;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -789,18 +784,31 @@ mod tests {
 {"name":"foo","vers":"1.0.5","yanked":false,"v":2}
 "#;
         let info = parse_index_file("foo", body, false).unwrap();
-        assert_eq!(info.latest.to_string(), "1.0.5");
-        assert_eq!(info.versions.len(), 2);
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .to_string(),
+            "1.0.5"
+        );
+        assert_eq!(info.candidates(&PrereleasePolicy::default()).count(), 2);
+        assert_eq!(
+            info.withdrawal(&"1.1.0+build".parse().unwrap()),
+            Some(Withdrawal::Yanked)
+        );
     }
 
     #[test]
-    fn prerelease_only_index_explains_how_to_enable_prereleases() {
+    fn prerelease_only_index_preserves_releases() {
         let body = r#"{"name":"foo","vers":"1.0.0-rc.1","yanked":false}"#;
-        let error = parse_index_file("foo", body, false).expect_err("prereleases are disabled");
-        assert_eq!(error.kind, FetchErrorKind::NoStableVersions);
-        assert!(error.detail.contains("--pre-release"));
+        let info = parse_index_file("foo", body, false).expect("registry answered");
+        assert!(info.latest(&PrereleasePolicy::default()).is_none());
         let info = parse_index_file("foo", body, true).expect("prereleases are enabled");
-        assert_eq!(info.latest.original, "1.0.0-rc.1");
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.0.0-rc.1"
+        );
     }
 
     // An unreadable record fails the whole lookup: it might be the newest.

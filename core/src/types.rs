@@ -1,8 +1,7 @@
 pub use crate::installed::Installed;
 use crate::manifest::{DeclarationId, RequirementLocation};
-use crate::version::{Version, VersionSpec, WritableSpec};
+use crate::version::{RequirementSyntax, Version, VersionSpec, WritableSpec};
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// The upstream package identity within an ecosystem.
@@ -130,26 +129,8 @@ pub fn has_pip_hash(line: &str) -> bool {
         .any(|token| token == "--hash" || token.starts_with("--hash="))
 }
 
-/// Package information from a registry (generic across ecosystems).
-///
-/// Global verdicts consume the public version fields directly, and their
-/// fixtures construct this type by literal. Replacing these fields with a
-/// private release collection requires migrating those callers together.
-#[derive(Debug, Clone)]
-pub struct PackageInfo {
-    /// Registry response name, retained for compatibility with fixture literals.
-    pub name: String,
-    /// All available versions (sorted ascending)
-    pub versions: Vec<Version>,
-    /// Latest version (may include pre-releases based on settings)
-    pub latest: Version,
-    /// Latest stable version, retained for compatibility with fixture literals.
-    pub latest_stable: Option<Version>,
-    /// Publish date (ISO-8601 string) keyed by parsed release identity.
-    /// Populated by registry clients; may be empty for any version the
-    /// registry did not surface a date for.
-    pub published_at: BTreeMap<Version, String>,
-}
+/// A registry answer with release metadata and the client's prerelease setting.
+pub type PackageInfo = crate::fetch::Releases;
 
 /// Severity of an update
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -264,8 +245,8 @@ pub struct DependencyCheck {
     /// spec and the unrestricted answer would just repeat `latest`. See
     /// `DependencyResolver::calculate_in_range` for the full reasoning.
     pub in_range: Option<Version>,
-    /// Absolute latest version
-    pub latest: Version,
+    /// Highest eligible registry release, when one exists.
+    pub latest: Option<Version>,
     /// The target version for display (in_range if available, else latest)
     pub target: Option<Version>,
     /// The validated replacement that admits `target` under the patch and
@@ -275,6 +256,8 @@ pub struct DependencyCheck {
     pub severity: Option<UpdateSeverity>,
     /// The validated replacement that admits `latest` under `--force`
     pub force_spec: Option<WritableSpec>,
+    /// Registry withdrawal of the verified installed release, when known.
+    pub installed_withdrawal: Option<crate::fetch::Withdrawal>,
     /// ISO-8601 publish date of the installed version (registry data).
     ///
     /// Omitted from the report when absent; the omission is implemented by the
@@ -299,9 +282,7 @@ pub struct DependencyCheck {
     /// asked about and got no answer.
     ///
     /// Consumers must not read `has_update: false` on such a row as "up to
-    /// date". The report emits `latest: null` for it, because the in-memory
-    /// `latest` is only a placeholder here (see [`DependencyCheck::unchecked`]),
-    /// never a version the registry returned.
+    /// date". A successful lookup can also have no eligible latest release.
     pub check_failed: bool,
 }
 
@@ -317,17 +298,13 @@ pub struct DependencyCheck {
 /// absent, which in JSON-consuming languages is the same falsy value);
 /// `blocked_reason` appears only when there is one. A row with no target is
 /// trivially `updatable: true` - nothing is being withheld from it.
-///
-/// `check_failed` is always emitted for the same reason `updatable` is, and it
-/// is the field that qualifies every other one: when it is true, `latest` is
-/// serialized as `null` rather than as the placeholder the struct carries, so a
-/// consumer cannot mistake an unanswered lookup for a registry answer.
 impl Serialize for DependencyCheck {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
         let blocker = self.update_blocker();
-        let optional = usize::from(self.installed_released_at.is_some())
+        let optional = usize::from(self.installed_withdrawal.is_some())
+            + usize::from(self.installed_released_at.is_some())
             + usize::from(self.target_released_at.is_some())
             + usize::from(self.latest_released_at.is_some())
             + usize::from(blocker.is_some());
@@ -354,6 +331,9 @@ impl Serialize for DependencyCheck {
         if let Some(blocker) = blocker {
             state.serialize_field("blocked_reason", &blocker)?;
         }
+        if let Some(withdrawal) = self.installed_withdrawal {
+            state.serialize_field("installed_withdrawal", &withdrawal)?;
+        }
         if let Some(released_at) = &self.installed_released_at {
             state.serialize_field("installed_released_at", released_at)?;
         }
@@ -369,30 +349,17 @@ impl Serialize for DependencyCheck {
 
 impl DependencyCheck {
     /// A check for a dependency the registry never answered for.
-    ///
-    /// Every resolved field is left empty: there is no target, no severity and
-    /// no spec to write, because nothing was resolved. `latest` cannot be left
-    /// empty - it is not an `Option`, and the three CLI tables read it - so it
-    /// is filled with the best version already in hand (the installed one, else
-    /// the version the declaration names, else `0.0.0`) purely as a placeholder.
-    /// It is never reported: [`DependencyCheck::reported_latest`] returns `None`
-    /// for a failed check and the JSON carries `latest: null`.
     pub fn unchecked(dependency: &Dependency, installed: Installed) -> Self {
-        let placeholder = installed
-            .version()
-            .or_else(|| dependency.version_spec.base_version())
-            .cloned()
-            .unwrap_or_else(|| Version::new(0, 0, 0));
-
         Self {
             dependency: dependency.clone(),
             installed,
             in_range: None,
-            latest: placeholder,
+            latest: None,
             target: None,
             target_spec: None,
             severity: None,
             force_spec: None,
+            installed_withdrawal: None,
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -400,15 +367,12 @@ impl DependencyCheck {
         }
     }
 
-    /// The latest version as it may be reported to a user or a consumer:
-    /// `None` when the lookup failed, because the `latest` field holds a
-    /// placeholder in that case and printing it would invent a registry answer.
     pub fn reported_latest(&self) -> Option<&Version> {
-        if self.check_failed {
-            None
-        } else {
-            Some(&self.latest)
-        }
+        self.latest.as_ref()
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        self.has_update() || self.installed_withdrawal.is_some() || self.latest.is_none()
     }
 
     /// Check if this dependency has any update available
@@ -425,10 +389,11 @@ impl DependencyCheck {
             return None;
         }
         match (mode, self.severity) {
-            (UpdateMode::Latest, _) => self
-                .force_spec
-                .as_ref()
-                .filter(|spec| spec.targets(&self.latest)),
+            (UpdateMode::Latest, _) => self.force_spec.as_ref().filter(|spec| {
+                self.latest
+                    .as_ref()
+                    .is_some_and(|latest| spec.targets(latest))
+            }),
             (_, Some(UpdateSeverity::Patch)) | (UpdateMode::Minor, Some(UpdateSeverity::Minor)) => {
                 let target = self.target.as_ref()?;
                 self.target_spec
@@ -471,7 +436,11 @@ impl DependencyCheck {
             .target_spec
             .as_ref()
             .is_some_and(|spec| spec.targets(target))
-            || (target.original == self.latest.original && self.will_update(UpdateMode::Latest))
+            || (self
+                .latest
+                .as_ref()
+                .is_some_and(|latest| target.original == latest.original)
+                && self.will_update(UpdateMode::Latest))
         {
             return None;
         }
@@ -488,10 +457,20 @@ impl DependencyCheck {
         if self.check_failed {
             return false;
         }
-        match &self.target {
-            Some(target) => self.latest > *target,
-            None => false,
-        }
+        let syntax = match self.dependency.source {
+            Source::CratesIo
+            | Source::CargoRegistry(_)
+            | Source::CargoRegistryIndex
+            | Source::InvalidCargoRegistry => RequirementSyntax::Cargo,
+            Source::Npm => RequirementSyntax::Npm,
+            // Only registry-resolved rows reach here; the shared non-registry
+            // sources are unchecked and returned above.
+            _ => RequirementSyntax::Python,
+        };
+        self.latest
+            .as_ref()
+            .zip(self.target.as_ref())
+            .is_some_and(|(latest, target)| syntax.compare(latest, target).is_gt())
     }
 
     /// The version comparisons start from. See [`Installed::current`].
@@ -503,7 +482,6 @@ impl DependencyCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::version::RequirementSyntax;
 
     fn check(severity: UpdateSeverity) -> DependencyCheck {
         let target = Version::new(7, 0, 0);
@@ -521,7 +499,7 @@ mod tests {
             },
             installed: Installed::Locked(Version::new(6, 0, 0)),
             in_range: None,
-            latest: target.clone(),
+            latest: Some(target.clone()),
             target: Some(target.clone()),
             target_spec: VersionSpec::Caret(target.clone()).rewrite(
                 &target,
@@ -534,6 +512,7 @@ mod tests {
                 UpdateMode::Latest,
                 RequirementSyntax::Cargo,
             ),
+            installed_withdrawal: None,
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,
@@ -747,8 +726,9 @@ mod tests {
     #[test]
     fn unrewritable_spec_never_updates() {
         let mut major = check(UpdateSeverity::Major);
-        major.force_spec =
-            VersionSpec::Any.rewrite(&major.latest, UpdateMode::Latest, RequirementSyntax::Cargo);
+        major.force_spec = major.latest.as_ref().and_then(|latest| {
+            VersionSpec::Any.rewrite(latest, UpdateMode::Latest, RequirementSyntax::Cargo)
+        });
         assert!(!major.will_update(UpdateMode::Latest));
     }
 }

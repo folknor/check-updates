@@ -1,7 +1,7 @@
 use anyhow::Result;
 use check_updates_core::PackageInfo;
 use check_updates_core::fetch::{
-    FetchClient, Registry, Release, classify_status, classify_transport, package_info,
+    FetchClient, Registry, Release, Withdrawal, classify_status, classify_transport, package_info,
 };
 use check_updates_core::types::{PackageId, Source};
 use reqwest::StatusCode;
@@ -129,25 +129,22 @@ impl PyPiClient {
                 format!("PyPI returned metadata for '{response_name}' when asked for '{name}'"),
             ));
         }
-        let releases = pypi_data.releases.iter().filter_map(|(version, files)| {
-            if files.iter().all(|file| file.yanked.unwrap_or(false)) {
-                return None;
-            }
-            Some(Release {
+        let releases = pypi_data
+            .releases
+            .iter()
+            .filter(|(_, files)| !files.is_empty())
+            .map(|(version, files)| Release {
                 version,
                 published_at: files
                     .iter()
                     .filter_map(|file| file.upload_time_iso_8601.as_deref())
                     .min(),
-            })
-        });
-        package_info(
-            Registry::PyPi,
-            name,
-            response_name,
-            releases,
-            self.include_prerelease,
-        )
+                withdrawal: files
+                    .iter()
+                    .all(|file| file.yanked.unwrap_or(false))
+                    .then_some(Withdrawal::Yanked),
+            });
+        package_info(Registry::PyPi, name, releases, self.include_prerelease)
     }
 
     /// Fetch multiple packages concurrently
@@ -249,6 +246,7 @@ impl Clone for PyPiClient {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use check_updates_core::fetch::PrereleasePolicy;
 
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -271,8 +269,12 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(info.name, "demo");
-        assert_eq!(info.latest.original, "1.0.0");
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.0.0"
+        );
     }
 
     #[tokio::test]
@@ -316,8 +318,16 @@ mod tests {
         let info = client
             .build_package_info("demo", parse_fixture(FIXTURE))
             .expect("builds");
-        assert_eq!(info.latest.original, "1.0.0");
-        assert!(info.versions.iter().all(|v| !v.is_prerelease()));
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.0.0"
+        );
+        assert!(
+            info.candidates(&PrereleasePolicy::default())
+                .all(|v| !v.is_prerelease())
+        );
     }
 
     #[test]
@@ -327,10 +337,9 @@ mod tests {
             "info": { "name": "Demo.Project" },
             "releases": { "1.0.0": [ { "yanked": false } ] }
         }"#;
-        let info = client
+        client
             .build_package_info("demo_project", parse_fixture(json))
             .expect("equivalent names");
-        assert_eq!(info.name, "Demo.Project");
         let error = client
             .build_package_info("another-project", parse_fixture(json))
             .expect_err("unrelated package");
@@ -338,12 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn fixture_yanked_release_is_dropped() {
+    fn fixture_yanked_release_is_retained_but_ineligible() {
         let client = PyPiClient::new(false);
         let info = client
             .build_package_info("demo", parse_fixture(FIXTURE))
             .expect("builds");
-        assert!(!info.versions.iter().any(|v| v.original == "0.9.0"));
+        assert!(
+            !info
+                .candidates(&PrereleasePolicy::default())
+                .any(|v| v.original == "0.9.0")
+        );
+        assert_eq!(
+            info.withdrawal(&"0.9".parse().expect("valid version")),
+            Some(Withdrawal::Yanked)
+        );
     }
 
     #[test]
@@ -412,7 +429,13 @@ mod tests {
         assert!(results.failures.is_empty());
         assert_eq!(results.packages.len(), 2);
         for name in packages {
-            assert_eq!(results.packages[&name.name].latest.original, "1.0.0");
+            assert_eq!(
+                results.packages[&name.name]
+                    .latest(&PrereleasePolicy::default())
+                    .expect("eligible release")
+                    .original,
+                "1.0.0"
+            );
         }
         assert_eq!(progress_calls.load(Ordering::SeqCst), 2);
     }
@@ -445,7 +468,19 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(stable.latest.original, "1.0.0");
-        assert_eq!(prerelease.latest.original, "1.1.0b1");
+        assert_eq!(
+            stable
+                .latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.0.0"
+        );
+        assert_eq!(
+            prerelease
+                .latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.1.0b1"
+        );
     }
 }

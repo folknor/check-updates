@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
+use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{PackageInfo, Version};
 use serde::Serialize;
 use std::io::ErrorKind;
@@ -56,7 +57,12 @@ impl GlobalPackage {
 
     pub fn registry_verdict(&self, info: Option<&PackageInfo>, same_major: bool) -> Verdict {
         match self.origin {
-            Origin::Npm => Verdict::registry(self.installed_version.as_ref(), info, same_major),
+            Origin::Npm => Verdict::registry_with_syntax(
+                self.installed_version.as_ref(),
+                info,
+                same_major,
+                RequirementSyntax::Npm,
+            ),
             Origin::NonPublicRegistry => Verdict::NotChecked {
                 reason: "installed from outside the public npm registry",
             },

@@ -101,18 +101,6 @@ Reported by: version-model, registries, orchestration.
 
 Reported by: installed, manifests, orchestration.
 
-## STR-010 - Make a registry answer a type that holds its own invariants
-
-`PackageInfo.versions` is documented as sorted and is in practice filtered and non-empty; nothing enforces it. `latest` is a second copy of
-the last element. `latest_stable` and `name` are unused outside tests. Dates are now keyed by parsed version, and unreadable version strings
-are kept on `FetchError.unreadable_versions` but reach JSON only as a sample in `message`.
-
-**Move:** a non-empty, sorted `Releases` with private fields, each release carrying its version, date and withdrawal. `latest` becomes a query
-that needs a pre-release policy. This needs `core/src/global.rs` (which reads `.versions` and `.latest` and builds a fixture literally) and the
-three `main.rs` error serializers migrated with it.
-
-Reported by: version-model, registries.
-
 ## STR-016 - Make Python release data one value, and `PythonInfo` one answer
 
 `latest`, `latest_overall` and `latest_unknown_reason` only make sense together. `fetch_latest_python_versions` returns a swappable
@@ -246,9 +234,3 @@ Reported by: installed, manifests, registries, global, orchestration.
 
 Reported by: installed, version-model, manifests, registries, write-back, global, orchestration.
 
-## STR-034 - ccu's detector and dependency parser parse each manifest separately
-
-Discovery and workspace-root selection now share one parse, but the dependency parser in `ccu/src/parsers/cargo_toml.rs`
-loads its own snapshot of the same manifests. Sharing it needs changes to the detector and the parser together.
-
-Reported by: a wave fixer, while consolidating `[workspace.dependencies]` parsing.

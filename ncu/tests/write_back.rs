@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
-use check_updates_core::manifest::write_requirements;
+use check_updates_core::fetch::{Registry, Release, package_info};
+use check_updates_core::manifest::write_requirements_report;
 use check_updates_core::types::UpdateMode;
 use check_updates_core::version::RequirementSyntax;
-use check_updates_core::{DependencyResolver, Installed, PackageInfo, Version};
+use check_updates_core::{DependencyResolver, Installed, Version};
 use ncu::detector::ProjectDetector;
 use ncu::parsers::package_json::PackageJsonParser;
 use std::fs;
@@ -44,13 +45,18 @@ fn npm_manifest_text_to_text() {
                 .0
         };
         let latest = Version::new(1, 0, 1);
-        let info = PackageInfo {
-            name: "test".into(),
-            versions: vec![latest.clone()],
-            latest: latest.clone(),
-            latest_stable: Some(latest.clone()),
-            published_at: Default::default(),
-        };
+        let versions = [latest.clone()];
+        let info = package_info(
+            Registry::Npm,
+            "test",
+            versions.iter().map(|version| Release {
+                version: &version.original,
+                published_at: None,
+                withdrawal: None,
+            }),
+            false,
+        )
+        .unwrap();
         let apply = || {
             let checks: Vec<_> = parse()
                 .iter()
@@ -63,16 +69,23 @@ fn npm_manifest_text_to_text() {
                     )
                 })
                 .collect();
-            write_requirements(checks.iter().filter_map(|check| {
+            write_requirements_report(checks.iter().filter_map(|check| {
                 check
                     .dependency
                     .location
                     .as_ref()
                     .zip(check.writable_spec(UpdateMode::Patch))
             }))
-            .unwrap()
         };
-        assert_eq!(apply()[&path.canonicalize().unwrap()].len(), 1);
+        let report = apply();
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["outcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(json["outcomes"][0]["status"], "written");
+        assert_eq!(
+            report.modified_files()[&path.canonicalize().unwrap()].len(),
+            1
+        );
+        report.into_result().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         assert!(
             parse()
@@ -80,6 +93,8 @@ fn npm_manifest_text_to_text() {
                 .filter(|dep| dep.section.as_deref() == Some("dependencies"))
                 .all(|dep| dep.version_spec.satisfies(&latest))
         );
-        assert!(apply().is_empty());
+        let report = apply();
+        assert!(report.modified_files().is_empty());
+        report.into_result().unwrap();
     }
 }

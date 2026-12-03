@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
+use check_updates_core::fetch::{Registry, Release, package_info};
 use check_updates_core::manifest::write_requirements;
 use check_updates_core::types::UpdateMode;
 use check_updates_core::version::RequirementSyntax;
-use check_updates_core::{DependencyResolver, Installed, PackageInfo, Version};
+use check_updates_core::{DependencyResolver, Installed, Version};
 use pcu::detector::ProjectDetector;
 use pcu::parsers::{CondaParser, DependencyParser, PyProjectParser, RequirementsParser};
 use std::fs;
@@ -125,13 +126,18 @@ fn python_manifest_text_to_text() {
             } else {
                 Version::new(1, 0, 1)
             };
-            let info = PackageInfo {
-                name: "foo".into(),
-                versions: vec![latest.clone()],
-                latest: latest.clone(),
-                latest_stable: Some(latest.clone()),
-                published_at: Default::default(),
-            };
+            let versions = [latest.clone()];
+            let info = package_info(
+                Registry::PyPi,
+                "foo",
+                versions.iter().map(|version| Release {
+                    version: &version.original,
+                    published_at: None,
+                    withdrawal: None,
+                }),
+                false,
+            )
+            .unwrap();
             let apply = || {
                 let checks: Vec<_> = parse()
                     .iter()

@@ -2,10 +2,11 @@
 
 use ccu::detector::ProjectDetector;
 use ccu::parsers::CargoTomlParser;
+use check_updates_core::fetch::{Registry, Release, package_info};
 use check_updates_core::manifest::write_requirements;
 use check_updates_core::types::UpdateMode;
 use check_updates_core::version::RequirementSyntax;
-use check_updates_core::{DependencyResolver, Installed, PackageInfo, Version};
+use check_updates_core::{DependencyResolver, Installed, Version};
 use std::fs;
 
 #[test]
@@ -53,14 +54,18 @@ fn cargo_manifest_text_to_text() {
         assert_eq!(files.len(), 1);
         let manifest = &files[0].path;
         let parse = || CargoTomlParser::new().parse_declarations(manifest).unwrap();
-        let latest = versions.last().unwrap().clone();
-        let info = PackageInfo {
-            name: "serde".into(),
-            versions,
-            latest: latest.clone(),
-            latest_stable: Some(latest.clone()),
-            published_at: Default::default(),
-        };
+        let latest = versions.last().unwrap();
+        let info = package_info(
+            Registry::CratesIo,
+            "serde",
+            versions.iter().map(|version| Release {
+                version: &version.original,
+                published_at: None,
+                withdrawal: None,
+            }),
+            false,
+        )
+        .unwrap();
         let apply = || {
             let checks: Vec<_> = parse()
                 .iter()
@@ -88,7 +93,7 @@ fn cargo_manifest_text_to_text() {
         assert!(
             parse()
                 .iter()
-                .all(|declaration| declaration.dep.version_spec.satisfies(&latest))
+                .all(|declaration| declaration.dep.version_spec.satisfies(latest))
         );
         assert!(apply().is_empty());
     }

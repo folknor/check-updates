@@ -1,7 +1,7 @@
 use anyhow::Result;
 use check_updates_core::PackageInfo;
 use check_updates_core::fetch::{
-    FetchClient, Registry, Release, classify_status, classify_transport, package_info,
+    FetchClient, Registry, Release, Withdrawal, classify_status, classify_transport, package_info,
 };
 use check_updates_core::types::{PackageId, Source};
 use reqwest::StatusCode;
@@ -140,21 +140,12 @@ impl CratesIoClient {
                 ),
             ));
         }
-        let releases = crate_data
-            .versions
-            .iter()
-            .filter(|release| !release.yanked)
-            .map(|release| Release {
-                version: &release.num,
-                published_at: release.created_at.as_deref(),
-            });
-        package_info(
-            Registry::CratesIo,
-            name,
-            response_name,
-            releases,
-            self.include_prerelease,
-        )
+        let releases = crate_data.versions.iter().map(|release| Release {
+            version: &release.num,
+            published_at: release.created_at.as_deref(),
+            withdrawal: release.yanked.then_some(Withdrawal::Yanked),
+        });
+        package_info(Registry::CratesIo, name, releases, self.include_prerelease)
     }
 
     /// Fetch multiple packages concurrently
@@ -257,6 +248,7 @@ impl Clone for CratesIoClient {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use check_updates_core::fetch::PrereleasePolicy;
 
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -280,8 +272,12 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(info.name, "demo");
-        assert_eq!(info.latest.original, "1.0.0");
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.0.0"
+        );
     }
 
     #[tokio::test]
@@ -326,12 +322,19 @@ mod tests {
         let info = client
             .build_package_info("demo", parse_fixture(FIXTURE))
             .expect("builds");
-        assert_eq!(info.latest.original, "1.0.0");
-        assert_eq!(info.versions.len(), 1);
         assert_eq!(
-            info.published_at
-                .get(&"1.0.0".parse().expect("valid version"))
-                .map(String::as_str),
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.0.0"
+        );
+        assert_eq!(info.candidates(&PrereleasePolicy::default()).count(), 1);
+        assert_eq!(
+            info.withdrawal(&"0.9.0".parse().expect("valid version")),
+            Some(Withdrawal::Yanked)
+        );
+        assert_eq!(
+            info.published_at(&"1.0.0".parse().expect("valid version")),
             Some("2024-01-01T00:00:00Z")
         );
     }
@@ -342,10 +345,11 @@ mod tests {
         let info = client
             .build_package_info("demo", parse_fixture(FIXTURE))
             .expect("builds");
-        assert_eq!(info.latest.original, "1.1.0-beta.1");
         assert_eq!(
-            info.latest_stable.as_ref().map(|v| v.original.as_str()),
-            Some("1.0.0")
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.1.0-beta.1"
         );
     }
 
@@ -370,10 +374,10 @@ mod tests {
             "crate": { "name": "demo" },
             "versions": [ { "num": "1.0.0-rc.1", "yanked": false, "created_at": null } ]
         }"#;
-        let err = client
+        let info = client
             .build_package_info("demo", parse_fixture(json))
-            .expect_err("no stable versions");
-        assert_eq!(err.kind, FetchErrorKind::NoStableVersions);
+            .expect("registry answered");
+        assert!(info.latest(&PrereleasePolicy::default()).is_none());
     }
 
     #[test]

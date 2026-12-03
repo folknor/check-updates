@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use colored::Colorize;
 use std::collections::{HashMap, HashSet};
@@ -15,13 +15,15 @@ use ccu::global::{
 };
 use ccu::output::GlobalTableRenderer;
 use ccu::parsers::cargo_toml::ManifestRedirection;
-use ccu::parsers::{CargoLock, CargoTomlParser, Declaration, DependencyParser, LockRequest};
+use ccu::parsers::{CargoLock, CargoTomlParser, Declaration, LockRequest};
 use ccu::registry::{
     CargoConfig, CargoSource, RegistryCheck, RegistryId, RegistryUnavailable, SparseClient,
 };
 use check_updates_core::global::{UpgradeCommand, Verdict};
 use check_updates_core::installed::UnknownReason;
-use check_updates_core::manifest::{DeclarationId, write_requirements};
+use check_updates_core::manifest::{
+    DeclarationId, WriteOutcome, WriteReport, WriteStatus, write_requirements_report,
+};
 use check_updates_core::output::print_unchecked_lines;
 use check_updates_core::types::{PackageId, Source, UpdateMode};
 use check_updates_core::unchecked::{Unchecked, UncheckedClass};
@@ -39,17 +41,7 @@ const TOOL_NAME: &str = "ccu";
 fn errors_to_json(failures: &[FetchError]) -> Vec<serde_json::Value> {
     failures
         .iter()
-        .map(|f| {
-            let mut entry = serde_json::json!({
-                "package": f.package,
-                "kind": f.kind.as_str(),
-                "message": f.detail,
-            });
-            if let Some(registry) = &f.registry {
-                entry["registry"] = serde_json::json!(registry);
-            }
-            entry
-        })
+        .map(|failure| serde_json::json!(failure.json_error()))
         .collect()
 }
 
@@ -308,9 +300,12 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
     }
 
     let mut forced = check.clone();
-    forced.severity =
-        DependencyResolver::calculate_severity(check.current_version(), Some(&check.latest));
-    forced.target = Some(check.latest.clone());
+    forced.severity = DependencyResolver::calculate_severity_with_syntax(
+        check.current_version(),
+        check.reported_latest(),
+        RequirementSyntax::Cargo,
+    );
+    forced.target = check.latest.clone();
     forced.target_spec = check.force_spec.clone();
     forced.target_released_at = check.latest_released_at.clone();
     forced
@@ -325,6 +320,7 @@ fn emit_json_project(
     checks: &[&DependencyCheck],
     errors: &[FetchError],
     not_checked: &[Unchecked],
+    writes: &[WriteOutcome],
 ) -> Result<()> {
     let mut all_errors = errors_to_json(errors);
     all_errors.extend(
@@ -338,6 +334,7 @@ fn emit_json_project(
         "mode": "project",
         "checks": checks,
         "errors": all_errors,
+        "writes": writes,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -538,11 +535,11 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     // 1. Detect Cargo.toml
     let detector = ProjectDetector::new(project_path.clone());
-    let (detected_files, workspace) = detector.detect_with_workspace()?;
+    let (manifests, workspace, root_manifest) = detector.detect_with_manifests()?;
 
-    if detected_files.is_empty() {
+    if manifests.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &[])?;
+            emit_json_project(&[], &[], &[], &[])?;
         } else {
             println!("No Cargo.toml found in {project_path:?}");
         }
@@ -556,23 +553,22 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // `.workspace = true` references can be resolved. Cargo resolves those from the
     // workspace root, not from the directory we were pointed at, so running against a
     // member crate must still read the root manifest - otherwise every
-    // `.workspace = true` dependency silently drops out.
-    let root_cargo_toml = workspace.root.join("Cargo.toml");
-    cargo_toml_parser.load_workspace_deps(&root_cargo_toml)?;
+    // `.workspace = true` dependency silently drops out. The detector read the
+    // root manifest once; parsing reuses that snapshot.
+    cargo_toml_parser
+        .load_workspace_snapshot(root_manifest.context("Missing workspace manifest snapshot")?);
 
     let mut declarations = Vec::new();
     let mut not_checked = Vec::new();
 
-    for detected in &detected_files {
-        if cargo_toml_parser.can_parse(&detected.path) {
-            let (parsed, unchecked) = cargo_toml_parser.parse_all(&detected.path)?;
-            declarations.extend(parsed);
-            not_checked.extend(unchecked);
-        }
+    for manifest in &manifests {
+        let (parsed, unchecked) = cargo_toml_parser.parse_snapshot(manifest);
+        declarations.extend(parsed);
+        not_checked.extend(unchecked);
     }
     if declarations.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &not_checked)?;
+            emit_json_project(&[], &[], &not_checked, &[])?;
         } else if not_checked.is_empty() {
             println!("No dependencies found in Cargo.toml");
         } else {
@@ -761,15 +757,27 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         && update_mode == UpdateMode::Latest)
         .then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
-    let write_updates = || {
-        write_requirements(checks.iter().filter_map(|check| {
+
+    // 6. If --update, apply updates based on severity filter.
+    //
+    // The write happens *before* anything is rendered, so the table lists
+    // only declarations whose bytes actually changed. A failure is reported
+    // with every outcome and turned into an error only after printing.
+    let write_report = args.update.then(|| {
+        write_requirements_report(checks.iter().filter_map(|check| {
             check
                 .dependency
                 .location
                 .as_ref()
                 .zip(check.writable_spec(update_mode))
         }))
-    };
+    });
+    let written: HashSet<&DeclarationId> = write_report
+        .iter()
+        .flat_map(|report| &report.outcomes)
+        .filter(|outcome| matches!(outcome.status, WriteStatus::Written))
+        .map(|outcome| &outcome.declaration)
+        .collect();
 
     let resolved_package = |dependency: &Dependency| PackageId {
         source: sources[&dependency.source]
@@ -791,35 +799,45 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                         resolved_package(&c.dependency),
                         c.dependency.source.registry_label(),
                         None,
+                        None,
+                        true,
                     ));
             }
-            if !c.has_update() {
+            if !c.needs_attention() {
                 return false;
             }
-            // In update mode only list what the severity filter will actually write,
-            // so -u/-um never claim to have applied a major bump they skipped.
-            if args.update && !c.will_update(update_mode) {
+            // In update mode only list declarations whose bytes were written,
+            // so -u/-um never claim to have applied a major bump they skipped,
+            // a byte-identical rewrite, or a write that failed.
+            if args.update
+                && !c
+                    .dependency
+                    .declaration_id()
+                    .is_some_and(|id| written.contains(id))
+            {
                 return false;
             }
             seen.insert((
                 resolved_package(&c.dependency),
                 None,
                 c.target.as_ref().map(ToString::to_string),
+                c.installed_withdrawal,
+                false,
             ))
         })
         .collect();
 
-    // 6. Display results
+    // 7. Display results
     if args.json {
-        if args.update {
-            write_updates()?;
-        }
         emit_json_project(
             &dedupe_declarations(display_checks),
             &fetch_failures,
             &not_checked,
+            write_report
+                .as_ref()
+                .map_or(&[][..], |report| report.outcomes.as_slice()),
         )?;
-        return Ok(());
+        return write_report.map_or(Ok(()), WriteReport::into_result);
     }
 
     // Count policy skips and targets that have no writable replacement.
@@ -836,17 +854,6 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         .collect();
     let blocked = blocked.len();
 
-    // 7. If --update, apply updates based on severity filter.
-    //
-    // The write happens *before* the table is rendered: printing
-    // "Dependencies updated:" and then failing to write claims a success the
-    // process is about to contradict with an error.
-    let update_result = if args.update {
-        Some(write_updates()?)
-    } else {
-        None
-    };
-
     let renderer = TableRenderer::new(true);
     if args.update && deduplicated.is_empty() {
         println!("No dependencies updated.");
@@ -858,8 +865,13 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         };
         renderer.render_deduped(&deduplicated, header);
     }
+    if args.update {
+        renderer.render_withdrawals_without_updates(&checks, update_mode);
+    }
 
-    if let Some(modified) = update_result {
+    if let Some(report) = write_report {
+        // Files written before a failure are listed too: they changed on disk.
+        let modified = report.modified_files();
         println!();
         if !modified.is_empty() {
             println!("Updated {} file(s):", modified.len());
@@ -878,7 +890,8 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                 "{blocked} update(s) have no writable target under the selected policy. See --json for the reasons."
             );
         }
-    } else if deduplicated.iter().any(|c| !c.check_failed) {
+        report.into_result()?;
+    } else if deduplicated.iter().any(|c| c.has_update()) {
         // Rows that could not be checked are not updates, so a table holding
         // only those must not invite the user to run `-u` on them.
         println!();
@@ -897,12 +910,32 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 mod tests {
     use super::{
         FetchError, GlobalCheck, Origin, PATH_INSTALLED_COMMIT_UNKNOWN, RequirementSyntax,
-        UpdateMode, Verdict, dedupe_declarations, global_errors_to_json, retarget_forced,
+        UpdateMode, Verdict, dedupe_declarations, errors_to_json, global_errors_to_json,
+        retarget_forced,
     };
     use ccu::cratesio::FetchErrorKind;
     use ccu::global::GlobalPackage;
     use check_updates_core::{DependencyCheck, Installed, UpdateSeverity, Version, VersionSpec};
     use std::path::PathBuf;
+
+    #[test]
+    fn fetch_error_json_retains_all_unreadable_versions() {
+        let mut failure = FetchError::new("demo", FetchErrorKind::Parse, "latest is unproven")
+            .in_registry("custom");
+        failure.unreadable_versions = ["invalid-a", "invalid-b", "invalid-c", "invalid-d"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            errors_to_json(&[failure]),
+            vec![serde_json::json!({
+                "package": "demo",
+                "kind": "parse",
+                "message": "latest is unproven",
+                "registry": "custom",
+                "unreadable_versions": ["invalid-a", "invalid-b", "invalid-c", "invalid-d"],
+            })]
+        );
+    }
 
     #[test]
     fn global_json_errors_include_fetch_failures_and_unknown_path_checks() {
@@ -969,7 +1002,7 @@ mod tests {
             dependency,
             installed: Installed::Locked(Version::new(1, 0, 190)),
             in_range: Some(Version::new(1, 0, 195)),
-            latest: Version::new(2, 1, 0),
+            latest: Some(Version::new(2, 1, 0)),
             target: Some(Version::new(1, 0, 195)),
             target_spec: VersionSpec::Caret(Version::new(1, 0, 195)).rewrite(
                 &Version::new(1, 0, 195),
@@ -982,6 +1015,7 @@ mod tests {
                 UpdateMode::Latest,
                 RequirementSyntax::Cargo,
             ),
+            installed_withdrawal: None,
             installed_released_at: None,
             target_released_at: Some("2023-10-01".to_string()),
             latest_released_at: Some("2025-01-01".to_string()),

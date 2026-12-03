@@ -1,8 +1,9 @@
 //! Source locations and byte-preserving writes for manifest requirements.
 
-use crate::fs::write_atomically;
+use crate::fs::write_if_unchanged;
 use crate::version::{RequirementSyntax, WritableSpec};
 use anyhow::{Context, Result, ensure};
+use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
@@ -10,11 +11,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The file and byte interval of one written requirement.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct DeclarationId {
+    #[serde(serialize_with = "serialize_manifest_path")]
     file: PathBuf,
     start: usize,
     end: usize,
+}
+
+// Manifest paths can contain non-UTF-8 bytes. Reports use their display form.
+fn serialize_manifest_path<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&path.display())
 }
 
 /// A source snapshot shared by all declarations parsed from a file.
@@ -145,110 +152,222 @@ pub fn substring_span(source: &str, part: &str) -> Option<Range<usize>> {
     Some(start..end)
 }
 
+type ModifiedFiles = BTreeMap<PathBuf, BTreeSet<DeclarationId>>;
+
+/// The result for each distinct declaration submitted to the writer.
+#[derive(Debug, Serialize)]
+pub struct WriteOutcome {
+    pub declaration: DeclarationId,
+    #[serde(flatten)]
+    pub status: WriteStatus,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WriteStatus {
+    Written,
+    Unchanged,
+    Failed { reason: String },
+    Skipped,
+}
+
+/// The full result of a write attempt, including files written before a failure.
+#[derive(Debug, Serialize)]
+pub struct WriteReport {
+    pub outcomes: Vec<WriteOutcome>,
+    #[serde(skip)]
+    error: Option<anyhow::Error>,
+}
+
+impl WriteReport {
+    pub fn modified_files(&self) -> ModifiedFiles {
+        let mut modified = ModifiedFiles::new();
+        for outcome in &self.outcomes {
+            if matches!(outcome.status, WriteStatus::Written) {
+                let id = &outcome.declaration;
+                modified
+                    .entry(id.file.clone())
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        modified
+    }
+
+    /// Return the first failure, after the caller has reported the outcomes.
+    pub fn into_result(self) -> Result<()> {
+        self.error.map_or(Ok(()), Err)
+    }
+}
+
 /// Prepare all file edits, then replace each changed file atomically.
-/// Input is already selected by the caller's update policy.
 pub fn write_requirements<'a>(
     writes: impl IntoIterator<Item = (&'a RequirementLocation, &'a WritableSpec)>,
 ) -> Result<BTreeMap<PathBuf, BTreeSet<DeclarationId>>> {
+    let report = write_requirements_report(writes);
+    let modified = report.modified_files();
+    report.into_result()?;
+    Ok(modified)
+}
+
+/// Report every planned declaration, including those skipped after a failure.
+/// Input is already selected by the caller's update policy. Duplicate plans
+/// for the same declaration are represented by a single outcome.
+pub fn write_requirements_report<'a>(
+    writes: impl IntoIterator<Item = (&'a RequirementLocation, &'a WritableSpec)>,
+) -> WriteReport {
     let mut files = BTreeMap::<_, Vec<_>>::new();
+    let mut outcomes = BTreeMap::new();
     for (location, spec) in writes {
+        outcomes.insert(&location.id, WriteStatus::Skipped);
         files
             .entry(&location.id.file)
             .or_default()
             .push((location, spec));
     }
 
-    let mut prepared = Vec::new();
-    for (file, writes) in files {
-        let original = fs::read_to_string(file)
-            .with_context(|| format!("Failed to read {}", file.display()))?;
-        let mut edits = BTreeMap::new();
-        let mut snapshots = BTreeSet::new();
-        for (location, spec) in writes {
-            ensure!(
-                !snapshots.insert(location.snapshot.as_ptr()) || original == *location.snapshot,
-                "{} changed since it was parsed",
-                file.display()
-            );
-            let syntax = location
-                .syntax
-                .context("Planned write has no writable interval")?;
-            let replacement = spec
-                .requirement(syntax)
-                .context("Planned requirement syntax differs from its location")?;
-            let replacement = match location.spelling {
-                Spelling::Conda(prefix) => {
-                    let single = replacement
-                        .strip_prefix('=')
-                        .filter(|value| value.starts_with('='))
-                        .context("Conda prefix requires an equality specifier")?;
-                    match prefix {
-                        CondaPrefix::Explicit => single,
-                        CondaPrefix::ImplicitWildcard => single
-                            .strip_suffix(".*")
-                            .context("Conda prefix requires a wildcard specifier")?,
-                    }
+    let error = (|| {
+        let mut prepared = Vec::new();
+        for (file, writes) in files {
+            let ids: BTreeSet<_> = writes.iter().map(|(location, _)| &location.id).collect();
+            let edit = prepare_file(file, writes).inspect_err(|error| {
+                mark_failed(&mut outcomes, &ids, error);
+            })?;
+            prepared.push((file, ids, edit));
+        }
+
+        let mut modified = Vec::new();
+        for (file, ids, edit) in prepared {
+            if !edit.changed.is_empty() {
+                write_if_unchanged(file, edit.updated.as_bytes(), edit.original.as_bytes())
+                    .with_context(|| {
+                        let mut message = format!("Failed to update {}", file.display());
+                        if !modified.is_empty() {
+                            message
+                                .push_str(&format!(" (already updated {})", modified.join(", ")));
+                        }
+                        message
+                    })
+                    .inspect_err(|error| mark_failed(&mut outcomes, &ids, error))?;
+                modified.push(file.display().to_string());
+            }
+            for id in ids {
+                let status = if edit.changed.contains(id) {
+                    WriteStatus::Written
+                } else {
+                    WriteStatus::Unchanged
+                };
+                outcomes.insert(id, status);
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })()
+    .err();
+
+    WriteReport {
+        outcomes: outcomes
+            .into_iter()
+            .map(|(id, status)| WriteOutcome {
+                declaration: id.clone(),
+                status,
+            })
+            .collect(),
+        error,
+    }
+}
+
+fn mark_failed<'a>(
+    outcomes: &mut BTreeMap<&'a DeclarationId, WriteStatus>,
+    ids: &BTreeSet<&'a DeclarationId>,
+    error: &anyhow::Error,
+) {
+    let reason = format!("{error:#}");
+    for &id in ids {
+        outcomes.insert(
+            id,
+            WriteStatus::Failed {
+                reason: reason.clone(),
+            },
+        );
+    }
+}
+
+struct PreparedFile {
+    original: String,
+    updated: String,
+    changed: BTreeSet<DeclarationId>,
+}
+
+fn prepare_file(
+    file: &Path,
+    writes: Vec<(&RequirementLocation, &WritableSpec)>,
+) -> Result<PreparedFile> {
+    let original =
+        fs::read_to_string(file).with_context(|| format!("Failed to read {}", file.display()))?;
+    let mut edits = BTreeMap::new();
+    let mut snapshots = BTreeSet::new();
+    for (location, spec) in writes {
+        ensure!(
+            !snapshots.insert(location.snapshot.as_ptr()) || original == *location.snapshot,
+            "{} changed since it was parsed",
+            file.display()
+        );
+        let syntax = location
+            .syntax
+            .context("Planned write has no writable interval")?;
+        let replacement = spec
+            .requirement(syntax)
+            .context("Planned requirement syntax differs from its location")?;
+        let replacement = match location.spelling {
+            Spelling::Conda(prefix) => {
+                let single = replacement
+                    .strip_prefix('=')
+                    .filter(|value| value.starts_with('='))
+                    .context("Conda prefix requires an equality specifier")?;
+                match prefix {
+                    CondaPrefix::Explicit => single,
+                    CondaPrefix::ImplicitWildcard => single
+                        .strip_suffix(".*")
+                        .context("Conda prefix requires a wildcard specifier")?,
                 }
-                Spelling::Poetry => replacement.strip_prefix("==").unwrap_or(replacement),
-                Spelling::Standard => replacement,
-            };
-            if let Some(previous) = edits.insert(&location.id, replacement) {
-                ensure!(
-                    previous == replacement,
-                    "Conflicting writes in {} at byte {}",
-                    file.display(),
-                    location.id.start
-                );
             }
-        }
-
-        let mut updated = original.clone();
-        let mut boundary = original.len();
-        let mut changed = BTreeSet::new();
-        for (id, replacement) in edits.into_iter().rev() {
-            let (start, end) = (id.start, id.end);
-            ensure!(
-                end <= boundary,
-                "Overlapping writes in {} at byte {start}",
-                file.display()
-            );
-            if &original[start..end] != replacement {
-                updated.replace_range(start..end, replacement);
-                changed.insert(id.clone());
-            }
-            boundary = start;
-        }
-        if updated != original {
-            prepared.push((file, original, updated, changed));
-        }
-    }
-
-    let mut modified = BTreeMap::new();
-    for (file, original, updated, changed) in prepared {
-        let replace = || -> Result<()> {
-            ensure!(
-                fs::read_to_string(file)? == original,
-                "{} changed before writing",
-                file.display()
-            );
-            write_atomically(file, updated.as_bytes())?;
-            Ok(())
+            Spelling::Poetry => replacement.strip_prefix("==").unwrap_or(replacement),
+            Spelling::Standard => replacement,
         };
-        replace().with_context(|| {
-            let mut message = format!("Failed to update {}", file.display());
-            if !modified.is_empty() {
-                let paths = modified
-                    .keys()
-                    .map(|path: &PathBuf| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                message.push_str(&format!(" (already updated {paths})"));
-            }
-            message
-        })?;
-        modified.insert(file.clone(), changed);
+        if let Some(previous) = edits.insert(&location.id, replacement) {
+            ensure!(
+                previous == replacement,
+                "Conflicting writes in {} at byte {}",
+                file.display(),
+                location.id.start
+            );
+        }
     }
-    Ok(modified)
+
+    let mut updated = original.clone();
+    let mut boundary = original.len();
+    let mut changed = BTreeSet::new();
+    for (id, replacement) in edits.into_iter().rev() {
+        let (start, end) = (id.start, id.end);
+        ensure!(
+            end <= boundary,
+            "Overlapping writes in {} at byte {start}",
+            file.display()
+        );
+        if &original[start..end] != replacement {
+            updated.replace_range(start..end, replacement);
+            changed.insert(id.clone());
+        }
+        boundary = start;
+    }
+    if updated == original {
+        changed.clear();
+    }
+    Ok(PreparedFile {
+        original,
+        updated,
+        changed,
+    })
 }
 
 #[cfg(test)]
@@ -303,6 +422,94 @@ mod tests {
             fs::read_to_string(second).unwrap(),
             "foo ^1.0.0\n# changed\n"
         );
+    }
+
+    #[test]
+    fn reports_no_op_for_duplicate_plans() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("manifest");
+        let text = "foo ^1.0.1\n";
+        fs::write(&path, text).unwrap();
+        let location = ManifestSource::new(&path, text)
+            .unwrap()
+            .locate(4..10, RequirementSyntax::Npm)
+            .unwrap();
+        let spec = updated_to(1);
+
+        let report = write_requirements_report([(&location, &spec), (&location, &spec)]);
+
+        assert_eq!(report.outcomes.len(), 1);
+        assert!(matches!(report.outcomes[0].status, WriteStatus::Unchanged));
+        assert!(report.modified_files().is_empty());
+        report.into_result().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn updates_a_symlinked_manifest_through_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let real = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        let text = "foo ^1.0.0\n";
+        fs::write(&real, text).unwrap();
+        symlink("real.txt", &link).unwrap();
+        let location = ManifestSource::new(&link, text)
+            .unwrap()
+            .locate(4..10, RequirementSyntax::Npm)
+            .unwrap();
+
+        write_requirements([(&location, &updated_to(1))]).unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real.txt"));
+        assert_eq!(fs::read_to_string(&real).unwrap(), "foo ^1.0.1\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refuses_a_symlinked_destination_whose_content_changed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let first = dir.path().join("a");
+        let second = dir.path().join("b");
+        let third = dir.path().join("c");
+        let text = "foo ^1.0.0\n";
+        let locations = [&first, &second, &third].map(|path| {
+            fs::write(path, text).unwrap();
+            ManifestSource::new(path, text)
+                .unwrap()
+                .locate(4..10, RequirementSyntax::Npm)
+                .unwrap()
+        });
+
+        // The second path still yields the expected bytes during preflight,
+        // and is written through to `c`. The third then finds `c` changed.
+        fs::remove_file(&second).unwrap();
+        symlink("c", &second).unwrap();
+
+        let spec = updated_to(1);
+        let report = write_requirements_report(locations.iter().map(|location| (location, &spec)));
+
+        assert!(matches!(report.outcomes[0].status, WriteStatus::Written));
+        assert!(matches!(report.outcomes[1].status, WriteStatus::Written));
+        assert!(matches!(
+            report.outcomes[2].status,
+            WriteStatus::Failed { .. }
+        ));
+        assert_eq!(report.modified_files().len(), 2);
+        assert!(
+            report
+                .into_result()
+                .unwrap_err()
+                .to_string()
+                .contains("already updated")
+        );
+        assert_eq!(fs::read_to_string(first).unwrap(), "foo ^1.0.1\n");
+        assert_eq!(fs::read_link(second).unwrap(), Path::new("c"));
+        assert_eq!(fs::read_to_string(third).unwrap(), "foo ^1.0.1\n");
     }
 
     #[test]

@@ -23,11 +23,14 @@ The consequence, stated as a rule:
 
 ## Rules that follow
 
-**1. Never cap the reported latest.** `latest` means the highest version the
-registry publishes, subject only to the user's explicit prerelease policy. It is
-not the maintainer's recommendation, not the highest version inside the
-constraint, and not the highest version on the current major series. Those are
-all useful numbers and they live in other fields.
+**1. Never cap the reported latest.** `latest` is the highest eligible release
+in the registry answer. Yanked releases and deprecated npm releases are
+ineligible. Stable releases are eligible by default. Without `--pre-release`,
+prereleases are eligible when they share the release tuple of an installed
+prerelease or a prerelease named by the declaration. Global checks have only
+the installed version as context. With `--pre-release` all non-withdrawn
+prereleases are eligible. The manifest constraint and same-major policy
+select the preferred target separately from `latest`.
 
 The npm case shows why, and the mechanism is worth stating precisely because it
 is easy to get backwards. `dist-tags.latest` is set to whatever was published
@@ -105,6 +108,16 @@ interval and rejects conflicts and overlaps. It compares each manifest with
 the parser's snapshot, edits only the planned intervals, and replaces each
 changed file atomically.
 
+Project JSON carries a top-level `writes` array with one entry per distinct
+declaration submitted to the writer: `declaration` (`file`, `start`, `end`)
+and a `status` of `written`, `unchanged` (the rewrite was byte-identical),
+`failed` (with a `reason`), or `skipped` (not attempted after an earlier
+failure). The array is empty without `-u`, and it is emitted even when a
+write fails; the process still exits nonzero afterwards. The terminal
+"Dependencies updated" table lists only declarations whose status is
+`written`, and the changed-file list and install or sync advice follow the
+files actually written, including on partial success.
+
 The installed version is the same kind of fact. A lock-file version is used
 only when the lock file proves *this* declaration resolved to it: the right
 importer, the right edge, a registry release of the right package. A copy
@@ -138,13 +151,25 @@ recurring failure in this codebase has been the quiet `unwrap_or`, `ok()?`,
 `_ => Ok(Vec::new())` and `if let Ok(..)` that turn "we do not know" into "there
 is nothing".
 
-An unreadable eligible registry release leaves the highest version unproven.
-The check fails with a diagnostic, even when other releases are readable.
-Publication dates for readable prereleases remain available for installed
-versions when prerelease updates are disabled. Date lookup uses parsed release
-identity, so equivalent version spellings share a date. Cargo project checks
-ignore SemVer build metadata when comparing releases or looking up dates.
-Python local versions retain their own ordering and dates.
+An unreadable registry release that could supply a target leaves the highest
+version unproven. The check fails with a diagnostic, even when other releases
+are readable. JSON fetch errors include the complete `unreadable_versions`
+list when the shared release parser records unreadable strings.
+
+A readable registry answer can have zero eligible targets. Project reports
+show `latest: null` with `check_failed: false` in that case. A verified installed
+release can carry `installed_withdrawal` even when no eligible update exists.
+Global JSON exposes this field on the verdict, whose status is `withdrawn`
+when the installed release was withdrawn and there is no newer target under
+the selected policy. The project and global tables identify yanked and
+deprecated installs. The usual update policy still governs which replacements
+are writable, and checks never recommend a downgrade to escape withdrawal.
+
+Publication dates remain available for readable installed prereleases and
+withdrawn releases. Date and withdrawal lookup use parsed release identity,
+so equivalent spellings match. Release identity is equality under the same
+ecosystem ordering that ranks releases: Cargo and npm ignore SemVer build
+metadata, and Python local versions retain their own ordering and dates.
 
 ## What this does not license
 

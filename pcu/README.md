@@ -59,6 +59,11 @@ Schema: `{ schema_version, tool, mode, checks[], errors[] }`. In `-g` mode the e
 - `pyproject.toml` (Poetry, PDM, uv, and standard `[project]` dependencies)
 - `environment.yml` / `environment.yaml` (Conda)
 
+In requirements files, `pcu` follows `-r` and `-c` includes within the selected
+project directory. It reports targets outside that directory as unchecked,
+including targets reached through symlinks. Only requirements within the
+project can be updated through these includes.
+
 ## Known limitations
 
 - 4-segment PEP 440 compatible release constraints (`~=1.4.5.0`) are not fully supported. The version parser only stores major.minor.patch, so `~=1.4.5.0` is treated as `~=1.4.5`. This is unlikely to matter in practice.

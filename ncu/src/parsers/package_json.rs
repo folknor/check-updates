@@ -51,9 +51,9 @@ impl PackageJsonParser {
                         table,
                         section,
                         path,
-                        &content,
-                        source.as_ref(),
+                        (&content, source.as_ref()),
                         offsets.get(section),
+                        registries,
                         &mut unchecked,
                     ));
                 }
@@ -70,9 +70,6 @@ impl PackageJsonParser {
             }
         }
 
-        for dep in &mut deps {
-            dep.source = registries.source(&dep.name);
-        }
         Ok((deps, unchecked))
     }
 
@@ -80,9 +77,9 @@ impl PackageJsonParser {
         deps: &serde_json::Map<String, serde_json::Value>,
         section: &str,
         source_file: &Path,
-        content: &str,
-        source: Option<&ManifestSource>,
+        (content, source): (&str, Option<&ManifestSource>),
         offsets: Option<&KeyOffsets>,
+        registries: &crate::detector::RegistryConfig,
         unchecked: &mut Vec<Unchecked>,
     ) -> Vec<Dependency> {
         let mut result = Vec::new();
@@ -144,6 +141,8 @@ impl PackageJsonParser {
                         }
                         _ => (key.clone(), None),
                     };
+                    let registry =
+                        registries.source_for_declaration(&name, specifier.upstream.is_some());
 
                     result.push(Dependency {
                         name,
@@ -153,7 +152,7 @@ impl PackageJsonParser {
                         original_line: String::new(),
                         location,
                         manifest_key,
-                        source: check_updates_core::types::Source::Npm,
+                        source: registry,
                         section: Some(section.to_string()),
                     });
                 }

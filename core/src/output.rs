@@ -1,4 +1,4 @@
-use crate::types::{DependencyCheck, Installed, UpdateBlocker, UpdateSeverity};
+use crate::types::{DependencyCheck, Installed, UpdateBlocker, UpdateMode, UpdateSeverity};
 use colored::Colorize;
 use std::collections::HashSet;
 
@@ -37,7 +37,7 @@ impl TableRenderer {
     /// the name has always claimed, and it cannot be forgotten by a new caller.
     ///
     /// The key is every fact the row displays: the name, the rendered "from"
-    /// and target cells, and the blocker marker. Two declarations that render
+    /// and target cells, plus the blocker, withdrawal and lookup status. Two declarations that render
     /// identically produce one row. Any difference keeps both - in particular
     /// a declaration whose installed version is unknown must not collapse into
     /// a known one with the same target, which would hide the unknown state.
@@ -55,6 +55,8 @@ impl TableRenderer {
             String,
             String,
             Option<UpdateBlocker>,
+            Option<crate::fetch::Withdrawal>,
+            bool,
         )> = HashSet::new();
         let deduped: Vec<&DependencyCheck> = checks
             .iter()
@@ -71,6 +73,8 @@ impl TableRenderer {
                     from_cell(c),
                     target,
                     c.update_blocker(),
+                    c.installed_withdrawal,
+                    c.check_failed,
                 ))
             })
             .collect();
@@ -236,6 +240,14 @@ impl TableRenderer {
             }
         };
 
+        let withdrawal = check
+            .installed_withdrawal
+            .map_or("", |value| value.marker());
+        let no_candidate = if check.latest.is_none() {
+            "  no eligible release"
+        } else {
+            ""
+        };
         let available_hint = match check.reported_latest() {
             Some(latest) if check.has_newer_available() => format!("  ({latest} available)"),
             _ => String::new(),
@@ -250,7 +262,7 @@ impl TableRenderer {
         // When the severity is present and coloured the row ends in the reset
         // escape, not whitespace, so nothing is trimmed there.
         let row = format!(
-            "  {:<name_w$}  {:>from_w$} → {:<to_w$}  {}{}",
+            "  {:<name_w$}  {:>from_w$} → {:<to_w$}  {}{}{no_candidate}  {withdrawal}",
             name_cell(check),
             from,
             to,
@@ -261,6 +273,16 @@ impl TableRenderer {
             to_w = to_width,
         );
         row.trim_end().to_string()
+    }
+
+    pub fn render_withdrawals_without_updates(&self, checks: &[DependencyCheck], mode: UpdateMode) {
+        let withdrawals: Vec<_> = checks
+            .iter()
+            .filter(|check| check.installed_withdrawal.is_some() && !check.will_update(mode))
+            .collect();
+        if !withdrawals.is_empty() {
+            self.render_deduped(&withdrawals, "Withdrawn installed releases:");
+        }
     }
 
     /// Format severity with optional colors
@@ -362,8 +384,11 @@ pub fn render_global_versions<'a, P: 'a>(
             println!("  {name:<name_width$}  could not check: {reason}");
         } else {
             let severity = renderer.format_severity(verdict.severity());
+            let withdrawal = verdict
+                .installed_withdrawal()
+                .map_or("", |value| value.marker());
             let row = format!(
-                "  {name:<name_width$}  {installed:>installed_width$} \u{2192} {target:<target_width$}  {severity}"
+                "  {name:<name_width$}  {installed:>installed_width$} \u{2192} {target:<target_width$}  {severity}  {withdrawal}"
             );
             println!("{}", row.trim_end());
         }
@@ -398,11 +423,12 @@ mod tests {
             },
             installed: Installed::Locked(Version::new(1, 2, 3)),
             in_range: None,
-            latest: target.clone(),
+            latest: Some(target.clone()),
             target: Some(target.clone()),
             target_spec: writable.clone(),
             severity: Some(UpdateSeverity::Minor),
             force_spec: writable,
+            installed_withdrawal: None,
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: None,

@@ -1,6 +1,8 @@
 use anyhow::Result;
 use check_updates_core::installed::UnknownReason;
-use check_updates_core::manifest::{DeclarationId, write_requirements};
+use check_updates_core::manifest::{
+    DeclarationId, WriteOutcome, WriteReport, WriteStatus, write_requirements_report,
+};
 use check_updates_core::output::print_unchecked_lines;
 use check_updates_core::types::{PackageId, Source, UpdateMode};
 use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
@@ -100,13 +102,7 @@ fn errors_to_json(
 ) -> Vec<serde_json::Value> {
     failures
         .iter()
-        .map(|f| {
-            serde_json::json!({
-                "package": f.package,
-                "kind": f.kind.as_str(),
-                "message": f.detail,
-            })
-        })
+        .map(|failure| serde_json::json!(failure.json_error()))
         .chain(
             unchecked
                 .iter()
@@ -165,9 +161,12 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
     }
 
     let mut forced = check.clone();
-    forced.severity =
-        DependencyResolver::calculate_severity(check.current_version(), Some(&check.latest));
-    forced.target = Some(check.latest.clone());
+    forced.severity = DependencyResolver::calculate_severity_with_syntax(
+        check.current_version(),
+        check.reported_latest(),
+        RequirementSyntax::Python,
+    );
+    forced.target = check.latest.clone();
     forced.target_spec = check.force_spec.clone();
     forced.target_released_at = check.latest_released_at.clone();
     forced
@@ -177,13 +176,16 @@ fn emit_json_project(
     checks: &[DependencyCheck],
     failures: &[FetchError],
     unchecked: &[Unchecked],
+    detection_errors: &[String],
+    writes: &[WriteOutcome],
 ) -> Result<()> {
     let report = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "mode": "project",
         "checks": checks,
-        "errors": errors_to_json(failures, unchecked, &[]),
+        "errors": errors_to_json(failures, unchecked, detection_errors),
+        "writes": writes,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -456,11 +458,22 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     // 1. Detect project type and find dependency files
     let detector = ProjectDetector::new(project_path.clone());
-    let detected_files = detector.detect()?;
+    // An unreadable pyproject.toml is reported, and the other manifests are
+    // still checked.
+    let (detected_files, detection_error) = detector.detect_with_diagnostics();
+    let detection_errors: Vec<String> = detection_error
+        .iter()
+        .map(|error| format!("{error:#}"))
+        .collect();
+    if !args.json {
+        for error in &detection_errors {
+            eprintln!("error: {error}");
+        }
+    }
 
     if detected_files.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &[])?;
+            emit_json_project(&[], &[], &[], &detection_errors, &[])?;
         } else {
             println!("No dependency files found in {project_path:?}");
         }
@@ -525,7 +538,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     if all_dependencies.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &unchecked)?;
+            emit_json_project(&[], &[], &unchecked, &detection_errors, &[])?;
         } else {
             print_unchecked(&unchecked);
             if unchecked.is_empty() {
@@ -630,15 +643,24 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         && update_mode == UpdateMode::Latest)
         .then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
-    let write_updates = || {
-        write_requirements(checks.iter().filter_map(|check| {
+
+    // 6. If --update, write before rendering so only declarations whose bytes
+    // changed are listed. A failure is reported with every outcome, then returned.
+    let write_report = args.update.then(|| {
+        write_requirements_report(checks.iter().filter_map(|check| {
             check
                 .dependency
                 .location
                 .as_ref()
                 .zip(check.writable_spec(update_mode))
         }))
-    };
+    });
+    let written: HashSet<&DeclarationId> = write_report
+        .iter()
+        .flat_map(|report| &report.outcomes)
+        .filter(|outcome| matches!(outcome.status, WriteStatus::Written))
+        .map(|outcome| &outcome.declaration)
+        .collect();
 
     let mut seen: HashSet<String> = HashSet::new();
     let deduplicated: Vec<&DependencyCheck> = display_checks
@@ -651,17 +673,24 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             if c.check_failed {
                 return !args.update && seen.insert(format!("unchecked:{}", c.dependency.name));
             }
-            if !c.has_update() {
+            if !c.needs_attention() {
                 return false;
             }
-            // In update mode only list what the severity filter will actually write,
-            // so -u/-um never claim to have applied a major bump they skipped.
-            if args.update && !c.will_update(update_mode) {
+            // In update mode only list declarations whose bytes were written,
+            // so -u/-um never claim to have applied a major bump they skipped,
+            // a byte-identical rewrite, or a write that failed.
+            if args.update
+                && !c
+                    .dependency
+                    .declaration_id()
+                    .is_some_and(|id| written.contains(id))
+            {
                 return false;
             }
             let key = format!(
-                "{}:{}",
+                "{}:{:?}:{}",
                 c.dependency.name,
+                c.installed_withdrawal,
                 c.target
                     .as_ref()
                     .map(std::string::ToString::to_string)
@@ -671,13 +700,18 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         })
         .collect();
 
-    // 6. Display results table
+    // 7. Display results table
     if args.json {
-        if args.update {
-            write_updates()?;
-        }
-        emit_json_project(display_checks, &fetch_failures, &unchecked)?;
-        return Ok(());
+        emit_json_project(
+            display_checks,
+            &fetch_failures,
+            &unchecked,
+            &detection_errors,
+            write_report
+                .as_ref()
+                .map_or(&[][..], |report| report.outcomes.as_slice()),
+        )?;
+        return write_report.map_or(Ok(()), WriteReport::into_result);
     }
 
     // Count policy skips and targets that have no writable replacement.
@@ -694,7 +728,6 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         .collect();
     let blocked = blocked.len();
 
-    let modified = args.update.then(write_updates).transpose()?;
     let renderer = TableRenderer::new(true);
     if args.update && deduplicated.is_empty() {
         println!("No dependencies updated.");
@@ -706,9 +739,14 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         };
         renderer.render_deduped(&deduplicated, header);
     }
+    if args.update {
+        renderer.render_withdrawals_without_updates(&checks, update_mode);
+    }
 
-    // 7. If --update, apply updates based on severity filter
-    if let Some(modified) = modified {
+    // Report the files written, including those written before a failure,
+    // and derive sync advice from them.
+    if let Some(report) = write_report {
+        let modified = report.modified_files();
         println!();
         if !modified.is_empty() {
             println!("Updated {} file(s):", modified.len());
@@ -731,7 +769,8 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                 "{blocked} update(s) have no writable target under the selected policy. See --json for the reasons."
             );
         }
-    } else if deduplicated.iter().any(|c| !c.check_failed) {
+        report.into_result()?;
+    } else if deduplicated.iter().any(|c| c.has_update()) {
         // Rows that could not be checked are not updates, so a table holding
         // only those must not invite the user to run `-u` on them.
         println!();
@@ -1036,7 +1075,7 @@ mod tests {
             dependency,
             installed: Installed::Locked(Version::new(2, 28, 0)),
             in_range: Some(Version::new(2, 30, 0)),
-            latest: Version::new(3, 0, 0),
+            latest: Some(Version::new(3, 0, 0)),
             target: Some(Version::new(2, 30, 0)),
             target_spec: VersionSpec::Pinned(Version::new(2, 30, 0)).rewrite(
                 &Version::new(2, 30, 0),
@@ -1049,6 +1088,7 @@ mod tests {
                 UpdateMode::Latest,
                 RequirementSyntax::Python,
             ),
+            installed_withdrawal: None,
             installed_released_at: None,
             target_released_at: None,
             latest_released_at: Some("2025-01-01".to_string()),

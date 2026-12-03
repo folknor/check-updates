@@ -37,6 +37,22 @@ pub enum AtomicWriteError {
 /// Existing permissions are copied before the file is synced and renamed.
 /// On Unix, temporary files are created with mode at most `0o600`.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
+    replace_file(path, bytes, None)
+}
+
+pub(crate) fn write_if_unchanged(
+    path: &Path,
+    bytes: &[u8],
+    expected: &[u8],
+) -> Result<(), AtomicWriteError> {
+    replace_file(path, bytes, Some(expected))
+}
+
+fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    expected: Option<&[u8]>,
+) -> Result<(), AtomicWriteError> {
     let resolve_error = |source| AtomicWriteError::Rename {
         path: path.to_path_buf(),
         source,
@@ -68,6 +84,17 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteErro
             source,
         })
         .and_then(|()| {
+            if let Some(expected) = expected {
+                let current = fs::read(&target).map_err(resolve_error)?;
+                if current != expected {
+                    return Err(resolve_error(io::Error::other(
+                        "contents changed before writing",
+                    )));
+                }
+            }
+            // Rename is atomic, but the portable filesystem API has no
+            // compare-and-replace operation. An editor can still change the
+            // destination after this check and before the rename.
             fs::rename(&tmp_path, &target).map_err(|source| AtomicWriteError::Rename {
                 path: target,
                 source,
@@ -140,6 +167,22 @@ mod tests {
             .filter(|n| n != "manifest.toml")
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_snapshot_mismatch_cleans_up_and_keeps_the_current_contents() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("manifest.toml");
+        fs::write(&path, "edited").unwrap();
+
+        let err = write_if_unchanged(&path, b"new", b"old").unwrap_err();
+
+        let AtomicWriteError::Rename { source, .. } = err else {
+            panic!("expected replacement to be refused: {err}");
+        };
+        assert_eq!(source.to_string(), "contents changed before writing");
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

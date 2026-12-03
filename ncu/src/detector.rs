@@ -188,7 +188,7 @@ fn manifest_context(
     };
     let mut registries = RegistryConfig::read(&root, manifest, &lockfile, &pnpm);
     if matches!(lockfile, LockfileState::Unlocked(_)) && yarn_redirect.is_some() {
-        registries.uncertain = true;
+        registries.yarn_redirects_bare_ranges = true;
     }
     ManifestContext {
         file,
@@ -732,6 +732,7 @@ pub struct RegistryConfig {
     default: Option<bool>,
     scopes: std::collections::HashMap<String, bool>,
     uncertain: bool,
+    yarn_redirects_bare_ranges: bool,
 }
 
 fn declared_manager(manifest: Option<&serde_json::Value>) -> Option<&str> {
@@ -884,8 +885,16 @@ impl RegistryConfig {
     }
 
     pub fn source(&self, name: &str) -> check_updates_core::types::Source {
+        self.source_for_declaration(name, false)
+    }
+
+    pub(crate) fn source_for_declaration(
+        &self,
+        name: &str,
+        explicit_npm: bool,
+    ) -> check_updates_core::types::Source {
         use check_updates_core::types::Source;
-        if self.uncertain {
+        if self.uncertain || (self.yarn_redirects_bare_ranges && !explicit_npm) {
             return Source::AmbiguousRegistry;
         }
         let scoped = name
@@ -1516,6 +1525,50 @@ mod tests {
             } else {
                 assert!(matches!(lockfile(&ws), LockfileState::Unlocked(Ok(()))));
                 assert!(matches!(source, Source::Npm));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlocked_yarn_classifies_registry_per_declaration() -> Result<()> {
+        use crate::parsers::package_json::PackageJsonParser;
+        use check_updates_core::types::Source;
+
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        write_package_json(
+            root,
+            r#"{
+                "packageManager": "yarn@4.0.0",
+                "dependencies": {"example": "^1", "alias": "npm:example@^1"},
+                "devDependencies": {"example": "npm:example@^1"}
+            }"#,
+        )?;
+        let detector = ProjectDetector::new(root.to_path_buf());
+        let parser = PackageJsonParser::new();
+        for (config, explicit_source) in [
+            ("defaultProtocol: 'workspace:'\n", Source::Npm),
+            (
+                "defaultProtocol: 'workspace:'\nnpmRegistryServer: 'https://registry.example/'\n",
+                Source::AlternateRegistry,
+            ),
+            ("defaultProtocol: [unclosed\n", Source::AmbiguousRegistry),
+        ] {
+            fs::write(root.join(".yarnrc.yml"), config)?;
+            let ws = detector.workspace()?;
+            let context = &ws.manifests[0];
+            let (deps, unchecked) =
+                parser.parse_with_registries(&context.file.path, &context.registries)?;
+            assert!(unchecked.is_empty());
+            assert_eq!(deps.len(), 3);
+            for dep in deps {
+                assert_eq!(dep.name, "example");
+                if dep.manifest_key.is_some() || dep.section.as_deref() == Some("devDependencies") {
+                    assert_eq!(dep.source, explicit_source);
+                } else {
+                    assert_eq!(dep.source, Source::AmbiguousRegistry);
+                }
             }
         }
         Ok(())

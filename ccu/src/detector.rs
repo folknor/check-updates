@@ -2,12 +2,48 @@ use anyhow::{Context, Result};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use toml::Value;
 
 /// Detected Cargo.toml file
 #[derive(Debug, Clone)]
 pub struct DetectedFile {
     pub path: PathBuf,
+}
+
+/// A manifest's TOML values and original text from the same filesystem read.
+#[derive(Clone)]
+pub struct ManifestSnapshot {
+    pub(crate) path: PathBuf,
+    pub(crate) parsed: Arc<Value>,
+    pub(crate) content: Arc<str>,
+}
+
+impl ManifestSnapshot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let parsed = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            parsed: Arc::new(parsed),
+            content: Arc::from(content),
+        })
+    }
+}
+
+fn detected_files(manifests: Vec<ManifestSnapshot>) -> Vec<DetectedFile> {
+    manifests
+        .into_iter()
+        .map(|manifest| DetectedFile {
+            path: manifest.path,
+        })
+        .collect()
 }
 
 /// The workspace shared by every manifest returned in a detection.
@@ -46,8 +82,8 @@ impl ProjectDetector {
         if !cargo_toml.exists() {
             return Ok(Vec::new());
         }
-        let parsed = Self::read_manifest(&cargo_toml)?;
-        self.detect_from_manifest(&cargo_toml, &parsed, None)
+        let manifest = ManifestSnapshot::load(&cargo_toml)?;
+        Ok(detected_files(self.detect_from_manifest(&manifest, None)?))
     }
 
     /// Discover manifests and resolve the workspace root from the same local manifest.
@@ -58,32 +94,38 @@ impl ProjectDetector {
 
     /// Detect the manifest set and the lock shared by its workspace.
     pub fn detect_with_workspace(&self) -> Result<(Vec<DetectedFile>, WorkspaceContext)> {
-        let cargo_toml = self.project_path.join("Cargo.toml");
-        if !cargo_toml.exists() {
-            let root = self.resolve_workspace_root(None);
-            return Ok((Vec::new(), WorkspaceContext::new(root)));
-        }
-        let parsed = Self::read_manifest(&cargo_toml)?;
-        let detected = self.detect_from_manifest(&cargo_toml, &parsed, None)?;
-        let root = self.resolve_workspace_root(Some(&parsed));
-        Ok((detected, WorkspaceContext::new(root)))
+        let (manifests, workspace, _) = self.detect_with_manifests()?;
+        Ok((detected_files(manifests), workspace))
     }
 
-    fn read_manifest(path: &Path) -> Result<Value> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        toml::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
+    /// Discover manifests and retain their snapshots for dependency parsing.
+    /// The workspace root snapshot can be outside the returned manifest set.
+    /// It is always present when the manifest set is nonempty.
+    pub fn detect_with_manifests(
+        &self,
+    ) -> Result<(
+        Vec<ManifestSnapshot>,
+        WorkspaceContext,
+        Option<ManifestSnapshot>,
+    )> {
+        let cargo_toml = self.project_path.join("Cargo.toml");
+        if !cargo_toml.exists() {
+            let (root, root_manifest) = self.resolve_workspace_root(None);
+            return Ok((Vec::new(), WorkspaceContext::new(root), root_manifest));
+        }
+        let manifest = ManifestSnapshot::load(&cargo_toml)?;
+        let detected = self.detect_from_manifest(&manifest, None)?;
+        let (root, root_manifest) = self.resolve_workspace_root(Some(&manifest));
+        Ok((detected, WorkspaceContext::new(root), root_manifest))
     }
 
     fn detect_from_manifest(
         &self,
-        cargo_toml: &Path,
-        parsed: &Value,
-        known_member: Option<(&Path, &Value)>,
-    ) -> Result<Vec<DetectedFile>> {
-        let mut detected = vec![DetectedFile {
-            path: cargo_toml.to_path_buf(),
-        }];
+        manifest: &ManifestSnapshot,
+        known_member: Option<(&Path, &ManifestSnapshot)>,
+    ) -> Result<Vec<ManifestSnapshot>> {
+        let mut detected = vec![manifest.clone()];
+        let parsed = manifest.parsed.as_ref();
         let Some(workspace) = parsed.get("workspace").and_then(Value::as_table) else {
             return Ok(detected);
         };
@@ -118,14 +160,11 @@ impl ProjectDetector {
             let dir = path
                 .parent()
                 .context("Workspace manifest has no parent directory")?;
-            let loaded;
-            let manifest = match known_member {
-                Some((known_path, manifest)) if known_path == path.as_path() => manifest,
-                _ => {
-                    loaded = Self::read_manifest(&path)?;
-                    &loaded
-                }
+            let mut member = match known_member {
+                Some((known_path, manifest)) if known_path == path.as_path() => manifest.clone(),
+                _ => ManifestSnapshot::load(&path)?,
             };
+            let manifest = member.parsed.as_ref();
             let workspace_pointer = Self::workspace_pointer(manifest)
                 .map(|pointer| Self::normalize_path(&dir.join(pointer)));
             if is_dependency && !dir.starts_with(&root) && workspace_pointer.as_ref() != Some(&root)
@@ -142,11 +181,11 @@ impl ProjectDetector {
             );
 
             pending.extend(Self::path_dependencies(manifest, dir, &root, parsed));
-            let path = match path.strip_prefix(&root) {
+            member.path = match path.strip_prefix(&root) {
                 Ok(relative) => self.project_path.join(relative),
                 Err(_) => path,
             };
-            detected.push(DetectedFile { path });
+            detected.push(member);
         }
         Ok(detected)
     }
@@ -270,13 +309,17 @@ impl ProjectDetector {
     ///    this directory as a member,
     /// 3. `project_path` itself, when nothing above applies.
     pub fn workspace_root(&self) -> PathBuf {
-        let parsed = Self::read_manifest(&self.project_path.join("Cargo.toml")).ok();
-        self.resolve_workspace_root(parsed.as_ref())
+        let manifest = ManifestSnapshot::load(&self.project_path.join("Cargo.toml")).ok();
+        self.resolve_workspace_root(manifest.as_ref()).0
     }
 
-    fn resolve_workspace_root(&self, parsed: Option<&Value>) -> PathBuf {
+    fn resolve_workspace_root(
+        &self,
+        local: Option<&ManifestSnapshot>,
+    ) -> (PathBuf, Option<ManifestSnapshot>) {
+        let parsed = local.map(|manifest| manifest.parsed.as_ref());
         if parsed.is_some_and(Self::declares_workspace) {
-            return self.project_path.clone();
+            return (self.project_path.clone(), local.cloned());
         }
 
         let start =
@@ -288,10 +331,10 @@ impl ProjectDetector {
             let candidate = start.join(rel);
             let candidate = fs::canonicalize(&candidate).unwrap_or(candidate);
             if candidate != start
-                && Self::read_manifest(&candidate.join("Cargo.toml"))
-                    .is_ok_and(|manifest| Self::declares_workspace(&manifest))
+                && let Ok(manifest) = ManifestSnapshot::load(&candidate.join("Cargo.toml"))
+                && Self::declares_workspace(&manifest.parsed)
             {
-                return candidate;
+                return (candidate, Some(manifest));
             }
             Some(candidate)
         } else {
@@ -299,36 +342,34 @@ impl ProjectDetector {
         };
 
         let local_manifest = start.join("Cargo.toml");
-        let known_member = parsed.map(|manifest| (local_manifest.as_path(), manifest));
+        let known_member = local.map(|manifest| (local_manifest.as_path(), manifest));
         // Walk upward for the nearest workspace root that claims us.
         for ancestor in start.ancestors().skip(1) {
             if Some(ancestor) == rejected_root.as_deref() {
                 continue;
             }
             let candidate = ancestor.join("Cargo.toml");
-            let Ok(parsed) = Self::read_manifest(&candidate) else {
+            let Ok(manifest) = ManifestSnapshot::load(&candidate) else {
                 continue;
             };
-            if Self::declares_workspace(&parsed)
-                && Self::workspace_claims(ancestor, &local_manifest, &parsed, known_member)
+            if Self::declares_workspace(&manifest.parsed)
+                && Self::workspace_claims(ancestor, &local_manifest, &manifest, known_member)
             {
-                return ancestor.to_path_buf();
+                return (ancestor.to_path_buf(), Some(manifest));
             }
         }
 
-        self.project_path.clone()
+        (self.project_path.clone(), local.cloned())
     }
 
     fn workspace_claims(
         root: &Path,
         target: &Path,
-        parsed: &Value,
-        known_member: Option<(&Path, &Value)>,
+        manifest: &ManifestSnapshot,
+        known_member: Option<(&Path, &ManifestSnapshot)>,
     ) -> bool {
         let root_detector = Self::new(root.to_path_buf());
-        let Ok(detected) =
-            root_detector.detect_from_manifest(&root.join("Cargo.toml"), parsed, known_member)
-        else {
+        let Ok(detected) = root_detector.detect_from_manifest(manifest, known_member) else {
             return false;
         };
         detected

@@ -13,15 +13,8 @@ pub enum VersionError {
 
 /// A parsed version.
 ///
-/// The model is PEP 440's, because PEP 440 is the superset: an epoch, a release
-/// tuple of arbitrary length, a pre-release, a post-release, a dev-release and a
-/// local segment. Every semver version is expressible in it - a semver
-/// pre-release is a PEP 440 pre-release, and semver build metadata lands in
-/// `local` - so one type still serves all three ecosystems, and the fields that
-/// only Python uses simply stay `None` for Cargo and npm input.
-///
-/// The shared ordering includes the local segment for PEP 440. Cargo project
-/// resolution uses its own comparison, which ignores SemVer build metadata.
+/// The parsed fields and shared ordering use Python version semantics.
+/// Cargo and npm use the original spelling for SemVer prerelease identifiers.
 #[derive(Debug, Clone)]
 pub struct Version {
     /// PEP 440 epoch (`1!2.0.0`). Zero for everything that does not spell one.
@@ -88,15 +81,8 @@ impl Version {
         }
     }
 
-    /// Check if this is a pre-release version.
-    ///
-    /// A dev-release counts; a *post*-release does not. `1.0.0.post1` is a
-    /// released version that happens to sort above `1.0.0`, and every caller of
-    /// this function uses it to decide whether a release is fit to recommend -
-    /// `ccu/src/cratesio.rs`, `pcu/src/pypi.rs` and `ncu/src/npm.rs` all filter
-    /// their version lists and their `latest_stable` on it. Answering "yes" for
-    /// a post-release is what made pcu report a package one release behind, and
-    /// made its global mode emit an upgrade command that was a downgrade.
+    /// Check for a Python prerelease or development release.
+    /// Use RequirementSyntax::is_prerelease with a known ecosystem.
     pub fn is_prerelease(&self) -> bool {
         self.pre_release.is_some() || self.dev.is_some()
     }
@@ -212,25 +198,9 @@ fn split_release(s: &str) -> (&str, &str) {
     (&s[..end], &s[end..])
 }
 
-/// Pre-release / post-release markers recognized after the numeric core.
-///
-/// This is the PEP 440 set plus the spellings seen in the wild. Anything else
-/// that is not introduced by a semver `-` is rejected rather than being
-/// absorbed as junk.
-const PRE_RELEASE_MARKERS: [&str; 12] = [
-    "dev", "post", "alpha", "beta", "preview", "pre", "rev", "rc", "a", "b", "c", "r",
-];
+const PYTHON_PRE_MARKERS: &[&str] = &["alpha", "a", "beta", "b", "rc", "c", "preview", "pre"];
+const POST_MARKERS: &[&str] = &["post", "rev", "r"];
 
-/// Spellings PEP 440 normalizes to `.postN`.
-const POST_MARKERS: [&str; 3] = ["post", "rev", "r"];
-
-fn is_identifier_body(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
-}
-
-/// The pre / post / dev parts carried by a version's suffix.
 #[derive(Default)]
 struct Suffix {
     pre: Option<String>,
@@ -238,264 +208,93 @@ struct Suffix {
     dev: Option<u64>,
 }
 
-/// One `[separator][letters][digits]` component of a suffix, with the byte
-/// offset it starts at so the caller can slice the original text back out.
-struct Component<'a> {
-    start: usize,
-    word: &'a str,
-    num: Option<u64>,
+fn strip_suffix_separator(s: &str) -> &str {
+    s.strip_prefix(['.', '-', '_']).unwrap_or(s)
 }
 
-/// Tokenize a suffix into components. `None` for anything that is not made of
-/// separators, ASCII letters and ASCII digits.
-fn components(s: &str) -> Option<Vec<Component<'_>>> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
+fn split_digits(s: &str) -> (&str, &str) {
+    s.split_at(s.bytes().take_while(u8::is_ascii_digit).count())
+}
 
-    while i < bytes.len() {
-        let start = i;
-        if matches!(bytes[i], b'.' | b'-' | b'_') {
-            i += 1;
-        }
-        let word_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let word = &s[word_start..i];
-        let num_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let num = if num_start == i {
-            None
-        } else {
-            // An overflowing numeric identifier is malformed input, not a zero.
-            Some(s[num_start..i].parse::<u64>().ok()?)
-        };
-        if word.is_empty() && num.is_none() {
-            return None;
-        }
-        out.push(Component { start, word, num });
+fn split_python_marker<'a>(s: &'a str, markers: &[&str]) -> Option<(&'a str, u64, &'a str)> {
+    let body = strip_suffix_separator(s);
+    let marker = markers.iter().find(|marker| {
+        body.get(..marker.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(marker))
+    })?;
+    let rest = &body[marker.len()..];
+
+    // A separator belongs to the number only when digits follow it.
+    let (digits, tail) = split_digits(strip_suffix_separator(rest));
+    let (number, tail) = if digits.is_empty() {
+        (0, rest)
+    } else {
+        (digits.parse().ok()?, tail)
+    };
+    Some((&body[..body.len() - tail.len()], number, tail))
+}
+
+fn parse_python_suffix(mut rest: &str) -> Option<Suffix> {
+    let mut suffix = Suffix::default();
+    if let Some((pre, _, tail)) = split_python_marker(rest, PYTHON_PRE_MARKERS) {
+        suffix.pre = Some(pre.to_string());
+        rest = tail;
     }
-
-    Some(out)
-}
-
-/// Index of the first component whose word is one of `markers`.
-fn find_marker(comps: &[Component<'_>], markers: &[&str]) -> Option<usize> {
-    comps
-        .iter()
-        .position(|c| markers.iter().any(|m| m.eq_ignore_ascii_case(c.word)))
-}
-
-/// Read the number attached to the marker at `idx`, tolerating the separated
-/// spelling (`.post.1`) as well as the joined one (`.post1`). A bare marker
-/// means zero, as PEP 440 says.
-fn marker_number(comps: &[Component<'_>], idx: usize) -> u64 {
-    if let Some(n) = comps[idx].num {
-        return n;
+    if let Some((_, post, tail)) = split_python_marker(rest, POST_MARKERS) {
+        suffix.post = Some(post);
+        rest = tail;
+    } else if let Some(body) = rest.strip_prefix('-') {
+        let (digits, tail) = split_digits(body);
+        if !digits.is_empty() {
+            suffix.post = Some(digits.parse().ok()?);
+            rest = tail;
+        }
     }
-    match comps.get(idx + 1) {
-        Some(next) if next.word.is_empty() => next.num.unwrap_or(0),
-        _ => 0,
+    if let Some((_, dev, tail)) = split_python_marker(rest, &["dev"]) {
+        suffix.dev = Some(dev);
+        rest = tail;
     }
+    rest.is_empty().then_some(suffix)
 }
 
-/// Classify the remainder left by [`split_release`].
-///
-/// `None` means "this is not a version at all" - the caller turns it into a
-/// parse error.
-///
-/// The pre-release string is normalized: the introducing separator (`-`, `.` or
-/// `_`) is stripped, so `1.2.3-rc1` and `1.2.3rc1` both yield `"rc1"` and the
-/// comparison in [`compare_prerelease`] sees one consistent form. Post and dev
-/// releases are lifted out into their own numeric fields, because they are not
-/// pre-releases and cannot be ordered as if they were: `.postN` sorts *above*
-/// the base release and `.devN` below it, and a single `Option<String>` ranked
-/// by identifier can only express one of those two directions.
 fn parse_suffix(suffix: &str) -> Option<Suffix> {
-    if suffix.is_empty() {
-        return Some(Suffix::default());
-    }
-
-    // Semver: everything after the first `-` is the pre-release, whatever it
-    // spells (`1.2.3-1`, `1.2.3-pre`, `1.2.3-alpha.1`). The one exception is a
-    // body that is exactly a post marker plus digits (`1.0.0-post1`), which no
-    // semver project uses as a pre-release tag and which PEP 440 reads as a
-    // post-release.
-    if let Some(rest) = suffix.strip_prefix('-') {
-        if !is_identifier_body(rest) {
+    parse_python_suffix(suffix).or_else(|| {
+        // Keep arbitrary SemVer tags parseable, including tags outside PEP 440.
+        let pre = suffix.strip_prefix('-')?;
+        if pre.is_empty()
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
             return None;
         }
-        if let Some(comps) = components(rest)
-            && comps.len() == 1
-            && find_marker(&comps, &POST_MARKERS) == Some(0)
-        {
-            return Some(Suffix {
-                post: Some(marker_number(&comps, 0)),
-                ..Suffix::default()
-            });
-        }
-        return Some(Suffix {
-            pre: Some(rest.to_string()),
+        Some(Suffix {
+            pre: Some(pre.to_string()),
             ..Suffix::default()
-        });
-    }
+        })
+    })
+}
 
-    // PEP 440 and the compact semver-adjacent forms: an optional `.`/`_`
-    // separator followed by known marker words.
-    let rest = suffix
-        .strip_prefix('.')
-        .or_else(|| suffix.strip_prefix('_'))
-        .unwrap_or(suffix);
-
-    if !is_identifier_body(rest) {
+fn python_prerelease_key(s: &str) -> Option<(u8, u64)> {
+    let (_, number, tail) = split_python_marker(s, PYTHON_PRE_MARKERS)?;
+    if !tail.is_empty() {
         return None;
     }
-
-    let comps = components(rest)?;
-    let post_idx = find_marker(&comps, &POST_MARKERS);
-    let dev_idx = find_marker(&comps, &["dev"]);
-
-    let post = post_idx.map(|i| marker_number(&comps, i));
-    let dev = dev_idx.map(|i| marker_number(&comps, i));
-
-    // Everything before the first post/dev marker is the pre-release, taken as
-    // the original substring so the field keeps the spelling the registry used.
-    let cut = match (post_idx, dev_idx) {
-        (Some(p), Some(d)) => p.min(d),
-        (Some(p), None) => p,
-        (None, Some(d)) => d,
-        (None, None) => comps.len(),
+    let rank = match s.as_bytes().first()?.to_ascii_lowercase() {
+        b'a' => 0,
+        b'b' => 1,
+        _ => 2,
     };
-    let pre_text = match comps.get(cut) {
-        Some(c) => &rest[..c.start],
-        None => rest,
-    };
-
-    let pre = if pre_text.is_empty() {
-        None
-    } else {
-        // The leading word still has to be a marker we know; an unrecognized
-        // word means this is not a version and is rejected rather than absorbed.
-        let word_len = pre_text.bytes().take_while(u8::is_ascii_alphabetic).count();
-        if word_len == 0 {
-            return None;
-        }
-        let word = &pre_text[..word_len];
-        if !PRE_RELEASE_MARKERS
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(word))
-        {
-            return None;
-        }
-        Some(pre_text.to_string())
-    };
-
-    Some(Suffix { pre, post, dev })
+    Some((rank, number))
 }
 
-/// Rank of a known alphabetic marker, lowest first.
-///
-/// Semver alone would compare identifiers lexically, which puts `dev` above
-/// `beta` and `alpha` - the wrong order for every ecosystem that uses these
-/// words. Unknown words fall back to lexical comparison among themselves and
-/// sort above all known markers.
-fn marker_rank(word: &str) -> Option<u8> {
-    let rank = match word.to_ascii_lowercase().as_str() {
-        "dev" => 0,
-        "alpha" | "a" => 1,
-        "beta" | "b" => 2,
-        // PEP 440 aliases these to rc. The same markers also occur in
-        // distinct SemVer identifiers such as 1.2.3-pre1 and 1.2.3-rc1.
-        // Shared ordering cannot merge them without ecosystem context.
-        "pre" | "preview" | "c" => 3,
-        "rc" => 4,
-        "post" | "rev" | "r" => 5,
-        _ => return None,
-    };
-    Some(rank)
-}
-
-/// One comparable unit of a pre-release string.
-#[derive(PartialEq, Eq)]
-enum PreSegment<'a> {
-    Numeric(u64),
-    Alpha(&'a str),
-}
-
-/// Split a pre-release string into comparable segments.
-///
-/// Separators (`.`, `-`, `_`) delimit segments, and a letter/digit transition
-/// inside a segment also splits, so `rc1` tokenizes exactly like `rc.1`.
-fn prerelease_segments(s: &str) -> Vec<PreSegment<'_>> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'.' || b == b'-' || b == b'_' {
-            i += 1;
-        } else if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            // An overflowing numeric identifier degrades to an alpha segment
-            // rather than panicking or silently becoming 0.
-            match s[start..i].parse::<u64>() {
-                Ok(n) => out.push(PreSegment::Numeric(n)),
-                Err(_) => out.push(PreSegment::Alpha(&s[start..i])),
-            }
-        } else {
-            let start = i;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'.' || c == b'-' || c == b'_' || c.is_ascii_digit() {
-                    break;
-                }
-                i += 1;
-            }
-            out.push(PreSegment::Alpha(&s[start..i]));
-        }
-    }
-
-    out
-}
-
-/// Compare two pre-release strings by identifier, not by raw string.
-///
-/// Numeric identifiers compare numerically and rank below alphabetic ones
-/// (semver rule 11); alphabetic identifiers compare by [`marker_rank`] first so
-/// `alpha < beta < rc`. A shorter identifier list is smaller when it is a
-/// prefix of the longer one, so `rc < rc.1`.
 fn compare_prerelease(a: &str, b: &str) -> Ordering {
-    let left = prerelease_segments(a);
-    let right = prerelease_segments(b);
-
-    for (l, r) in left.iter().zip(right.iter()) {
-        let ord = match (l, r) {
-            (PreSegment::Numeric(x), PreSegment::Numeric(y)) => x.cmp(y),
-            (PreSegment::Numeric(_), PreSegment::Alpha(_)) => Ordering::Less,
-            (PreSegment::Alpha(_), PreSegment::Numeric(_)) => Ordering::Greater,
-            (PreSegment::Alpha(x), PreSegment::Alpha(y)) => {
-                match (marker_rank(x), marker_rank(y)) {
-                    (Some(rx), Some(ry)) => rx.cmp(&ry),
-                    // A known marker is always "earlier" than an unknown word.
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase()),
-                }
-            }
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
+    let left = python_prerelease_key(a);
+    let right = python_prerelease_key(b);
+    match (left, right) {
+        (None, None) => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+        _ => left.cmp(&right),
     }
-
-    left.len().cmp(&right.len())
 }
 
 /// Compare two release tuples of possibly different length, zero-padding the
@@ -700,19 +499,18 @@ pub enum RequirementSyntax {
 }
 
 impl RequirementSyntax {
-    // Cargo ignores build metadata for precedence. Npm and Python keep Version::Ord,
-    // which must preserve distinct Python local releases; Verdict::registry uses it too.
     pub(crate) fn compare(self, left: &Version, right: &Version) -> Ordering {
         match self {
-            Self::Cargo => cmp_ignoring_local(left, right),
-            Self::Npm | Self::Python => left.cmp(right),
+            Self::Cargo | Self::Npm => compare_semver(left, right),
+            Self::Python => left.cmp(right),
         }
     }
 
-    pub(crate) fn release_key(self, version: &Version) -> Version {
+    /// Classify a prerelease using this ecosystem's version syntax.
+    pub fn is_prerelease(self, version: &Version) -> bool {
         match self {
-            Self::Cargo => without_build(version),
-            Self::Npm | Self::Python => version.clone(),
+            Self::Cargo | Self::Npm => semver_prerelease(version).is_some(),
+            Self::Python => version.is_prerelease(),
         }
     }
 }
@@ -993,10 +791,8 @@ impl VersionSpec {
     pub fn satisfies(&self, version: &Version) -> bool {
         match self {
             VersionSpec::Any => true,
-            // PEP 440: a specifier that names no local segment matches any
-            // local version, so `==1.0.0` matches `1.0.0+cu118`. Semver says
-            // the same about build metadata, so this holds for all three
-            // ecosystems. `!=` is defined as the inverse of `==` and follows.
+            // A pin without a local label matches any local build under
+            // Python version ordering. Use the syntax-aware API for SemVer.
             VersionSpec::Pinned(v) => matches_specifier_version(version, v),
             // These variants carry no ecosystem context. For example,
             // <=1.0.0 and >1.0.0 use the same representation for Python,
@@ -1066,14 +862,29 @@ impl VersionSpec {
         }
     }
 
-    /// Check a requirement using its ecosystem's declared release precision.
+    /// Check a requirement using its ecosystem's comparison rules.
     pub fn satisfies_with_syntax(&self, version: &Version, syntax: RequirementSyntax) -> bool {
         if syntax == RequirementSyntax::Python {
-            return self.satisfies(version);
+            let at_least =
+                |base: &Version| base.local.is_none() && !cmp_ignoring_local(version, base).is_lt();
+            return match self {
+                Self::Minimum(base) => at_least(base),
+                Self::Maximum(base) => {
+                    base.local.is_none() && !cmp_ignoring_local(version, base).is_gt()
+                }
+                Self::GreaterThan(base) => python_above(version, base),
+                Self::LessThan(base) => python_below(version, base),
+                Self::Range { min, max } => at_least(min) && python_below(version, max),
+                Self::Compatible(base) => {
+                    let prefix_len = base.release.len().saturating_sub(1).max(1);
+                    at_least(base) && matches_release_prefix(version, base, prefix_len)
+                }
+                _ => self.satisfies(version),
+            };
         }
 
         // A comparator opts in to prereleases only at its own release tuple.
-        if has_semver_prerelease(version)
+        if syntax.is_prerelease(version)
             && !self
                 .base_version()
                 .is_some_and(|base| opts_into_prerelease(base, version))
@@ -1084,6 +895,7 @@ impl VersionSpec {
 
         match self {
             Self::Pinned(base) => compare_semver_comparator(version, base).is_eq(),
+            Self::NotEqual(base) => !compare_semver_comparator(version, base).is_eq(),
             Self::Minimum(base) => !compare_semver_comparator(version, base).is_lt(),
             Self::Maximum(base) => !compare_semver_comparator(version, base).is_gt(),
             Self::GreaterThan(base) => compare_semver_comparator(version, base).is_gt(),
@@ -1215,17 +1027,6 @@ impl VersionSpec {
             return None;
         }
 
-        if syntax == RequirementSyntax::Python
-            && let Self::Range { max, .. } = &spec
-            && target.epoch == max.epoch
-            && compare_release(&target.release, &max.release).is_eq()
-            && target.is_prerelease()
-            && !max.is_prerelease()
-        {
-            // PEP 440 exclusive final bounds exclude prereleases of that release.
-            return None;
-        }
-
         let base = spec.base_version()?;
         if syntax != RequirementSyntax::Python {
             if matches!(spec, Self::Compatible(_))
@@ -1288,7 +1089,7 @@ impl VersionSpec {
                     max.clone()
                 };
                 let reaches_ceiling = match syntax {
-                    RequirementSyntax::Python => new_version >= &max,
+                    RequirementSyntax::Python => !cmp_ignoring_local(new_version, &max).is_lt(),
                     RequirementSyntax::Cargo | RequirementSyntax::Npm => {
                         !compare_semver_comparator(new_version, &max).is_lt()
                     }
@@ -1344,6 +1145,44 @@ impl VersionSpec {
     }
 }
 
+fn same_python_release(left: &Version, right: &Version) -> bool {
+    left.epoch == right.epoch && compare_release(&left.release, &right.release).is_eq()
+}
+
+fn same_python_prerelease(left: &Version, right: &Version) -> bool {
+    match (&left.pre_release, &right.pre_release) {
+        (Some(left), Some(right)) => compare_prerelease(left, right).is_eq(),
+        (left, right) => left.is_none() && right.is_none(),
+    }
+}
+
+fn python_below(version: &Version, base: &Version) -> bool {
+    if base.local.is_some() || !cmp_ignoring_local(version, base).is_lt() {
+        return false;
+    }
+
+    // A final upper bound starts at its earliest dev release. For a post
+    // bound this excludes dev builds of that post, while earlier posts fit.
+    base.is_prerelease()
+        || !version.is_prerelease()
+        || (base.post.is_some()
+            && (base.post != version.post || !same_python_prerelease(version, base)))
+        || !same_python_release(version, base)
+}
+
+fn python_above(version: &Version, base: &Version) -> bool {
+    if base.local.is_some() || !cmp_ignoring_local(version, base).is_gt() {
+        return false;
+    }
+
+    // A final or prerelease lower bound excludes posts of that exact base.
+    base.dev.is_some()
+        || base.post.is_some()
+        || version.post.is_none()
+        || !same_python_release(version, base)
+        || !same_python_prerelease(version, base)
+}
+
 // An omitted field ends the comparison. For example, 1.2.9 compares equal
 // to 1.2 here, so it matches <=1.2 and fails >1.2.
 fn compare_semver_comparator(version: &Version, base: &Version) -> Ordering {
@@ -1358,12 +1197,12 @@ fn compare_semver_comparator(version: &Version, base: &Version) -> Ordering {
         return release_order;
     }
 
-    cmp_ignoring_local(version, base)
+    compare_semver(version, base)
 }
 
 fn opts_into_prerelease(base: &Version, version: &Version) -> bool {
     declared_precision(base) == 3
-        && has_semver_prerelease(base)
+        && semver_prerelease(base).is_some()
         && matches_release_prefix(version, base, 3)
 }
 
@@ -1376,9 +1215,45 @@ fn without_build(version: &Version) -> Version {
     version
 }
 
-fn has_semver_prerelease(version: &Version) -> bool {
+fn semver_prerelease(version: &Version) -> Option<&str> {
     let public = version.original.split('+').next().unwrap_or_default();
-    !split_release(public).1.is_empty()
+    split_release(public).1.strip_prefix('-')
+}
+
+fn compare_semver(left: &Version, right: &Version) -> Ordering {
+    left.epoch
+        .cmp(&right.epoch)
+        .then_with(|| compare_release(&left.release, &right.release))
+        .then_with(
+            || match (semver_prerelease(left), semver_prerelease(right)) {
+                (Some(a), Some(b)) => {
+                    let mut left = a.split('.');
+                    let mut right = b.split('.');
+                    loop {
+                        match (left.next(), right.next()) {
+                            (Some(a), Some(b)) => {
+                                let order = compare_semver_identifier(a, b);
+                                if !order.is_eq() {
+                                    return order;
+                                }
+                            }
+                            (a, b) => return a.is_some().cmp(&b.is_some()),
+                        }
+                    }
+                }
+                (a, b) => b.is_some().cmp(&a.is_some()),
+            },
+        )
+}
+
+fn compare_semver_identifier(left: &str, right: &str) -> Ordering {
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match (numeric(left), numeric(right)) {
+        // Valid numeric identifiers have no leading zeroes. Length comparison
+        // avoids a fixed integer limit for prerelease identifiers.
+        (true, true) => left.len().cmp(&right.len()).then_with(|| left.cmp(right)),
+        (a, b) => b.cmp(&a).then_with(|| left.cmp(right)),
+    }
 }
 
 fn is_semver_literal(version: &Version) -> bool {
@@ -1759,10 +1634,6 @@ mod tests {
             Version::from_str("1.2.3rc1").unwrap().pre_release,
             Some("rc1".to_string())
         );
-        assert_eq!(
-            Version::from_str("1.2.3-1").unwrap().pre_release,
-            Some("1".to_string())
-        );
     }
 
     // Pre-release ordering is by identifier, not by raw string: `beta.10` must
@@ -1783,7 +1654,7 @@ mod tests {
         lt("1.0.0-beta1", "1.0.0-rc1");
         lt("1.0.0-rc1", "1.0.0");
         lt("1.0.0-rc", "1.0.0-rc.1");
-        lt("1.0.0-1", "1.0.0-alpha");
+        lt("1.0.0-alpha", "1.0.0-1");
     }
 
     #[test]
@@ -2026,6 +1897,7 @@ mod tests {
         lt("1.4.0.post2", "1.4.1");
         lt("1.4.0rc1", "1.4.0.post1");
         lt("1.0.0-post1", "1.0.0.post2");
+        lt("1.0.0", "1.0.0-1");
 
         for s in ["1.4.0.post1", "1.4.0post1", "1.4.0.post", "1.4.0-post1"] {
             let v = Version::from_str(s).unwrap();
@@ -2096,6 +1968,97 @@ mod tests {
             Version::from_str("1.2").unwrap(),
             Version::from_str("1.2.0").unwrap()
         );
+    }
+
+    #[test]
+    fn semver_prerelease_tags_use_the_original_identifiers() {
+        let parse = |s: &str| s.parse::<Version>().unwrap();
+        let stable = parse("1.0.0");
+        for syntax in [RequirementSyntax::Cargo, RequirementSyntax::Npm] {
+            for tag in ["1.0.0-r1", "1.0.0-rev2", "1.0.0-post1", "1.0.0-1"] {
+                let candidate = parse(tag);
+                assert!(syntax.is_prerelease(&candidate));
+                assert!(syntax.compare(&candidate, &stable).is_lt(), "{tag}");
+                assert!(!VersionSpec::Any.satisfies_with_syntax(&candidate, syntax));
+                let writable = VersionSpec::parse("=1.0.0")
+                    .unwrap()
+                    .rewrite(&candidate, UpdateMode::Latest, syntax)
+                    .unwrap();
+                assert!(writable.requirement(syntax).unwrap().ends_with(tag));
+            }
+            for (low, high) in [
+                ("1.0.0-canary", "1.0.0-rc"),
+                ("1.0.0-pre1", "1.0.0-rc1"),
+                ("1.0.0-rc10", "1.0.0-rc2"),
+                ("1.0.0-rc.2", "1.0.0-rc.10"),
+                ("1.0.0-rc.1", "1.0.0-rc1"),
+                ("1.0.0-RC1", "1.0.0-rc1"),
+                ("1.0.0-18446744073709551616", "1.0.0-18446744073709551617"),
+                ("1.0.0-10", "1.0.0-a"),
+                ("1.0.0-a", "1.0.0-a.1"),
+                ("1.0.0-a.b", "1.0.0-a-b"),
+            ] {
+                assert!(syntax.compare(&parse(low), &parse(high)).is_lt(), "{low}");
+                let spec = VersionSpec::parse(&format!(">{low}")).unwrap();
+                assert!(spec.satisfies_with_syntax(&parse(high), syntax), "{high}");
+            }
+            assert!(syntax.compare(&parse("1.0.0+build"), &stable).is_eq());
+        }
+    }
+
+    #[test]
+    fn python_prerelease_aliases_share_ordering_and_matching() {
+        let syntax = RequirementSyntax::Python;
+        let rc1 = "1.0rc1".parse::<Version>().unwrap();
+        let rc2 = "1.0rc2".parse::<Version>().unwrap();
+        let spec = VersionSpec::parse("==1.0rc2").unwrap();
+        for spelling in ["1.0pre2", "1.0-c.2", "1.0_preview_2", "1.0RC02"] {
+            let candidate = spelling.parse().unwrap();
+            assert!(syntax.compare(&candidate, &rc1).is_gt(), "{spelling}");
+            assert!(syntax.compare(&candidate, &rc2).is_eq(), "{spelling}");
+            assert!(spec.satisfies_with_syntax(&candidate, syntax), "{spelling}");
+        }
+        assert_eq!(
+            "1.0rc".parse::<Version>().unwrap(),
+            "1.0pre0".parse::<Version>().unwrap()
+        );
+        assert_eq!(
+            "1.0-1".parse::<Version>().unwrap(),
+            "1.0.post1".parse::<Version>().unwrap()
+        );
+    }
+
+    #[test]
+    fn python_ordered_specifiers_use_public_versions_and_exclusive_bounds() {
+        for (requirement, candidate, expected) in [
+            ("<=1.0", "1.0+cpu", true),
+            (">=1.0", "1.0+cpu", true),
+            (">1.0", "1.0+cpu", false),
+            (">1.0", "1.0.0.post1", false),
+            (">1.0", "1.0-1", false),
+            (">1.0", "1.0.1.post1+cpu", true),
+            (">1.0.post1", "1.0.post2", true),
+            (">1.0", "1!1.0.post1", true),
+            (">1.0rc1", "1.0pre1.post1", false),
+            (">1.0rc1", "1.0rc2.post1", true),
+            ("<2.0", "2.0rc1", false),
+            ("<2.0", "2.0rc1.post1", false),
+            ("<2.0.post2", "2.0.post2.dev1", false),
+            ("<2.0.post2", "2.0.post1.dev1", true),
+            ("<2.0.post2", "2.0rc1.post2.dev1", true),
+            ("<2.0rc2", "2.0pre1", true),
+            (">=1.0,<2.0", "2.0rc1", false),
+            (">=1.0,<2.0", "1.0+cpu", true),
+            ("~=1.0", "1.0+cpu", true),
+        ] {
+            let spec = VersionSpec::parse(requirement).unwrap();
+            let version = candidate.parse().unwrap();
+            assert_eq!(
+                spec.satisfies_with_syntax(&version, RequirementSyntax::Python),
+                expected,
+                "{requirement} against {candidate}"
+            );
+        }
     }
 
     // PEP 440 orders local versions, so two builds of the same release are two

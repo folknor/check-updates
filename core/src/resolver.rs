@@ -1,3 +1,4 @@
+use crate::fetch::PrereleasePolicy;
 use crate::types::{
     Dependency, DependencyCheck, Installed, PackageInfo, UpdateMode, UpdateSeverity,
 };
@@ -19,29 +20,30 @@ impl DependencyResolver {
         installed: &Installed,
         syntax: RequirementSyntax,
     ) -> DependencyCheck {
-        let latest = package_info.latest.clone();
+        let spec = &dependency.version_spec;
+        let upper = match spec {
+            VersionSpec::Range { max, .. } => Some(max),
+            _ => None,
+        };
+        let policy = PrereleasePolicy::new(installed.version(), spec.base_version(), upper);
+        let latest = package_info.latest(&policy);
 
-        // Calculate "in range" - latest version that satisfies the constraint
         let in_range = self.calculate_in_range(
-            &dependency.version_spec,
-            &package_info.versions,
+            spec,
+            package_info.candidates(&policy),
             installed.version(),
             syntax,
         );
-
-        // The comparison baseline: locked version, declared floor, or nothing
-        // when resolution is unknown (see `Installed`).
-        let current = installed.current(&dependency.version_spec);
-
+        let current = installed.current(spec);
         let is_newer =
             |candidate: &Version, current: &Version| syntax.compare(candidate, current).is_gt();
         let target = match current {
             Some(current) => in_range
                 .as_ref()
                 .filter(|version| is_newer(version, current))
-                .or_else(|| is_newer(&latest, current).then_some(&latest))
+                .or_else(|| latest.filter(|version| is_newer(version, current)))
                 .cloned(),
-            None => Some(latest.clone()),
+            None => latest.cloned(),
         };
         let writable_current = current.filter(|_| dependency.declaration_blocker().is_none());
         let target_spec = writable_current.and(target.as_ref()).and_then(|target| {
@@ -50,42 +52,31 @@ impl DependencyResolver {
                 .rewrite(target, UpdateMode::Patch, syntax)
         });
 
-        // Calculate severity based on current → target
-        let severity = Self::calculate_severity(current, target.as_ref());
+        let severity = Self::calculate_severity_with_syntax(current, target.as_ref(), syntax);
+        let force_spec = latest
+            .filter(|latest| writable_current.is_some_and(|current| is_newer(latest, current)))
+            .and_then(|latest| spec.rewrite(latest, UpdateMode::Latest, syntax));
 
-        // Calculate force spec (to absolute latest)
-        let force_spec = writable_current
-            .filter(|current| is_newer(&latest, current))
-            .and_then(|_| {
-                dependency
-                    .version_spec
-                    .rewrite(&latest, UpdateMode::Latest, syntax)
-            });
-
-        // Look up registry-published dates for the three versions a consumer
-        // might care about. Missing entries stay as None so the JSON stays
-        // tidy via skip_serializing_if.
-        let lookup_date = |v: Option<&Version>| -> Option<String> {
-            v.and_then(|version| {
-                package_info
-                    .published_at
-                    .get(&syntax.release_key(version))
-                    .cloned()
-            })
+        let lookup_date = |version: Option<&Version>| {
+            version
+                .and_then(|version| package_info.published_at(version))
+                .map(str::to_owned)
         };
         let installed_released_at = lookup_date(installed.version());
         let target_released_at = lookup_date(target.as_ref());
-        let latest_released_at = lookup_date(Some(&latest));
+        let latest_released_at = lookup_date(latest);
+        let installed_withdrawal = installed.version().and_then(|v| package_info.withdrawal(v));
 
         DependencyCheck {
             dependency: dependency.clone(),
             installed: installed.clone(),
             in_range,
-            latest,
+            latest: latest.cloned(),
             target,
             target_spec,
             severity,
             force_spec,
+            installed_withdrawal,
             installed_released_at,
             target_released_at,
             latest_released_at,
@@ -123,10 +114,26 @@ impl DependencyResolver {
         current: Option<&Version>,
         target: Option<&Version>,
     ) -> Option<UpdateSeverity> {
+        Self::severity_by(current, target, Version::cmp)
+    }
+
+    pub fn calculate_severity_with_syntax(
+        current: Option<&Version>,
+        target: Option<&Version>,
+        syntax: RequirementSyntax,
+    ) -> Option<UpdateSeverity> {
+        Self::severity_by(current, target, |left, right| syntax.compare(left, right))
+    }
+
+    fn severity_by(
+        current: Option<&Version>,
+        target: Option<&Version>,
+        compare: impl Fn(&Version, &Version) -> std::cmp::Ordering,
+    ) -> Option<UpdateSeverity> {
         let current = current?;
         let target = target?;
 
-        if target <= current {
+        if !compare(target, current).is_gt() {
             return None;
         }
 
@@ -166,15 +173,14 @@ impl DependencyResolver {
     /// to?", which is a different question and the only one with a useful answer
     /// for an unbounded floor. Crossing a major boundary stays available through
     /// `--force`, where it is an explicit choice rather than a silent one.
-    fn calculate_in_range(
+    fn calculate_in_range<'a>(
         &self,
         spec: &VersionSpec,
-        available_versions: &[Version],
+        available_versions: impl Iterator<Item = &'a Version>,
         installed: Option<&Version>,
         syntax: RequirementSyntax,
     ) -> Option<Version> {
         available_versions
-            .iter()
             .filter(|v| {
                 if !spec.satisfies_with_syntax(v, syntax) {
                     return false;
@@ -206,6 +212,7 @@ impl Default for DependencyResolver {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::fetch::{Registry, Release, Withdrawal, package_info};
     use std::path::PathBuf;
     use std::str::FromStr;
 
@@ -224,19 +231,74 @@ mod tests {
     }
 
     fn create_package_info(name: &str, versions: &[&str]) -> PackageInfo {
-        let version_objects: Vec<Version> = versions
-            .iter()
-            .map(|v| Version::from_str(v).unwrap())
-            .collect();
-        let latest = version_objects.last().unwrap().clone();
+        package_info(
+            Registry::PyPi,
+            name,
+            versions.iter().map(|version| Release {
+                version,
+                published_at: None,
+                withdrawal: None,
+            }),
+            true,
+        )
+        .unwrap()
+    }
 
-        PackageInfo {
-            name: name.to_string(),
-            versions: version_objects,
-            latest: latest.clone(),
-            latest_stable: Some(latest),
-            published_at: Default::default(),
+    #[test]
+    fn installed_prerelease_checks_its_own_release_series_without_the_flag() {
+        let dep = create_test_dependency("demo", "^2.0.0-rc.1");
+        let installed = Installed::Locked("2.0.0-rc.1".parse().unwrap());
+        for stable in [None, Some("1.9.0")] {
+            let info = package_info(
+                Registry::Npm,
+                "demo",
+                ["3.0.0-rc.1", "2.0.0-rc.5", "2.0.0-rc.1"]
+                    .into_iter()
+                    .chain(stable)
+                    .map(|version| Release {
+                        version,
+                        published_at: None,
+                        withdrawal: None,
+                    }),
+                false,
+            )
+            .unwrap();
+            let check =
+                DependencyResolver::new().resolve(&dep, &info, &installed, RequirementSyntax::Npm);
+            let expected = Some("2.0.0-rc.5".parse().unwrap());
+            assert_eq!(check.in_range, expected);
+            assert_eq!(check.target, expected);
+            assert_eq!(check.latest, expected);
+            assert_eq!(check.severity, Some(UpdateSeverity::Patch));
         }
+    }
+
+    #[test]
+    fn a_withdrawn_install_is_reported_even_without_an_eligible_release() {
+        let dep = create_test_dependency("demo", "^1.0.0");
+        let installed = Installed::Locked("1.0.0+build".parse().unwrap());
+        let info = package_info(
+            Registry::CratesIo,
+            "demo",
+            [Release {
+                version: "1.0.0",
+                published_at: Some("2026-01-01T00:00:00Z"),
+                withdrawal: Some(Withdrawal::Yanked),
+            }],
+            true,
+        )
+        .unwrap();
+        let check =
+            DependencyResolver::new().resolve(&dep, &info, &installed, RequirementSyntax::Cargo);
+        assert!(!check.check_failed);
+        assert_eq!(check.installed_withdrawal, Some(Withdrawal::Yanked));
+        assert_eq!(
+            check.installed_released_at.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert!(check.latest.is_none());
+        assert!(check.target.is_none());
+        assert!(!check.will_update(UpdateMode::Latest));
     }
 
     #[test]
@@ -299,16 +361,14 @@ mod tests {
 
     #[test]
     fn python_local_versions_keep_their_order_and_dates() {
-        use crate::fetch::{Registry, Release, package_info};
-
         let dep = create_test_dependency("demo", ">=1.0");
         let info = package_info(
             Registry::PyPi,
             "demo",
-            "demo".to_string(),
             [Release {
                 version: "1.0.0+cpu",
                 published_at: Some("2026-01-01T00:00:00Z"),
+                withdrawal: None,
             }],
             false,
         )
@@ -455,7 +515,7 @@ mod tests {
 
         // The major release is still reachable, and still visible.
         assert!(result.has_newer_available());
-        assert_eq!(result.latest.to_string(), "3.1.0");
+        assert_eq!(result.latest.as_ref().unwrap().to_string(), "3.1.0");
         assert_eq!(result.force_spec.as_ref().unwrap().to_string(), ">=3.1.0");
     }
 

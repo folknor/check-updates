@@ -1,6 +1,6 @@
 use check_updates_core::PackageInfo;
 use check_updates_core::fetch::{
-    FetchClient, Registry, Release, classify_status, classify_transport, package_info,
+    FetchClient, Registry, Release, Withdrawal, classify_status, classify_transport, package_info,
 };
 use check_updates_core::types::{PackageId, Source};
 use reqwest::StatusCode;
@@ -165,21 +165,17 @@ impl NpmClient {
             )
         })?;
         // npm uses an empty deprecation message to undo a deprecation.
-        let releases = versions
-            .iter()
-            .filter(|(_, release)| release.deprecated.as_deref().is_none_or(str::is_empty))
-            .map(|(version, _)| Release {
-                version,
-                published_at: data.time.get(version).and_then(Value::as_str),
-            });
+        let releases = versions.iter().map(|(version, release)| Release {
+            version,
+            published_at: data.time.get(version).and_then(Value::as_str),
+            withdrawal: release
+                .deprecated
+                .as_deref()
+                .filter(|message| !message.is_empty())
+                .map(|_| Withdrawal::Deprecated),
+        });
         // Only eligible entries in the versions map can supply update targets.
-        package_info(
-            Registry::Npm,
-            name,
-            data.name,
-            releases,
-            self.include_prerelease,
-        )
+        package_info(Registry::Npm, name, releases, self.include_prerelease)
     }
 
     /// Get multiple packages concurrently with progress callback and rate limiting
@@ -255,6 +251,8 @@ pub(crate) fn is_public_registry_host(url: &reqwest::Url) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use check_updates_core::fetch::PrereleasePolicy;
+    use check_updates_core::version::RequirementSyntax;
 
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -279,8 +277,12 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(info.name, "demo");
-        assert_eq!(info.latest.original, "1.5.0");
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.5.0"
+        );
     }
 
     #[tokio::test]
@@ -327,9 +329,18 @@ mod tests {
             .build_package_info("demo", fixture(PRERELEASE_LATEST))
             .expect("builds");
         // Without `-p`, latest must stay inside the filtered set.
-        assert_eq!(info.latest.original, "1.5.0");
-        assert!(info.versions.contains(&info.latest));
-        assert!(!info.latest.is_prerelease());
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.5.0"
+        );
+        assert!(
+            !RequirementSyntax::Npm.is_prerelease(
+                info.latest(&PrereleasePolicy::default())
+                    .expect("eligible release")
+            )
+        );
     }
 
     #[test]
@@ -338,10 +349,11 @@ mod tests {
         let info = client
             .build_package_info("demo", fixture(PRERELEASE_LATEST))
             .expect("builds");
-        assert_eq!(info.latest.original, "2.0.0-rc.1");
         assert_eq!(
-            info.latest_stable.as_ref().map(|v| v.original.as_str()),
-            Some("1.5.0")
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "2.0.0-rc.1"
         );
     }
 
@@ -359,7 +371,12 @@ mod tests {
         let info = client
             .build_package_info("demo", fixture(json))
             .expect("builds");
-        assert_eq!(info.latest.original, "2.0.0-beta.2");
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "2.0.0-beta.2"
+        );
     }
 
     #[test]
@@ -375,8 +392,18 @@ mod tests {
         let info = client
             .build_package_info("demo", fixture(json))
             .expect("builds");
-        assert_eq!(info.latest.original, "2.1.0");
-        assert!(!info.latest.is_prerelease());
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "2.1.0"
+        );
+        assert!(
+            !RequirementSyntax::Npm.is_prerelease(
+                info.latest(&PrereleasePolicy::default())
+                    .expect("eligible release")
+            )
+        );
     }
 
     #[test]
@@ -390,8 +417,12 @@ mod tests {
             let info = NpmClient::new(false)
                 .build_package_info("demo", fixture(&json))
                 .expect("published version");
-            assert_eq!(info.latest.original, "1.0.0");
-            assert!(info.versions.contains(&info.latest));
+            assert_eq!(
+                info.latest(&PrereleasePolicy::default())
+                    .expect("eligible release")
+                    .original,
+                "1.0.0"
+            );
         }
     }
 
@@ -411,18 +442,27 @@ mod tests {
             let info = NpmClient::new(include_prerelease)
                 .build_package_info("demo", fixture(json))
                 .expect("eligible releases");
-            assert_eq!(info.latest.original, "1.1.0");
-            assert_eq!(info.versions.len(), 2);
+            assert_eq!(
+                info.latest(&PrereleasePolicy::default())
+                    .expect("eligible release")
+                    .original,
+                "1.1.0"
+            );
+            assert_eq!(info.candidates(&PrereleasePolicy::default()).count(), 2);
         }
 
         let only_deprecated = r#"{
             "name": "demo",
             "versions": {"3.0.0": {"deprecated": "accidental release"}}
         }"#;
-        let error = NpmClient::new(false)
+        let info = NpmClient::new(false)
             .build_package_info("demo", fixture(only_deprecated))
-            .expect_err("no eligible releases");
-        assert_eq!(error.kind, FetchErrorKind::NoUsableVersions);
+            .expect("deprecated release is retained");
+        assert!(info.latest(&PrereleasePolicy::default()).is_none());
+        assert_eq!(
+            info.withdrawal(&"3.0.0".parse().expect("valid version")),
+            Some(Withdrawal::Deprecated)
+        );
     }
 
     #[test]
@@ -472,10 +512,10 @@ mod tests {
             "versions": { "1.0.0-rc.1": {} },
             "time": {}
         }"#;
-        let err = client
+        let info = client
             .build_package_info("demo", fixture(json))
-            .expect_err("no stable versions");
-        assert_eq!(err.kind, FetchErrorKind::NoStableVersions);
+            .expect("registry answered");
+        assert!(info.latest(&PrereleasePolicy::default()).is_none());
     }
 
     #[test]
@@ -485,15 +525,11 @@ mod tests {
             .build_package_info("demo", fixture(PRERELEASE_LATEST))
             .expect("builds");
         assert_eq!(
-            info.published_at
-                .get(&"1.5.0".parse().expect("valid version"))
-                .map(String::as_str),
+            info.published_at(&"1.5.0".parse().expect("valid version")),
             Some("2024-03-01T00:00:00Z")
         );
         assert_eq!(
-            info.published_at
-                .get(&"2.0.0-rc.1".parse().expect("valid version"))
-                .map(String::as_str),
+            info.published_at(&"2.0.0-rc.1".parse().expect("valid version")),
             Some("2024-04-01T00:00:00Z")
         );
     }

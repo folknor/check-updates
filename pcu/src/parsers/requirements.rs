@@ -88,9 +88,31 @@ impl RequirementsParser {
     /// Process-wide pip configuration and flags from a previous install are
     /// outside the source evidence supplied by this file tree.
     pub fn parse_with_includes(&self, path: &Path) -> Result<ParsedRequirements> {
+        // Project discovery supplies top-level requirements files. Use the
+        // directory of the supplied path, even when the file is a symlink.
+        let project = parent_dir(path)
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve requirements directory for {path:?}"))?;
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve requirements file: {path:?}"))?;
         let mut parsed = ParsedRequirements::default();
-        self.parse_into(
+        if !canonical.starts_with(&project) {
+            parsed.unchecked.push(Unchecked::new(
+                path,
+                "",
+                "requirements file",
+                path.to_string_lossy(),
+                UncheckedClass::UnsupportedSource,
+                "requirements file is outside the project directory",
+            ));
+            return Ok(parsed);
+        }
+
+        Self::parse_into(
             path,
+            &canonical,
+            &project,
             IncludeKind::Requirement,
             &mut HashSet::new(),
             &mut parsed,
@@ -107,30 +129,30 @@ impl RequirementsParser {
 
     /// Follow includes and append declarations read in requirement mode.
     fn parse_into(
-        &self,
         path: &Path,
+        canonical: &Path,
+        project: &Path,
         kind: IncludeKind,
         visited: &mut HashSet<(PathBuf, IncludeKind)>,
         parsed: &mut ParsedRequirements,
         depth: usize,
     ) -> Result<()> {
-        // Canonicalize so `a.txt` and `./a.txt` are the same node, and so a
-        // mutual include (`base.txt` -> `dev.txt` -> `base.txt`) terminates.
+        // Canonical identity makes `a.txt` and `./a.txt` the same node and
+        // terminates mutual includes.
         // A file can be included in both modes, with different results.
-        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // Root mode is implicit. An include records its role even if a
         // previous visit already walked the target in that mode.
         if depth > 0 {
-            parsed.includes.insert((key.clone(), kind));
+            parsed.includes.insert((canonical.to_path_buf(), kind));
         }
-        if !visited.insert((key, kind)) {
+        if !visited.insert((canonical.to_path_buf(), kind)) {
             return Ok(());
         }
 
-        let content = fs::read_to_string(path)
+        let content = fs::read_to_string(canonical)
             .with_context(|| format!("Failed to read requirements file: {path:?}"))?;
 
-        let source = ManifestSource::new(path, &content);
+        let source = ManifestSource::new(canonical, &content);
         for logical in logical_lines(&content) {
             let body = strip_comment(&logical.text).trim();
             if body.is_empty() {
@@ -148,15 +170,27 @@ impl RequirementsParser {
                         "requirements include depth limit reached",
                     ));
                 } else {
-                    let base = path.parent().unwrap_or_else(|| Path::new("."));
-                    let included = base.join(include);
-                    if included.is_file() {
-                        self.parse_into(&included, nested_kind, visited, parsed, depth + 1)?;
-                    } else {
-                        parsed.unchecked.push(unchecked(
+                    let included = parent_dir(path).join(include);
+                    match included.canonicalize() {
+                        Ok(target) if !target.starts_with(project) => {
+                            parsed.unchecked.push(unchecked(
+                                UncheckedClass::UnreadableInclude,
+                                "included requirements path is outside the project directory",
+                            ));
+                        }
+                        Ok(target) if target.is_file() => Self::parse_into(
+                            &included,
+                            &target,
+                            project,
+                            nested_kind,
+                            visited,
+                            parsed,
+                            depth + 1,
+                        )?,
+                        _ => parsed.unchecked.push(unchecked(
                             UncheckedClass::UnreadableInclude,
-                            "included requirements path is missing or is not a file",
-                        ));
+                            "included requirements path could not be resolved to a file",
+                        )),
                     }
                 }
                 continue;
@@ -237,6 +271,12 @@ impl RequirementsParser {
 
         Ok(())
     }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// The target and mode of a requirements or constraints include.
@@ -522,6 +562,73 @@ mod tests {
         let numpy = deps.iter().find(|d| d.name == "numpy").unwrap();
         assert!(numpy.source_file.ends_with("requirements.txt"));
         assert_eq!(numpy.line_number, Some(2));
+    }
+
+    #[test]
+    fn skips_external_requirement_and_constraint_includes() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let project = dir.path().join("project");
+        let shared = dir.path().join("project-shared");
+        fs::create_dir_all(project.join("nested")).unwrap();
+        fs::create_dir(&shared).unwrap();
+        let outside = shared.join("base.txt");
+        fs::write(&outside, "external==1.0\n").unwrap();
+        fs::write(shared.join("constraints.txt"), "--no-index\n-r base.txt\n").unwrap();
+        fs::write(project.join("base.txt"), "internal==1.0\n").unwrap();
+        fs::write(project.join("nested/dev.txt"), "-r ../base.txt\n").unwrap();
+        let root = project.join("requirements.txt");
+        let absolute_target = outside.canonicalize().unwrap();
+        fs::write(
+            &root,
+            format!(
+                "-r {}\n-c ../project-shared/constraints.txt\n-r nested/dev.txt\n",
+                absolute_target.display()
+            ),
+        )
+        .unwrap();
+
+        let parsed = RequirementsParser::new()
+            .parse_with_includes(&root)
+            .unwrap();
+        assert_eq!(parsed.dependencies.len(), 1);
+        assert_eq!(parsed.dependencies[0].name, "internal");
+        assert_eq!(parsed.dependencies[0].source, Source::PyPi);
+        assert_eq!(parsed.includes.len(), 2);
+        assert_eq!(parsed.unchecked.len(), 2);
+        for (entry, label) in parsed.unchecked.iter().zip(["line 1", "line 2"]) {
+            assert_eq!(entry.file, root);
+            assert_eq!(entry.key, label);
+            assert_eq!(entry.class, UncheckedClass::UnreadableInclude);
+            assert_eq!(
+                entry.reason,
+                "included requirements path is outside the project directory"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_external_symlinks_as_includes_and_discovered_roots() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(dir.path().join("shared.txt"), "external==1.0\n").unwrap();
+        let link = project.join("requirements-shared.txt");
+        std::os::unix::fs::symlink("../shared.txt", &link).unwrap();
+        let root = project.join("requirements.txt");
+        fs::write(&root, "-r requirements-shared.txt\n").unwrap();
+
+        let parser = RequirementsParser::new();
+        let parsed = parser.parse_with_includes(&root).unwrap();
+        assert!(parsed.dependencies.is_empty());
+        assert!(parsed.includes.is_empty());
+        assert_eq!(parsed.unchecked.len(), 1);
+        assert_eq!(parsed.unchecked[0].class, UncheckedClass::UnreadableInclude);
+
+        let parsed = parser.parse_with_includes(&link).unwrap();
+        assert!(parsed.dependencies.is_empty());
+        assert_eq!(parsed.unchecked.len(), 1);
+        assert_eq!(parsed.unchecked[0].class, UncheckedClass::UnsupportedSource);
     }
 
     #[test]

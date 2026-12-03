@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use check_updates_core::installed::UnknownReason;
-use check_updates_core::manifest::write_requirements;
+use check_updates_core::manifest::{
+    DeclarationId, WriteOutcome, WriteReport, WriteStatus, write_requirements_report,
+};
 use check_updates_core::types::{PackageId, Source, UpdateMode};
 use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
@@ -29,13 +31,10 @@ const TOOL_NAME: &str = "ncu";
 fn errors_to_json(errors: &[FetchError]) -> Vec<serde_json::Value> {
     errors
         .iter()
-        .map(|f| {
-            serde_json::json!({
-                "name": f.package,
-                "package": f.package,
-                "kind": f.kind.as_str(),
-                "message": f.detail,
-            })
+        .map(|failure| {
+            let mut entry = serde_json::json!(failure.json_error());
+            entry["name"] = serde_json::json!(failure.package);
+            entry
         })
         .collect()
 }
@@ -129,9 +128,12 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
     }
 
     let mut forced = check.clone();
-    forced.severity =
-        DependencyResolver::calculate_severity(check.current_version(), Some(&check.latest));
-    forced.target = Some(check.latest.clone());
+    forced.severity = DependencyResolver::calculate_severity_with_syntax(
+        check.current_version(),
+        check.reported_latest(),
+        RequirementSyntax::Npm,
+    );
+    forced.target = check.latest.clone();
     forced.target_spec = check.force_spec.clone();
     forced.target_released_at = check.latest_released_at.clone();
     forced
@@ -264,6 +266,7 @@ fn emit_json_project(
     errors: &[FetchError],
     warnings: &[Warning],
     unchecked: &[Unchecked],
+    writes: &[WriteOutcome],
 ) -> Result<()> {
     let mut all_errors = errors_to_json(errors);
     all_errors.extend(unchecked_to_json(unchecked));
@@ -274,6 +277,7 @@ fn emit_json_project(
         "checks": checks,
         "errors": all_errors,
         "warnings": warnings,
+        "writes": writes,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -416,7 +420,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     if detected_files.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &[], &[])?;
+            emit_json_project(&[], &[], &[], &[], &[])?;
         } else {
             println!("No package.json files found in {project_path:?}");
         }
@@ -555,7 +559,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     if candidates.is_empty() {
         if args.json {
-            emit_json_project(&[], &[], &warnings, &unchecked)?;
+            emit_json_project(&[], &[], &warnings, &unchecked, &[])?;
         } else {
             print_warnings(&warnings);
             if unchecked.is_empty() {
@@ -636,23 +640,35 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         && update_mode == UpdateMode::Latest)
         .then(|| checks.iter().map(retarget_forced).collect());
     let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
-    let write_updates = || {
-        write_requirements(checks.iter().filter_map(|check| {
+    // Write before rendering so only declarations whose bytes changed are
+    // listed. A failure is reported with every outcome, then returned.
+    let write_report = args.update.then(|| {
+        write_requirements_report(checks.iter().filter_map(|check| {
             check
                 .dependency
                 .location
                 .as_ref()
                 .zip(check.writable_spec(update_mode))
         }))
-    };
+    });
+    let written: HashSet<&DeclarationId> = write_report
+        .iter()
+        .flat_map(|report| &report.outcomes)
+        .filter(|outcome| matches!(outcome.status, WriteStatus::Written))
+        .map(|outcome| &outcome.declaration)
+        .collect();
 
     if args.json {
-        // Apply updates as a side effect if requested, then emit JSON (no human text).
-        if args.update {
-            write_updates()?;
-        }
-        emit_json_project(display_checks, &errors, &warnings, &unchecked)?;
-        return Ok(());
+        emit_json_project(
+            display_checks,
+            &errors,
+            &warnings,
+            &unchecked,
+            write_report
+                .as_ref()
+                .map_or(&[][..], |report| report.outcomes.as_slice()),
+        )?;
+        return write_report.map_or(Ok(()), WriteReport::into_result);
     }
 
     print_warnings(&warnings);
@@ -667,7 +683,13 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             if c.check_failed {
                 return !args.update;
             }
-            c.has_update() && (!args.update || c.will_update(update_mode))
+            if args.update {
+                c.dependency
+                    .declaration_id()
+                    .is_some_and(|id| written.contains(id))
+            } else {
+                c.needs_attention()
+            }
         })
         .collect();
 
@@ -685,8 +707,6 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         .collect();
     let blocked = blocked.len();
 
-    let modified = args.update.then(write_updates).transpose()?;
-
     // Render output
     let renderer = TableRenderer::new(true);
     if args.update && to_render.is_empty() {
@@ -699,9 +719,14 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         };
         renderer.render_deduped(&to_render, header);
     }
+    if args.update {
+        renderer.render_withdrawals_without_updates(&checks, update_mode);
+    }
 
     // Apply updates if requested
-    if let Some(modified) = modified {
+    if let Some(report) = &write_report {
+        // Install hints follow the files actually written, even on failure.
+        let modified = report.modified_files();
         let mut commands: Vec<&str> = workspace
             .manifests
             .iter()
@@ -736,7 +761,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                 "{blocked} update(s) have no writable target under the selected policy. See --json for the reasons."
             );
         }
-    } else if to_render.iter().any(|c| !c.check_failed) {
+    } else if to_render.iter().any(|c| c.has_update()) {
         // Rows that could not be checked are not updates, so a table holding
         // only those must not invite the user to run `-u` on them.
         println!();
@@ -749,7 +774,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     print_fetch_failures(&errors);
     print_unchecked(&unchecked);
 
-    Ok(())
+    write_report.map_or(Ok(()), WriteReport::into_result)
 }
 
 #[cfg(test)]

@@ -77,9 +77,8 @@ enum SourceOutcome {
 #[derive(Debug, Default)]
 pub struct DiscoveryOutcome {
     pub packages: Vec<GlobalPackage>,
-    /// Human-readable descriptions of sources that could not be probed. These
-    /// are surfaced in the `--json` `errors` array and printed on the human
-    /// path; an empty vector really does mean "every source answered".
+    /// Human-readable discovery failures and diagnostics, surfaced in the
+    /// `--json` `errors` array and printed on the human path.
     pub errors: Vec<String>,
 }
 
@@ -126,6 +125,14 @@ fn failed_exit(tool: &str, output: &std::process::Output) -> SourceOutcome {
     SourceOutcome::Failed(format!("{tool}: exited with {} ({detail})", output.status))
 }
 
+fn report_uv_tool_list_stderr(stderr: &[u8], errors: &mut Vec<String>) {
+    for line in String::from_utf8_lossy(stderr).lines().map(str::trim) {
+        if !line.is_empty() && line != "No tools installed" {
+            errors.push(format!("uv tool list: {line}"));
+        }
+    }
+}
+
 /// Discovers globally installed packages from various sources
 pub struct GlobalPackageDiscovery {}
 
@@ -147,10 +154,11 @@ impl GlobalPackageDiscovery {
 
     /// Discover all globally installed packages
     ///
-    /// Each source contributes either packages or an error string; a source
-    /// that is not installed contributes neither.
+    /// A source can contribute packages and diagnostics. A source that is not
+    /// installed contributes neither.
     pub fn discover(&self) -> DiscoveryOutcome {
         let mut outcome = DiscoveryOutcome::default();
+        let uv = self.discover_uv_tools(&mut outcome.errors);
 
         let mut absorb = |source: SourceOutcome| match source {
             SourceOutcome::Found(packages) => outcome.packages.extend(packages),
@@ -158,7 +166,7 @@ impl GlobalPackageDiscovery {
             SourceOutcome::Failed(message) => outcome.errors.push(message),
         };
 
-        absorb(self.discover_uv_tools());
+        absorb(uv);
         for source in self.discover_pipx_packages() {
             absorb(source);
         }
@@ -171,9 +179,12 @@ impl GlobalPackageDiscovery {
     }
 
     /// Discover uv tools using `uv tool list`
-    fn discover_uv_tools(&self) -> SourceOutcome {
+    fn discover_uv_tools(&self, errors: &mut Vec<String>) -> SourceOutcome {
         match Command::new("uv").args(["tool", "list"]).output() {
             Ok(output) if output.status.success() => {
+                // uv can skip broken tools and still exit successfully. Keep its
+                // diagnostics alongside any tools listed on stdout.
+                report_uv_tool_list_stderr(&output.stderr, errors);
                 match self.parse_uv_tool_list(&String::from_utf8_lossy(&output.stdout)) {
                     Ok(mut packages) => {
                         if !packages.is_empty()
@@ -823,6 +834,25 @@ ty v0.0.5
                 .parse_uv_tool_list("No tools installed\n")
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn uv_tool_list_stderr_reports_diagnostics_and_skips_empty_status() {
+        let mut errors = Vec::new();
+        report_uv_tool_list_stderr(b"  \nNo tools installed\r\n", &mut errors);
+        assert!(errors.is_empty());
+
+        report_uv_tool_list_stderr(
+            b"warning: failed to read tool version\n\nwarning: malformed tool receipt\n",
+            &mut errors,
+        );
+        assert_eq!(
+            errors,
+            [
+                "uv tool list: warning: failed to read tool version",
+                "uv tool list: warning: malformed tool receipt",
+            ]
         );
     }
 

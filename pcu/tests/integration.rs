@@ -297,7 +297,7 @@ async fn resolves_stubbed_release_and_writes_requirements() {
     let check =
         DependencyResolver::new().resolve(dependency, &info, &installed, RequirementSyntax::Python);
 
-    assert_eq!(check.latest.original, "1.24.1");
+    assert_eq!(check.reported_latest().unwrap().original, "1.24.1");
     assert_eq!(check.target.as_ref().unwrap().original, "1.24.1");
     assert_eq!(fs::read_to_string(&requirements).unwrap(), original);
 

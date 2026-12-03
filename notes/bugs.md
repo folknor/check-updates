@@ -28,37 +28,6 @@ blocked as `unlocatable`.
 
 Reported by: version-model, manifests, write-back, orchestration.
 
-## BUG-018 - A file edited between the snapshot check and the rename is overwritten
-
-`core/src/manifest.rs` refuses a file whose text changed since parsing, but a narrow race remains between
-its last comparison and the atomic replacement.
-
-Reported by: write-back.
-
-## BUG-019 - A multi-file write can partly succeed, and `--json` hides it
-
-Preflight failures in `core/src/manifest.rs` now happen before any replacement, and a later replacement
-failure names the earlier writes in its error. But a multi-file write can still partly succeed, and under
-`--json` stdout is empty on failure.
-
-Reported by: write-back, orchestration.
-
-## BUG-020 - Rows are listed under "Dependencies updated:" though nothing was written
-
-The table is filtered by `will_update`, a prediction. A planned write that yields byte-identical text
-(for example `==1.24.*` moving from 1.24.0 to 1.24.4) is still listed as updated. pcu and ncu print the
-table before writing; ccu writes first but still prints the plan.
-
-Reported by: version-model, write-back, orchestration.
-
-## BUG-021 - ncu reports no missed writes
-
-ncu's `UpdateResult` has no miss field. `replace_spec` returns `None` for "not found",
-"malformed alias" and "already current", and the caller keeps the old text for all three.
-Under `--json` the whole result is discarded with `let _ =`.
-
-Reported by: version-model, registries, write-back, orchestration, manifests.
-
 ## BUG-023 - `ccu` run on one member rewrites the shared workspace line on that member's evidence
 
 `ccu member/ -u` writes the root's `[workspace.dependencies]` entry. `installed_versions`
@@ -67,13 +36,6 @@ that member's declarations were parsed. Consumers should be collected from the w
 workspace even when the report covers one member.
 
 Reported by: installed, manifests, write-back, orchestration.
-
-## BUG-025 - pcu follows includes out of the project and writes there
-
-`-r` and `-c` targets outside the project are parsed, and `-u` edits them. The hunter notes
-that this may be intended, but nothing says so.
-
-Reported by: write-back.
 
 ## BUG-026 - `ncu -u` narrows peer ranges
 
@@ -103,22 +65,6 @@ Every test uses an absolute temporary directory. The hunters want a `ProjectRoot
 `core` that is made absolute in its constructor and keeps the user's spelling for display.
 
 Reported by: installed, manifests, registries.
-
-## BUG-036 - Pipenv projects are half supported
-
-`Pipfile.lock` has a parser and a directory with a `Pipfile` counts as a project for the lock
-search, but the detector does not know `Pipfile`, so the user gets "No dependency files found".
-`Pipfile.lock` can only answer for a manifest it does not govern. Add a Pipfile parser or stop
-reading the lock.
-
-Reported by: manifests, installed.
-
-## BUG-038 - An unreadable `pyproject.toml` looks like a clean project in JSON
-
-The pcu detector warns on stderr and skips the file, so `--json` emits empty `checks` and empty
-`errors`. The parser's policy a moment later is to abort the run.
-
-Reported by: manifests.
 
 # Establishing installed versions
 
@@ -178,28 +124,6 @@ metadata in pnpm and bun locks are still unseen. Global installs with no recorde
 
 Reported by: installed, manifests, registries.
 
-## BUG-059 - A newer pre-release of an installed pre-release is reported as up to date
-
-Registry clients delete pre-releases before the declaration is known. Declared `^2.0.0-rc.1`, locked rc.1,
-with 1.9.0 and rc.5 published, says "up to date". Without 1.9.0 the client returns `NoStableVersions` and the
-row says "could not check", though the registry answered. Owner: the resolver, applying a
-`PrereleasePolicy` with the spec and installed version in hand.
-
-The same early filtering means a yanked **installed** version can never be reported; npm likewise drops deprecated
-releases before the shared constructor. Blocked on STR-010: the fix needs unfiltered releases with withdrawal
-metadata carried to the resolver, and global mode reads the filtered `versions` and `latest` directly today.
-
-Reported by: registries.
-
-## BUG-060 - Semver pre-releases are read with PEP 440 rules
-
-Core reads `-r1`, `-rev2` and `-post1` as post-releases, so npm or Cargo `1.0.0-r1` is a stable release newer
-than `1.0.0`, offered without `-p` and writable. With `-p`, unknown words such as `canary` sort above `rc`,
-where semver compares alphabetically. `1.0.0-1` is the reverse: a post-release in PEP 440, a pre-release to
-core.
-
-Reported by: version-model, registries.
-
 ## BUG-064 - Alternative Cargo registries are queried one crate at a time with no progress
 
 The sparse client runs after the progress bar is cleared, so a project with many private crates looks frozen.
@@ -222,21 +146,6 @@ Only `calculate_severity` includes it. `==1.*` matches `1!1.5`, and `pcu -g -m` 
 in-major and label it MAJOR. `Version::same_major` and `same_minor` have no callers.
 
 Reported by: version-model, global, orchestration.
-
-## BUG-069 - PEP 440 pre-release spellings sort wrongly
-
-`c`, `pre` and `preview` are spellings of `rc`, but `marker_rank` puts them below it, so `1.0pre2 < 1.0rc1`.
-Blocked on STR-002: merging the ranks in the shared `Version` would also merge Cargo and npm tags such as
-`-pre1` and `-rc1`.
-
-Reported by: version-model.
-
-## BUG-070 - PEP 440 ordered comparisons consider local and post segments
-
-`<=` and `>` should ignore a candidate's local segment, as `==` already does, and `>1.0` should not match
-`1.0.post1`. Blocked on STR-002: the shared `VersionSpec` variants serve Cargo and npm too.
-
-Reported by: version-model.
 
 # Reporting
 
@@ -366,18 +275,17 @@ The ncu and pcu blocks fall back to the installed version, reporting a registry 
 
 Reported by: global.
 
-## BUG-116 - `pcu -g` ignores uv's stderr when `uv tool list` succeeds
+## BUG-118 - `pcu -g` treats every uv tool as a PyPI install when `uv tool dir` fails
 
-**[external]** uv can omit a tool from stdout when it cannot read its installed version, reporting that only on stderr.
-pcu ignores stderr on a successful run, so the tool silently disappears from the report.
+If `uv tool dir` fails, pcu skips receipt-based source classification without reporting it, so git, path and URL tool
+installs are compared with PyPI.
 
-Reported by: a wave fixer, while fixing global discovery of unreadable versions.
+Reported by: a wave fixer, while surfacing uv stderr.
 
-## BUG-117 - ncu skips explicit `npm:` aliases under a non-npm yarn `defaultProtocol`
+## BUG-119 - A symlinked `pyproject.toml` or conda manifest can write outside the project
 
-The ambiguous-registry skip for a non-npm `defaultProtocol` is applied by package name, so it also skips explicit
-`npm:` aliases in the affected manifest. Keeping those lookups needs the parser to pass each declaration's protocol into
-registry classification.
+Requirements includes are now bounded by the project directory, but a symlinked `pyproject.toml` or `environment.yml`
+discovered at the root still yields writable declarations in a file outside it.
 
-Reported by: a wave fixer, while fixing yarn `defaultProtocol` handling.
+Reported by: a wave fixer, while bounding requirements includes.
 
