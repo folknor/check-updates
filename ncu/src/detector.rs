@@ -162,13 +162,6 @@ impl ProjectDetector {
         Self { project_path }
     }
 
-    /// The project's manifest plus every member its own workspace declares.
-    pub fn detect(&self) -> Result<Vec<DetectedFile>> {
-        let mut diagnostics = Vec::new();
-        let membership = membership_at(&self.project_path, &mut diagnostics).ok().flatten();
-        self.manifests(membership.as_ref(), &mut diagnostics)
-    }
-
     /// Full context: manifests, the governing lock file, and how to read it.
     pub fn workspace(&self) -> Result<Workspace> {
         let mut diagnostics = Vec::new();
@@ -191,7 +184,8 @@ impl ProjectDetector {
                 let membership = match membership_at(&self.project_path, &mut diagnostics) {
                     Ok(membership) => membership,
                     Err(reason) => {
-                        diagnostics.push(format!("{reason}; its workspace members were not checked"));
+                        diagnostics
+                            .push(format!("{reason}; its workspace members were not checked"));
                         None
                     }
                 };
@@ -317,7 +311,11 @@ impl ProjectDetector {
     ///
     /// A pattern that will not compile, or a directory the walk cannot read,
     /// is a diagnostic: either can drop whole members from the report.
-    fn expand_workspace_pattern(&self, pattern: &str, diagnostics: &mut Vec<String>) -> Vec<PathBuf> {
+    fn expand_workspace_pattern(
+        &self,
+        pattern: &str,
+        diagnostics: &mut Vec<String>,
+    ) -> Vec<PathBuf> {
         let mut results = Vec::new();
         let pattern_str = format!(
             "{}/{}",
@@ -718,7 +716,11 @@ fn resolution_altered(root: &Path, pnpm: &PnpmConfig) -> Option<String> {
                 return Some(format!("the root package.json declares `{field}`"));
             }
         }
-        if parsed.get("pnpm").and_then(|p| p.get("overrides")).is_some() {
+        if parsed
+            .get("pnpm")
+            .and_then(|p| p.get("overrides"))
+            .is_some()
+        {
             return Some("the root package.json declares `pnpm.overrides`".to_string());
         }
     }
@@ -817,8 +819,10 @@ mod tests {
             r#"{"name":"left-pad"}"#,
         )?;
 
-        let detected = ProjectDetector::new(root.to_path_buf()).detect()?;
-        let paths: Vec<_> = detected.iter().map(|d| d.path.clone()).collect();
+        let detected = ProjectDetector::new(root.to_path_buf())
+            .workspace()?
+            .manifests;
+        let paths: Vec<_> = detected.iter().map(|d| d.file.path.clone()).collect();
 
         assert_eq!(paths.len(), 3, "detected: {paths:?}");
         assert!(
@@ -839,7 +843,9 @@ mod tests {
         write_package_json(&root.join("packages/a"), r#"{"name":"a"}"#)?;
         write_package_json(&root.join("packages/.cache/stale"), r#"{"name":"stale"}"#)?;
 
-        let detected = ProjectDetector::new(root.to_path_buf()).detect()?;
+        let detected = ProjectDetector::new(root.to_path_buf())
+            .workspace()?
+            .manifests;
         assert_eq!(detected.len(), 2, "detected: {detected:?}");
         Ok(())
     }
@@ -856,8 +862,10 @@ mod tests {
         write_package_json(&root.join("packages/a"), r#"{"name":"a"}"#)?;
         write_package_json(&root.join("packages/b"), r#"{"name":"b"}"#)?;
 
-        let detected = ProjectDetector::new(root.to_path_buf()).detect()?;
-        let mut normalized: Vec<_> = detected.iter().map(|d| normalize(&d.path)).collect();
+        let detected = ProjectDetector::new(root.to_path_buf())
+            .workspace()?
+            .manifests;
+        let mut normalized: Vec<_> = detected.iter().map(|d| normalize(&d.file.path)).collect();
         let total = normalized.len();
         normalized.sort();
         normalized.dedup();
@@ -878,7 +886,9 @@ mod tests {
         )?;
         write_package_json(&root.join("packages/a"), r#"{"name":"a"}"#)?;
 
-        let detected = ProjectDetector::new(root.to_path_buf()).detect()?;
+        let detected = ProjectDetector::new(root.to_path_buf())
+            .workspace()?
+            .manifests;
         assert_eq!(detected.len(), 2, "detected: {detected:?}");
         Ok(())
     }
@@ -891,7 +901,7 @@ mod tests {
         write_package_json(&root, r#"{"name":"some-pkg","workspaces":["packages/*"]}"#)?;
         write_package_json(&root.join("packages/a"), r#"{"name":"a"}"#)?;
 
-        let detected = ProjectDetector::new(root.clone()).detect()?;
+        let detected = ProjectDetector::new(root.clone()).workspace()?.manifests;
         assert_eq!(detected.len(), 2, "detected: {detected:?}");
         Ok(())
     }
@@ -908,7 +918,7 @@ mod tests {
         write_package_json(&root, r#"{"name":"root","workspaces":["packages/*"]}"#)?;
         write_package_json(&root.join("packages/a"), r#"{"name":"a"}"#)?;
 
-        let detected = ProjectDetector::new(root.clone()).detect()?;
+        let detected = ProjectDetector::new(root.clone()).workspace()?.manifests;
         assert_eq!(detected.len(), 2, "detected: {detected:?}");
         Ok(())
     }
@@ -928,8 +938,8 @@ mod tests {
             r#"{"name":"intruder"}"#,
         )?;
 
-        let detected = ProjectDetector::new(root.clone()).detect()?;
-        let paths: Vec<_> = detected.iter().map(|d| d.path.clone()).collect();
+        let detected = ProjectDetector::new(root.clone()).workspace()?.manifests;
+        let paths: Vec<_> = detected.iter().map(|d| d.file.path.clone()).collect();
         assert_eq!(paths.len(), 2, "detected: {paths:?}");
         assert!(
             !paths.iter().any(|p| p.to_string_lossy().contains("v2")),
@@ -952,7 +962,10 @@ mod tests {
         let root = tmp.path();
         write_package_json(root, r#"{"name":"root","workspaces":["packages/**"]}"#)?;
         fs::write(root.join("package-lock.json"), "{}")?;
-        write_package_json(&root.join("packages/group"), r#"{"name":"g","workspaces":["core"]}"#)?;
+        write_package_json(
+            &root.join("packages/group"),
+            r#"{"name":"g","workspaces":["core"]}"#,
+        )?;
         fs::write(root.join("packages/group/package-lock.json"), "{}")?;
         write_package_json(&root.join("packages/group/core"), r#"{"name":"core"}"#)?;
 
@@ -968,7 +981,10 @@ mod tests {
         assert!(dir.ends_with("packages/group"), "governed by {dir:?}");
 
         let from_member = ProjectDetector::new(root.join("packages/group/core")).workspace()?;
-        let LockfileState::Found { dir: member_dir, .. } = lockfile(&from_member) else {
+        let LockfileState::Found {
+            dir: member_dir, ..
+        } = lockfile(&from_member)
+        else {
             panic!("expected a lock file: {:?}", lockfile(&from_member));
         };
         assert_eq!(member_dir, dir);
@@ -981,7 +997,10 @@ mod tests {
     fn an_unreadable_ancestor_config_makes_ownership_unknown() -> Result<()> {
         let tmp = TempDir::new()?;
         pnpm_workspace(tmp.path())?;
-        fs::write(tmp.path().join("pnpm-workspace.yaml"), "packages: [unclosed\n")?;
+        fs::write(
+            tmp.path().join("pnpm-workspace.yaml"),
+            "packages: [unclosed\n",
+        )?;
         fs::write(tmp.path().join("packages/core/pnpm-lock.yaml"), "x")?;
 
         let ws = ProjectDetector::new(tmp.path().join("packages/core")).workspace()?;
@@ -1034,7 +1053,10 @@ mod tests {
     fn an_unreadable_yarnrc_blocks_the_floor_baseline() -> Result<()> {
         let tmp = TempDir::new()?;
         write_package_json(tmp.path(), r#"{"name":"root"}"#)?;
-        fs::write(tmp.path().join(".yarnrc.yml"), "defaultProtocol: [unclosed\n")?;
+        fs::write(
+            tmp.path().join(".yarnrc.yml"),
+            "defaultProtocol: [unclosed\n",
+        )?;
 
         let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
         assert!(matches!(lockfile(&ws), LockfileState::None));
@@ -1105,7 +1127,10 @@ mod tests {
     fn an_unparsable_pnpm_workspace_yaml_is_unknown() -> Result<()> {
         let tmp = TempDir::new()?;
         pnpm_workspace(tmp.path())?;
-        fs::write(tmp.path().join("pnpm-workspace.yaml"), "packages: [unclosed\n")?;
+        fs::write(
+            tmp.path().join("pnpm-workspace.yaml"),
+            "packages: [unclosed\n",
+        )?;
 
         let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
         assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
@@ -1133,10 +1158,16 @@ mod tests {
         let tmp = TempDir::new()?;
         pnpm_workspace(tmp.path())?;
 
-        let detected = ProjectDetector::new(tmp.path().to_path_buf()).detect()?;
-        let paths: Vec<_> = detected.iter().map(|d| d.path.clone()).collect();
+        let detected = ProjectDetector::new(tmp.path().to_path_buf())
+            .workspace()?
+            .manifests;
+        let paths: Vec<_> = detected.iter().map(|d| d.file.path.clone()).collect();
         assert_eq!(paths.len(), 2, "detected: {paths:?}");
-        assert!(paths.iter().any(|p| p.ends_with("packages/core/package.json")));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.ends_with("packages/core/package.json"))
+        );
         Ok(())
     }
 
@@ -1154,7 +1185,10 @@ mod tests {
         let LockfileState::Found { path, dir, .. } = &lockfile(&ws) else {
             panic!("expected a lock file: {:?}", lockfile(&ws));
         };
-        assert_eq!(path, &std::path::absolute(tmp.path().join("pnpm-lock.yaml"))?);
+        assert_eq!(
+            path,
+            &std::path::absolute(tmp.path().join("pnpm-lock.yaml"))?
+        );
         assert_eq!(
             importer_key(dir, &tmp.path().join("packages/core")).as_deref(),
             Some("packages/core")
@@ -1185,7 +1219,13 @@ mod tests {
         fs::remove_file(root.join("pnpm-lock.yaml"))?;
         fs::write(root.join("yarn.lock"), "")?;
         let ws = ProjectDetector::new(root.join("packages/core")).workspace()?;
-        assert!(matches!(lockfile(&ws), LockfileState::Found { kind: LockfileType::Yarn, .. }));
+        assert!(matches!(
+            lockfile(&ws),
+            LockfileState::Found {
+                kind: LockfileType::Yarn,
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -1200,7 +1240,10 @@ mod tests {
 
         let ws = ProjectDetector::new(tmp.path().to_path_buf()).workspace()?;
         assert!(matches!(lockfile(&ws), LockfileState::None));
-        assert!(!ws.diagnostics.is_empty(), "the ignored lock file is reported");
+        assert!(
+            !ws.diagnostics.is_empty(),
+            "the ignored lock file is reported"
+        );
         assert!(
             ws.manifests[0].resolution_altered.is_some(),
             "overrides make the floor untrustworthy"

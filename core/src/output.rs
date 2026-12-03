@@ -12,18 +12,6 @@ impl TableRenderer {
         Self { show_colors }
     }
 
-    /// Render all packages with updates, plus every dependency whose registry
-    /// lookup failed: leaving those out would let "All dependencies are up to
-    /// date!" cover a dependency that was never checked at all.
-    pub fn render(&self, checks: &[DependencyCheck], header: &str) {
-        let rows: Vec<&DependencyCheck> = checks
-            .iter()
-            .filter(|check| check.has_update() || check.check_failed)
-            .collect();
-
-        self.render_deduped(&rows, header);
-    }
-
     /// Render a list of checks, one row per distinct `(name, target)` pair.
     ///
     /// The deduplication lives here rather than in the callers. All three CLIs
@@ -324,7 +312,8 @@ mod tests {
                 source_file: PathBuf::from("package.json"),
                 line_number: Some(3),
                 original_line: String::new(),
-                manifest_key: None, registry: None,
+                manifest_key: None,
+                registry: None,
                 section: Some("dependencies".to_string()),
             },
             installed: Installed::Locked(Version::new(1, 2, 3)),

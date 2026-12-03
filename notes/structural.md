@@ -181,15 +181,6 @@ that needs a pre-release policy. Skipped version strings become part of the valu
 
 Reported by: version-model, registries.
 
-## STR-011 - Read Cargo configuration once, into named states
-
-`config_declares_patch` and `configured_index` each read every config file, per question and per registry, with their own rules for unreadable
-files and `include`. The second returns `Result<Option<Result<String, String>>, String>` with the lint silenced.
-
-**Move:** `CargoConfig::load(dir)`, exposing a registry setting by name and whether a patch is declared.
-
-Reported by: registries.
-
 ## STR-012 - Type the reasons a registry was not queried
 
 `RegistryCheck::NotChecked(String)`, `resolve_registry -> Result<_, String>` and `DeclaredSource::Unsupported(String)` cover at least: not configured,
@@ -304,19 +295,6 @@ crates.io is also a sparse index, so one client, parser and failure path could r
 
 Reported by: registries.
 
-## STR-024 - Parse `[workspace.dependencies]` once
-
-`load_workspace_deps` and `parse_declarations` each extract name, rename, version and source. The second should produce the declarations and inheritance should refer to them.
-
-Reported by: manifests.
-
-## STR-025 - Delete most of the conda grammar
-
-`parse_conda_dependency` models MatchSpec in detail, but `main.rs` removes every conda-channel dependency before resolving or writing. Keep the name and raw text. `replace_in_conda`'s
-single-`=` branch is unreachable for the same reason; only its test calls it.
-
-Reported by: version-model, manifests, write-back.
-
 ## STR-026 - Move reporting out of the updaters
 
 `print_not_applied` and `print_summary` print from the write stage, with a different signature per tool. pcu's `UpdateResult` also chooses package managers. ncu has already moved the command
@@ -380,15 +358,14 @@ Reported by: installed, manifests, registries, global, orchestration.
 
 ## STR-033 - Delete dead code and files
 
-- **Core:** `Dependency::original_line`, `PackageInfo::latest_stable`, `VersionSpec::version_string`, `Version::{same_major, same_minor, is_postrelease}`, `Wildcard::pattern`,
-  `VersionError::InvalidSpecifier`, `TableRenderer::render`.
-- **Test-only callers:** ccu `has_lockfile` and `lockfile_path`; ncu `ProjectDetector::detect` and `PackageJsonParser::parse`; pcu `get_sync_command` and `LockfileParser::can_parse`;
-  `FetchErrorKind::is_transient`.
-- **ccu global:** `PathStatus::head_hash` and `remote_url` are computed, one with its own git process, and never read.
-- **Files:** `examples/test_conda_parser.rs` belongs to no package and cannot compile; `test_detector.sh` wraps one test filter; nothing refers to `pcu/tests/fixtures/`.
-- **Dependencies:** `wiremock`, `tokio-test` and `url` in pcu; `thiserror` in ccu. Registries notes that the mock server was never given a seam to plug into.
-- **Stale comment:** `UvPythonCheck::latest_version` says its data comes from endoflife.date; it comes from uv.
-
-Some of these are wanted by other entries here, which would give them callers.
+- **Core:** `Dependency::original_line` (no production reads), `PackageInfo::latest_stable` and `VersionSpec::version_string` (test-only reads).
+- **Test-only callers kept for pending work:** ccu `lockfile_path` (wanted by CON-006); `wiremock` in pcu (wanted by STR-032). Delete if those land without them.
+- **Files:** `examples/environment.yml` is referenced by nothing.
 
 Reported by: installed, version-model, manifests, registries, write-back, global, orchestration.
+
+## STR-034 - ccu's detector parses each manifest twice
+
+`ccu/src/detector.rs` parses manifests for discovery and again for workspace-root selection. The parsed snapshot is shared only downstream of detection.
+
+Reported by: a wave fixer, while consolidating `[workspace.dependencies]` parsing.

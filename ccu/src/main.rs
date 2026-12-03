@@ -15,13 +15,12 @@ use ccu::global::{
     generate_upgrade_commands,
 };
 use ccu::output::GlobalTableRenderer;
+use ccu::parsers::cargo_toml::ManifestRedirection;
 use ccu::parsers::{
     CargoLock, CargoTomlParser, Declaration, DeclaredSource, DependencyParser, Expected,
     LockRequest,
 };
-use ccu::registry::{
-    RegistryCheck, RegistryId, SparseClient, config_declares_patch, resolve_registry,
-};
+use ccu::registry::{CargoConfig, RegistryCheck, RegistryId, SparseClient};
 use ccu::updater::FileUpdater;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, TableRenderer, UpdateSeverity,
@@ -90,7 +89,13 @@ fn print_not_checked(not_checked: &[NotChecked]) {
     let mut seen = HashSet::new();
     let lines: Vec<String> = not_checked
         .iter()
-        .filter(|n| seen.insert((n.dependency.registry.clone(), n.dependency.name.clone(), n.reason.clone())))
+        .filter(|n| {
+            seen.insert((
+                n.dependency.registry.clone(),
+                n.dependency.name.clone(),
+                n.reason.clone(),
+            ))
+        })
         .map(|n| match &n.dependency.registry {
             Some(registry) => format!("{} ({registry}): {}", n.dependency.name, n.reason),
             None => format!("{}: {}", n.dependency.name, n.reason),
@@ -109,7 +114,11 @@ fn print_not_checked(not_checked: &[NotChecked]) {
 /// The identity rows and counts are keyed by: a private crate and a crates.io
 /// crate of one name are different packages.
 fn crate_identity(dep: &Dependency) -> String {
-    format!("{}|{}", dep.registry.as_deref().unwrap_or_default(), dep.name)
+    format!(
+        "{}|{}",
+        dep.registry.as_deref().unwrap_or_default(),
+        dep.name
+    )
 }
 
 /// Print registry failures under a header that matches what actually happened.
@@ -180,6 +189,31 @@ fn dependency_identity(dep: &Dependency) -> String {
     }
 }
 
+struct Redirection {
+    manifest: ManifestRedirection,
+    config_may_patch: bool,
+}
+
+impl Redirection {
+    fn without_lock(&self) -> Installed {
+        let key = match self.manifest {
+            ManifestRedirection::Patch => "patch",
+            ManifestRedirection::Replace => "replace",
+            ManifestRedirection::None if self.config_may_patch => "patch",
+            ManifestRedirection::None => return Installed::Declared,
+        };
+        Installed::Unknown(format!(
+            "no Cargo.lock, and the workspace manifest or Cargo config may declare [{key}], so the declared requirement is not proof of what builds"
+        ))
+    }
+
+    fn may_patch(&self) -> bool {
+        // A patch can change which registry owns an edge. Replacements are
+        // recorded on individual lock packages and checked by CargoLock.
+        matches!(self.manifest, ManifestRedirection::Patch) || self.config_may_patch
+    }
+}
+
 /// The installed state of every declaration, in order.
 ///
 /// Each consumer is resolved from its own Cargo.lock edges, then the entries
@@ -187,11 +221,12 @@ fn dependency_identity(dep: &Dependency) -> String {
 /// by several members) are aggregated: they are `Locked` only if every actual
 /// consumer proved the same version. A declaration nothing consumes is unknown.
 /// Without a Cargo.lock the declared floor is the baseline, unless the root
-/// manifest redirects resolution with `[patch]` or `[replace]`.
+/// manifest or Cargo config may redirect resolution.
 fn installed_versions(
     workspace_root: &Path,
     declarations: &[Declaration],
     registries: &HashMap<String, std::result::Result<RegistryId, String>>,
+    redirection: &Redirection,
 ) -> Vec<Installed> {
     let lock_path = workspace_root.join("Cargo.lock");
     let lock = if lock_path.exists() {
@@ -210,37 +245,9 @@ fn installed_versions(
     };
 
     let Some(lock) = lock else {
-        // Cargo also reads [patch] from config, and an unreadable config may
-        // hold one.
-        let redirected = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
-            .ok()
-            .and_then(|c| c.parse::<toml::Table>().ok())
-            .and_then(|t| {
-                ["patch", "replace"]
-                    .into_iter()
-                    .find(|key| t.contains_key(*key))
-            })
-            .or_else(|| config_declares_patch(workspace_root).then_some("patch"));
-        return declarations
-            .iter()
-            .map(|_| match redirected {
-                Some(key) => Installed::Unknown(format!(
-                    "no Cargo.lock, and the workspace manifest or Cargo config may declare [{key}], so the declared requirement is not proof of what builds"
-                )),
-                None => Installed::Declared,
-            })
-            .collect();
+        return vec![redirection.without_lock(); declarations.len()];
     };
-
-    // A [patch] can redirect any declaration to any source, so lock edges
-    // from other registries cannot be dismissed. An unreadable root manifest
-    // is treated as patched: it might be.
-    // Cargo also reads [patch] from .cargo/config.toml.
-    let patched = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
-        .ok()
-        .and_then(|c| c.parse::<toml::Table>().ok())
-        .is_none_or(|t| t.contains_key("patch"))
-        || config_declares_patch(workspace_root);
+    let patched = redirection.may_patch();
 
     // Per consumer entry.
     let per_entry: Vec<Option<Installed>> = declarations
@@ -253,7 +260,9 @@ fn installed_versions(
                     Some(Ok(id)) => Expected::Registry(id),
                     Some(Err(reason)) => return Some(Installed::Unknown(reason.clone())),
                     None => {
-                        return Some(Installed::Unknown(format!("registry {name} was not resolved")));
+                        return Some(Installed::Unknown(format!(
+                            "registry {name} was not resolved"
+                        )));
                     }
                 },
                 DeclaredSource::Unsupported(reason) => {
@@ -619,9 +628,7 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // `.workspace = true` dependency silently drops out.
     let workspace_root = detector.workspace_root();
     let root_cargo_toml = workspace_root.join("Cargo.toml");
-    if root_cargo_toml.exists() {
-        cargo_toml_parser.load_workspace_deps(&root_cargo_toml)?;
-    }
+    cargo_toml_parser.load_workspace_deps(&root_cargo_toml)?;
 
     let mut declarations: Vec<Declaration> = Vec::new();
 
@@ -645,16 +652,21 @@ async fn run_project_mode(args: &Args) -> Result<()> {
     // root, so look there rather than beside the member manifest.
     // Resolve every alternative registry the declarations name, once each, as
     // Cargo would when invoked from the workspace root.
+    let cargo_config = CargoConfig::load(&workspace_root);
+    let redirection = Redirection {
+        manifest: cargo_toml_parser.workspace_redirection(),
+        config_may_patch: cargo_config.may_declare_patch(),
+    };
     let mut registries: HashMap<String, std::result::Result<RegistryId, String>> = HashMap::new();
     for declaration in &declarations {
         if let DeclaredSource::Registry(name) = &declaration.source {
             registries
                 .entry(name.clone())
-                .or_insert_with(|| resolve_registry(&workspace_root, name));
+                .or_insert_with(|| cargo_config.resolve_registry(name));
         }
     }
 
-    let installed = installed_versions(&workspace_root, &declarations, &registries);
+    let installed = installed_versions(&workspace_root, &declarations, &registries, &redirection);
 
     // 3. Query crates.io for latest versions - only for crates.io declarations.
     // Sorted, because `HashSet` iteration order is not stable between runs and it drives

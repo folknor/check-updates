@@ -104,9 +104,9 @@ impl Resolution {
     pub fn reason(&self) -> Option<String> {
         match self {
             Resolution::Resolved(_) => None,
-            Resolution::Source(source) => {
-                Some(format!("lock file resolves it to a non-registry source ({source})"))
-            }
+            Resolution::Source(source) => Some(format!(
+                "lock file resolves it to a non-registry source ({source})"
+            )),
             Resolution::Unreadable(raw) => {
                 Some(format!("lock file version {raw:?} could not be read"))
             }
@@ -158,12 +158,8 @@ impl LockIndex {
             LockfileType::Pnpm => {
                 LockIndex::Pnpm(PnpmLock::parse(&content).with_context(parse_err)?)
             }
-            LockfileType::Npm => {
-                LockIndex::Npm(NpmLock::parse(&content).with_context(parse_err)?)
-            }
-            LockfileType::Bun => {
-                LockIndex::Bun(BunLock::parse(&content).with_context(parse_err)?)
-            }
+            LockfileType::Npm => LockIndex::Npm(NpmLock::parse(&content).with_context(parse_err)?),
+            LockfileType::Bun => LockIndex::Bun(BunLock::parse(&content).with_context(parse_err)?),
             LockfileType::Yarn => match YarnLock::parse(&content, context) {
                 Ok(lock) => LockIndex::Yarn(lock),
                 Err(reason) => LockIndex::Opaque(reason),
@@ -209,9 +205,7 @@ fn is_source(raw: &str) -> bool {
         "http://",
         "https://",
     ];
-    PREFIXES.iter().any(|p| raw.starts_with(p))
-        || raw.starts_with('.')
-        || raw.starts_with('/')
+    PREFIXES.iter().any(|p| raw.starts_with(p)) || raw.starts_with('.') || raw.starts_with('/')
 }
 
 /// Split `name@rest`, where `name` may be scoped (`@scope/name@rest`).
@@ -224,7 +218,11 @@ fn split_name(descriptor: &str) -> Option<(&str, &str)> {
 /// Whether an importer record (npm `packages[k]`, bun `workspaces[k]`)
 /// declares this edge, and under the specifier the manifest still has.
 /// `None`: not declared at all. `Some(false)`: declared under another range.
-fn recorded_edge(record: &serde_json::Value, fields: &[&str], request: &Request<'_>) -> Option<bool> {
+fn recorded_edge(
+    record: &serde_json::Value,
+    fields: &[&str],
+    request: &Request<'_>,
+) -> Option<bool> {
     let mut declared = false;
     for field in fields {
         let Some(spec) = record
@@ -454,7 +452,9 @@ impl NpmLock {
         // A bundled copy ships inside its parent's tarball; its version is
         // informational and says nothing about a registry release.
         if entry.get("inBundle").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Resolution::Unknown("the installed copy is bundled inside another package".to_string());
+            return Resolution::Unknown(
+                "the installed copy is bundled inside another package".to_string(),
+            );
         }
         if let Some(resolved) = entry.get("resolved").and_then(|v| v.as_str())
             && !is_registry_tarball(resolved, request.upstream)
@@ -488,7 +488,9 @@ impl NpmLock {
         };
         // Source checks first: they apply to aliased entries too.
         if entry.get("bundled").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Resolution::Unknown("the installed copy is bundled inside another package".to_string());
+            return Resolution::Unknown(
+                "the installed copy is bundled inside another package".to_string(),
+            );
         }
         if let Some(resolved) = entry.get("resolved").and_then(|v| v.as_str())
             && !is_registry_tarball(resolved, request.upstream)
@@ -507,7 +509,10 @@ impl NpmLock {
         // the manifest now names a different upstream through an alias, that
         // copy is not evidence about the upstream.
         if request.local_key != request.upstream {
-            return Resolution::Source(format!("{} is not an alias of {}", request.local_key, request.upstream));
+            return Resolution::Source(format!(
+                "{} is not an alias of {}",
+                request.local_key, request.upstream
+            ));
         }
         classify_version(version)
     }
@@ -967,7 +972,10 @@ mod tests {
     #[test]
     fn a_changed_declaration_does_not_inherit_the_old_resolution() {
         let pnpm = load(".yaml", LockfileType::Pnpm, PNPM_WORKSPACE);
-        assert_eq!(pnpm.lookup(&req("packages/core", "marked", "^19.0.0")), stale());
+        assert_eq!(
+            pnpm.lookup(&req("packages/core", "marked", "^19.0.0")),
+            stale()
+        );
         let npm = load(".json", LockfileType::Npm, NPM_WORKSPACE);
         assert_eq!(npm.lookup(&req("packages/a", "lodash", "^5.0.0")), stale());
         // pnpm: an edge that became an alias is stale, not a version of foo.
@@ -986,8 +994,14 @@ mod tests {
                 "node_modules/a": { "version": "1.0.0", "inBundle": true },
                 "node_modules/b": { "version": "9.0.0", "resolved": "https://example.org/other/-/other-9.0.0.tgz" } } }"#,
         );
-        assert!(matches!(lock.lookup(&req(".", "a", "^1")), Resolution::Unknown(_)));
-        assert!(matches!(lock.lookup(&req(".", "b", "^9")), Resolution::Source(_)));
+        assert!(matches!(
+            lock.lookup(&req(".", "a", "^1")),
+            Resolution::Unknown(_)
+        ));
+        assert!(matches!(
+            lock.lookup(&req(".", "b", "^9")),
+            Resolution::Source(_)
+        ));
     }
 
     // A peer range is not a yarn resolution request: `foo@^1 || ^2` belongs to
@@ -1044,7 +1058,10 @@ packages:
     #[test]
     fn pnpm_member_resolves_through_its_own_importer() {
         let lock = load(".yaml", LockfileType::Pnpm, PNPM_WORKSPACE);
-        assert_eq!(lock.lookup(&req("packages/core", "marked", "^18.0.13")), resolved("18.2.0"));
+        assert_eq!(
+            lock.lookup(&req("packages/core", "marked", "^18.0.13")),
+            resolved("18.2.0")
+        );
         assert_eq!(
             lock.lookup(&req("packages/core", "marked-footnote", "^1.4.0")),
             resolved("1.4.0")
@@ -1055,7 +1072,10 @@ packages:
     #[test]
     fn pnpm_never_borrows_from_another_importer() {
         let lock = load(".yaml", LockfileType::Pnpm, PNPM_WORKSPACE);
-        assert_eq!(lock.lookup(&req(".", "marked", "^18.0.0")), Resolution::Absent);
+        assert_eq!(
+            lock.lookup(&req(".", "marked", "^18.0.0")),
+            Resolution::Absent
+        );
         assert_eq!(
             lock.lookup(&req("packages/new", "marked", "^18.0.0")),
             Resolution::NoImporter
@@ -1092,7 +1112,10 @@ packages:
             LockfileType::Pnpm,
             "lockfileVersion: 5.4\nspecifiers:\n  lodash: ^4.0.0\n  bare: ^1\ndependencies:\n  lodash: 4.17.20\n",
         );
-        assert_eq!(lock.lookup(&req(".", "lodash", "^4.0.0")), resolved("4.17.20"));
+        assert_eq!(
+            lock.lookup(&req(".", "lodash", "^4.0.0")),
+            resolved("4.17.20")
+        );
         // The separate specifiers map is the stale check for older files.
         assert_eq!(lock.lookup(&req(".", "lodash", "^5.0.0")), stale());
     }
@@ -1104,7 +1127,10 @@ packages:
             LockfileType::Pnpm,
             "lockfileVersion: 5.4\ndependencies:\n  lodash: 4.17.20\n",
         );
-        assert!(matches!(lock.lookup(&req(".", "lodash", "^4.0.0")), Resolution::Unknown(_)));
+        assert!(matches!(
+            lock.lookup(&req(".", "lodash", "^4.0.0")),
+            Resolution::Unknown(_)
+        ));
     }
 
     // --- npm ---
@@ -1128,8 +1154,14 @@ packages:
     #[test]
     fn npm_member_local_copy_beats_the_hoisted_one() {
         let lock = load(".json", LockfileType::Npm, NPM_WORKSPACE);
-        assert_eq!(lock.lookup(&req("packages/a", "lodash", "^4.0.0")), resolved("4.17.21"));
-        assert_eq!(lock.lookup(&req(".", "lodash", "^3.10.0")), resolved("3.10.1"));
+        assert_eq!(
+            lock.lookup(&req("packages/a", "lodash", "^4.0.0")),
+            resolved("4.17.21")
+        );
+        assert_eq!(
+            lock.lookup(&req(".", "lodash", "^3.10.0")),
+            resolved("3.10.1")
+        );
     }
 
     // Node walks every ancestor, so an intermediate node_modules wins over the
@@ -1185,7 +1217,10 @@ packages:
                 "lodash": { "version": "4.17.20" },
                 "old": { "version": "npm:foo@1.0.0" } } }"#,
         );
-        assert_eq!(lock.lookup(&req(".", "lodash", "^4.0.0")), resolved("4.17.20"));
+        assert_eq!(
+            lock.lookup(&req(".", "lodash", "^4.0.0")),
+            resolved("4.17.20")
+        );
         assert_eq!(
             lock.lookup(&req("packages/a", "lodash", "^4.0.0")),
             Resolution::NoImporter
@@ -1250,8 +1285,14 @@ packages:
   },
 }"#,
         );
-        assert_eq!(lock.lookup(&req(".", "lodash", "^4.17.0")), resolved("4.17.21"));
-        assert_eq!(lock.lookup(&req("packages/a", "lodash", "^3.0.0")), resolved("3.10.1"));
+        assert_eq!(
+            lock.lookup(&req(".", "lodash", "^4.17.0")),
+            resolved("4.17.21")
+        );
+        assert_eq!(
+            lock.lookup(&req("packages/a", "lodash", "^3.0.0")),
+            resolved("3.10.1")
+        );
         assert!(matches!(
             lock.lookup(&req("packages/a", "b", "workspace:*")),
             Resolution::Source(_)
@@ -1283,7 +1324,10 @@ packages:
 }"#,
         );
         // The member's own `./foo/bar`, not registry foo's `foo/bar`.
-        assert_eq!(lock.lookup(&req("packages/foo", "bar", "^1.0.0")), resolved("1.5.0"));
+        assert_eq!(
+            lock.lookup(&req("packages/foo", "bar", "^1.0.0")),
+            resolved("1.5.0")
+        );
     }
 
     #[test]
@@ -1304,7 +1348,10 @@ packages:
   }
 }"#,
         );
-        assert_eq!(lock.lookup(&req("packages/foo", "bar", "^1.0.0")), resolved("1.0.0"));
+        assert_eq!(
+            lock.lookup(&req("packages/foo", "bar", "^1.0.0")),
+            resolved("1.0.0")
+        );
     }
 
     #[test]
@@ -1315,13 +1362,19 @@ packages:
             r#"{ "configVersion": 7, "workspaces": { "": { "dependencies": { "a": "^1" } } },
                  "packages": { "a": ["a@1.0.0", "", {}, "x"] } }"#,
         );
-        assert!(matches!(lock.lookup(&req(".", "a", "^1")), Resolution::Unknown(_)));
+        assert!(matches!(
+            lock.lookup(&req(".", "a", "^1")),
+            Resolution::Unknown(_)
+        ));
     }
 
     #[test]
     fn binary_bun_lockfile_is_unknown_for_everything() {
         let lock = load(".lockb", LockfileType::Bun, "");
-        assert!(matches!(lock.lookup(&req(".", "x", "^1")), Resolution::Unknown(_)));
+        assert!(matches!(
+            lock.lookup(&req(".", "x", "^1")),
+            Resolution::Unknown(_)
+        ));
     }
 
     // --- yarn ---
@@ -1351,7 +1404,10 @@ foo@~1.9.0:\n  version \"1.9.5\"\n  resolved \"https://registry.yarnpkg.com/foo/
 \"foo@npm:^1.0.0\":\n  version: 1.4.0\n  resolution: \"foo@npm:1.4.0\"\n  dependencies:\n    bar: \"npm:^2\"\n\n\
 \"g@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"g@https://example.com/g.tgz\"\n",
         );
-        assert_eq!(lock.lookup(&req("packages/a", "foo", "^1.0.0")), resolved("1.4.0"));
+        assert_eq!(
+            lock.lookup(&req("packages/a", "foo", "^1.0.0")),
+            resolved("1.4.0")
+        );
         assert!(matches!(
             lock.lookup(&req(".", "g", "^1.0.0")),
             Resolution::Source(_)
@@ -1370,14 +1426,20 @@ foo@~1.9.0:\n  version \"1.9.5\"\n  resolved \"https://registry.yarnpkg.com/foo/
             ..Default::default()
         };
         let lock = load_with(".lock", LockfileType::Yarn, body, &ctx);
-        assert!(matches!(lock.lookup(&req(".", "foo", "^1.0.0")), Resolution::Unknown(_)));
+        assert!(matches!(
+            lock.lookup(&req(".", "foo", "^1.0.0")),
+            Resolution::Unknown(_)
+        ));
 
         let ctx = LockContext {
             yarn_default_protocol: Some("patch:".to_string()),
             ..Default::default()
         };
         let lock = load_with(".lock", LockfileType::Yarn, body, &ctx);
-        assert!(matches!(lock.lookup(&req(".", "foo", "^1.0.0")), Resolution::Unknown(_)));
+        assert!(matches!(
+            lock.lookup(&req(".", "foo", "^1.0.0")),
+            Resolution::Unknown(_)
+        ));
     }
 
     // --- JSONC ---

@@ -44,18 +44,6 @@ impl FetchErrorKind {
         matches!(self, Self::NotFound)
     }
 
-    /// Failures worth retrying: the package's status is simply unknown.
-    pub fn is_transient(self) -> bool {
-        matches!(
-            self,
-            Self::RateLimited
-                | Self::ServerError
-                | Self::Timeout
-                | Self::Network
-                | Self::TaskFailed
-        )
-    }
-
     /// Stable machine-readable tag for the `--json` envelope.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -181,7 +169,10 @@ pub struct NpmClient {
 impl NpmClient {
     pub fn new(include_prerelease: bool) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             include_prerelease,
         }
     }
@@ -573,7 +564,5 @@ mod tests {
             classify_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
             FetchErrorKind::ServerError
         );
-        assert!(FetchErrorKind::Network.is_transient());
-        assert!(!FetchErrorKind::NotFound.is_transient());
     }
 }

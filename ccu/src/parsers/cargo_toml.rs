@@ -1,17 +1,46 @@
 use super::{Dependency, DependencyParser};
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use toml::Value;
 
 /// Parser for Cargo.toml files
 pub struct CargoTomlParser {
-    /// Workspace dependency metadata resolved from root Cargo.toml [workspace.dependencies]
-    workspace_deps: HashMap<String, WorkspaceDependency>,
-    /// Path to the root Cargo.toml (for correct source_file attribution on workspace deps)
-    workspace_root: Option<std::path::PathBuf>,
+    workspace: Option<WorkspaceManifest>,
+}
+
+struct WorkspaceManifest {
+    manifest: Manifest,
+    dependencies: BTreeMap<String, Declaration>,
+}
+
+struct Manifest {
+    path: PathBuf,
+    parsed: Value,
+    document: Option<toml_edit::Document<String>>,
+}
+
+impl Manifest {
+    fn load(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let parsed = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse TOML in {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            parsed,
+            document: toml_edit::Document::parse(content).ok(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ManifestRedirection {
+    None,
+    Patch,
+    Replace,
 }
 
 /// A declaration as the manifest wrote it, plus who consumes it.
@@ -71,174 +100,114 @@ impl DeclaredSource {
     }
 }
 
-#[derive(Debug, Clone)]
-struct WorkspaceDependency {
-    package_name: String,
-    version: String,
-    manifest_key: Option<String>,
-    source: DeclaredSource,
-}
-
 impl CargoTomlParser {
     pub fn new() -> Self {
-        Self {
-            workspace_deps: HashMap::new(),
-            workspace_root: None,
-        }
+        Self { workspace: None }
     }
 
-    /// Extract [workspace.dependencies] version map from a root Cargo.toml path.
-    /// Call this before parsing member crates so `.workspace = true` deps can be resolved.
+    /// Load the root manifest before parsing packages that inherit from it.
     pub fn load_workspace_deps(&mut self, root_cargo_toml: &Path) -> Result<()> {
-        let content = fs::read_to_string(root_cargo_toml)
-            .with_context(|| format!("Failed to read {}", root_cargo_toml.display()))?;
-
-        let parsed: Value = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse TOML in {}", root_cargo_toml.display()))?;
-
-        if let Some(workspace) = parsed.get("workspace").and_then(|v| v.as_table())
-            && let Some(deps) = workspace.get("dependencies").and_then(|v| v.as_table())
-        {
-            for (key, value) in deps {
-                if let Some(version) = self.extract_version(value) {
-                    let package_name =
-                        Self::extract_package_rename(value).unwrap_or_else(|| key.clone());
-                    let manifest_key = if package_name == *key {
-                        None
-                    } else {
-                        Some(key.clone())
-                    };
-                    self.workspace_deps.insert(
-                        key.clone(),
-                        WorkspaceDependency {
-                            package_name,
-                            version,
-                            manifest_key,
-                            source: DeclaredSource::of(value),
-                        },
-                    );
-                }
-            }
-        }
-
-        if !self.workspace_deps.is_empty() {
-            self.workspace_root = Some(root_cargo_toml.to_path_buf());
-        }
-
+        let manifest = Manifest::load(root_cargo_toml)?;
+        let dependencies = Self::workspace_declarations(&manifest);
+        self.workspace = Some(WorkspaceManifest {
+            manifest,
+            dependencies,
+        });
         Ok(())
     }
 
-    /// Parse dependencies from a TOML table
+    pub fn workspace_redirection(&self) -> ManifestRedirection {
+        match self.workspace.as_ref().map(|root| &root.manifest.parsed) {
+            Some(root) if root.get("patch").is_some() => ManifestRedirection::Patch,
+            Some(root) if root.get("replace").is_some() => ManifestRedirection::Replace,
+            _ => ManifestRedirection::None,
+        }
+    }
+
+    fn workspace_declarations(manifest: &Manifest) -> BTreeMap<String, Declaration> {
+        let section = ["workspace", "dependencies"];
+        let Some(deps) = manifest
+            .parsed
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(Value::as_table)
+        else {
+            return BTreeMap::new();
+        };
+        deps.iter()
+            .filter_map(|(key, value)| {
+                Self::parse_declaration(manifest, &section, key, value, None)
+                    .map(|declaration| (key.clone(), declaration))
+            })
+            .collect()
+    }
+
     fn parse_deps_table(
         &self,
-        table: &toml::map::Map<String, Value>,
-        source_file: &Path,
-        content: &str,
-        section: &str,
-        section_path: &[&str],
+        table: &toml::Table,
+        manifest: &Manifest,
+        section: &[&str],
         consumer: Option<&str>,
     ) -> Vec<Declaration> {
-        let mut deps = Vec::new();
-
-        // The root manifest is where workspace-inherited deps are declared, so
-        // their line numbers are looked up in its text. Read it once for the
-        // whole table rather than once per inherited dependency.
-        let root_content = self
-            .workspace_root
-            .as_deref()
-            .filter(|root_path| *root_path != source_file)
-            .and_then(|root_path| fs::read_to_string(root_path).ok());
-
-        for (key, value) in table {
-            let is_workspace_ref = Self::is_workspace_reference(value);
-            // Resolve a `package = "..."` rename if present.
-            // `name` is the upstream crate name we'll query on crates.io;
-            // `key` stays as the local table key for the updater to find.
-            let (name, manifest_key) =
-                if is_workspace_ref && let Some(workspace_dep) = self.workspace_deps.get(key) {
-                    (
-                        workspace_dep.package_name.clone(),
-                        workspace_dep.manifest_key.clone(),
-                    )
-                } else {
-                    match Self::extract_package_rename(value) {
-                        Some(upstream) => (upstream, Some(key.clone())),
-                        None => (key.clone(), None),
+        table
+            .iter()
+            .filter_map(|(key, value)| {
+                if let Value::Table(table) = value
+                    && table.get("workspace").and_then(Value::as_bool) == Some(true)
+                {
+                    if table.contains_key("git") || table.contains_key("path") {
+                        return None;
                     }
-                };
-
-            if let Some(version_str) = self.extract_version_or_workspace(key, value) {
-                // For workspace references resolved from root, point source_file
-                // to the root Cargo.toml where the version is actually defined
-                let effective_source = if is_workspace_ref {
-                    self.workspace_root.as_deref().unwrap_or(source_file)
+                    let mut declaration = self.workspace.as_ref()?.dependencies.get(key)?.clone();
+                    declaration.consumer = consumer.map(str::to_string);
+                    Some(declaration)
                 } else {
-                    source_file
-                };
-
-                // For workspace refs, find the line in the root content instead,
-                // under [workspace.dependencies] where the version really lives.
-                // When the root package itself inherits, `content` is the root:
-                // the declaration is still its [workspace.dependencies] line, so
-                // the root and every member share one write declaration.
-                let (line_content, line_number) = match (is_workspace_ref, root_content.as_deref())
-                {
-                    (true, Some(root)) => (
-                        root,
-                        Self::find_line_number(root, &["workspace", "dependencies"], key),
-                    ),
-                    (true, None) => (
-                        content,
-                        Self::find_line_number(content, &["workspace", "dependencies"], key),
-                    ),
-                    _ => (content, Self::find_line_number(content, section_path, key)),
-                };
-                let original_line = line_number
-                    .and_then(|n| line_content.lines().nth(n.saturating_sub(1)))
-                    .unwrap_or("")
-                    .to_string();
-
-                // A requirement core cannot model is still a real declaration:
-                // it is kept as an unmodellable spec (reported, never written)
-                // and the lock lookup evaluates the raw requirement itself.
-                let version_spec = Self::parse_cargo_version(&version_str)
-                    .unwrap_or_else(|_| VersionSpec::Complex(version_str.clone()));
-                // An inherited dependency resolves from the registry its
-                // workspace declaration names.
-                let declared_source = match self.workspace_deps.get(key) {
-                    Some(workspace_dep) if is_workspace_ref => workspace_dep.source.clone(),
-                    _ => DeclaredSource::of(value),
-                };
-                {
-                    deps.push(Declaration {
-                        dep: Dependency {
-                            name,
-                            version_spec,
-                            source_file: effective_source.to_path_buf(),
-                            line_number,
-                            original_line,
-                            manifest_key,
-                            // `section` is where the updater writes. An
-                            // inherited dependency is written at its
-                            // [workspace.dependencies] line in the root, never
-                            // in the consumer's table name applied to the root,
-                            // which could hit the root's own unrelated entry.
-                            section: Some(if is_workspace_ref {
-                                "workspace.dependencies".to_string()
-                            } else {
-                                section.to_string()
-                            }),
-                            registry: declared_source.identity(),
-                        },
-                        consumer: consumer.map(str::to_string),
-                        requirement: version_str,
-                        source: declared_source,
-                    });
+                    Self::parse_declaration(manifest, section, key, value, consumer)
                 }
-            }
-        }
+            })
+            .collect()
+    }
 
-        deps
+    fn parse_declaration(
+        manifest: &Manifest,
+        section: &[&str],
+        key: &str,
+        value: &Value,
+        consumer: Option<&str>,
+    ) -> Option<Declaration> {
+        let requirement = Self::extract_version(value)?;
+        let (name, manifest_key) = match Self::extract_package_rename(value) {
+            Some(upstream) => (upstream, Some(key.to_string())),
+            None => (key.to_string(), None),
+        };
+        let (line_number, original_line) = match &manifest.document {
+            Some(document) => {
+                let line = Self::find_line_number(document, section, key);
+                let original = line.and_then(|n| document.raw().lines().nth(n - 1));
+                (line, original.unwrap_or("").to_string())
+            }
+            None => (None, String::new()),
+        };
+
+        // Keep the raw requirement for lock lookup even if core cannot model it.
+        let version_spec = Self::parse_cargo_version(&requirement)
+            .unwrap_or_else(|_| VersionSpec::Complex(requirement.clone()));
+        let source = DeclaredSource::of(value);
+        Some(Declaration {
+            dep: Dependency {
+                name,
+                version_spec,
+                source_file: manifest.path.clone(),
+                line_number,
+                original_line,
+                manifest_key,
+                section: Some(section.join(".")),
+                registry: source.identity(),
+            },
+            consumer: consumer.map(str::to_string),
+            requirement,
+            source,
+        })
     }
 
     /// If this dependency uses `package = "..."` to rename the upstream crate
@@ -252,15 +221,6 @@ impl CargoTomlParser {
                 .map(String::from)
         } else {
             None
-        }
-    }
-
-    /// Check if a dependency value is a workspace reference (`.workspace = true`)
-    fn is_workspace_reference(value: &Value) -> bool {
-        if let Value::Table(table) = value {
-            table.get("workspace").and_then(Value::as_bool) == Some(true)
-        } else {
-            false
         }
     }
 
@@ -285,30 +245,8 @@ impl CargoTomlParser {
         VersionSpec::parse(&format!("^{s}")).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Extract version string from a dependency value, resolving `.workspace = true`
-    /// against the loaded workspace dependencies when needed.
-    fn extract_version_or_workspace(&self, name: &str, value: &Value) -> Option<String> {
-        // First try direct version extraction
-        if let Some(version) = self.extract_version(value) {
-            return Some(version);
-        }
-
-        // Check for .workspace = true (shows up as a table with workspace = true)
-        if let Value::Table(table) = value
-            && table.get("workspace").and_then(Value::as_bool) == Some(true)
-        {
-            // Skip path/git deps even if workspace = true
-            if table.contains_key("git") || table.contains_key("path") {
-                return None;
-            }
-            return self.workspace_deps.get(name).map(|dep| dep.version.clone());
-        }
-
-        None
-    }
-
     /// Extract version string from a dependency value (without workspace resolution)
-    fn extract_version(&self, value: &Value) -> Option<String> {
+    fn extract_version(value: &Value) -> Option<String> {
         match value {
             // Simple string version: serde = "1.0"
             Value::String(s) => Some(s.clone()),
@@ -339,9 +277,11 @@ impl CargoTomlParser {
     /// not reparse. ccu's updater edits through `toml_edit`, not by line, so
     /// this is display and JSON data only - but it must still be honest: a
     /// wrong line is worse than no line.
-    fn find_line_number(content: &str, section_path: &[&str], key: &str) -> Option<usize> {
-        let doc = toml_edit::Document::parse(content).ok()?;
-
+    fn find_line_number(
+        doc: &toml_edit::Document<String>,
+        section_path: &[&str],
+        key: &str,
+    ) -> Option<usize> {
         let mut item = doc.as_item();
         for segment in section_path {
             item = item.as_table_like()?.get(segment)?;
@@ -349,7 +289,7 @@ impl CargoTomlParser {
 
         let (found_key, value) = item.as_table_like()?.get_key_value(key)?;
         let span = found_key.span().or_else(|| value.span())?;
-        let prefix = content.get(..span.start)?;
+        let prefix = doc.raw().get(..span.start)?;
         Some(prefix.matches('\n').count() + 1)
     }
 }
@@ -363,12 +303,18 @@ impl Default for CargoTomlParser {
 impl CargoTomlParser {
     /// Every declaration in `path`, with its consumer and raw requirement.
     pub fn parse_declarations(&self, path: &Path) -> Result<Vec<Declaration>> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-
-        let parsed: Value = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse TOML in {}", path.display()))?;
-
+        let loaded;
+        let workspace = self
+            .workspace
+            .as_ref()
+            .filter(|root| root.manifest.path == path);
+        let manifest = if let Some(root) = workspace {
+            &root.manifest
+        } else {
+            loaded = Manifest::load(path)?;
+            &loaded
+        };
+        let parsed = &manifest.parsed;
         let consumer = parsed
             .get("package")
             .and_then(|p| p.get("name"))
@@ -377,24 +323,16 @@ impl CargoTomlParser {
         let mut all_deps = Vec::new();
 
         for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(deps) = parsed.get(kind).and_then(|v| v.as_table()) {
-                all_deps.extend(self.parse_deps_table(deps, path, &content, kind, &[kind], consumer));
+            if let Some(deps) = parsed.get(kind).and_then(Value::as_table) {
+                all_deps.extend(self.parse_deps_table(deps, manifest, &[kind], consumer));
             }
         }
 
-        // Parse [workspace.dependencies]. These declare requirements without
-        // consuming anything, so they carry no consumer.
-        if let Some(workspace) = parsed.get("workspace").and_then(|v| v.as_table())
-            && let Some(deps) = workspace.get("dependencies").and_then(|v| v.as_table())
-        {
-            all_deps.extend(self.parse_deps_table(
-                deps,
-                path,
-                &content,
-                "workspace.dependencies",
-                &["workspace", "dependencies"],
-                None,
-            ));
+        // Workspace declarations carry no consumer until a package inherits them.
+        if let Some(root) = workspace {
+            all_deps.extend(root.dependencies.values().cloned());
+        } else {
+            all_deps.extend(Self::workspace_declarations(manifest).into_values());
         }
 
         // Parse [target.'cfg(...)'.{dependencies,dev-dependencies,build-dependencies}].
@@ -407,9 +345,7 @@ impl CargoTomlParser {
                         if let Some(deps) = target_table.get(kind).and_then(|v| v.as_table()) {
                             all_deps.extend(self.parse_deps_table(
                                 deps,
-                                path,
-                                &content,
-                                &format!("target.{target_name}.{kind}"),
+                                manifest,
                                 &["target", target_name, kind],
                                 consumer,
                             ));
@@ -469,9 +405,15 @@ mod tests {
             .iter()
             .find(|d| d.consumer.is_none())
             .expect("workspace entry");
+        assert_eq!(inherited.dep.line_number, Some(12));
         assert_eq!(inherited.dep.line_number, declared.dep.line_number);
+        assert_eq!(inherited.dep.original_line, declared.dep.original_line);
+        assert_eq!(inherited.dep.source_file, declared.dep.source_file);
         // Written at the workspace declaration, not the root's [dependencies].
-        assert_eq!(inherited.dep.section.as_deref(), Some("workspace.dependencies"));
+        assert_eq!(
+            inherited.dep.section.as_deref(),
+            Some("workspace.dependencies")
+        );
         assert_eq!(inherited.consumer.as_deref(), Some("root"));
         assert_eq!(declared.consumer, None);
         assert_eq!(inherited.requirement, "1");
@@ -508,7 +450,10 @@ mod tests {
         };
         assert_eq!(
             source("foo"),
-            (DeclaredSource::Registry("priv".to_string()), Some("priv".to_string()))
+            (
+                DeclaredSource::Registry("priv".to_string()),
+                Some("priv".to_string())
+            )
         );
         assert_eq!(source("bar"), (DeclaredSource::CratesIo, None));
         assert!(matches!(source("baz").0, DeclaredSource::Unsupported(_)));

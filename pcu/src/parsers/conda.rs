@@ -107,6 +107,10 @@ impl CondaParser {
 
     /// Parse one conda MatchSpec.
     ///
+    /// The CLI skips these entries during resolution but displays their
+    /// VersionSpec in the unchecked list. Library callers also receive the
+    /// typed constraint through DependencyParser::parse.
+    ///
     /// Conda's grammar is not pip's, and treating it as pip's is how a hard pin
     /// turned into "no constraint": the old code searched for `=` *after* the
     /// two-character operators had failed, so `numpy==1.24.0` hit the first `=`
@@ -120,14 +124,11 @@ impl CondaParser {
     /// - `name==1.24.0` - an exact pin, `Pinned`.
     /// - `name=1.24.0` - conda's `=` is a *prefix* match, but a prefix that is
     ///   already a full three-segment release can only match builds of that
-    ///   one release, so it is `Pinned` too. That keeps it updatable: the
-    ///   updater writes it back in the same `name=X.Y.Z` form (see
-    ///   `replace_in_conda`), and `Wildcard` has no base version, which would
-    ///   have made every `=`-pinned conda dependency silently unupdatable.
+    ///   one release, so it is `Pinned` too. A library caller that supplies an
+    ///   update for this pin can write it back in the same `name=X.Y.Z` form.
     /// - `name=1.24` - a genuine prefix (fewer than three segments) maps to
-    ///   `Wildcard` (`==1.24.*`). Mapping it to `Pinned` made `-u` willing to
-    ///   rewrite a prefix constraint as an exact one, which narrows the
-    ///   project's dependency without being asked.
+    ///   `Wildcard` (`==1.24.*`). This preserves the prefix constraint for
+    ///   callers that use the parsed spec to plan updates.
     /// - `>=`, `<=`, `!=`, `>`, `<` with the leftmost operator winning.
     /// - `name=1.24.0=py39h1234` (build string) and `name 1.24.0 py39_0`
     ///   (space-separated MatchSpec) - kept as `Complex`, which reports them
@@ -280,7 +281,8 @@ impl DependencyParser for CondaParser {
                             source_file: path.to_path_buf(),
                             line_number,
                             original_line,
-                            manifest_key: None, registry: None,
+                            manifest_key: None,
+                            registry: None,
                             // Conda packages come from conda channels, pip
                             // packages from PyPI; the section records which so a
                             // caller can tell them apart.
@@ -303,7 +305,8 @@ impl DependencyParser for CondaParser {
                                     source_file: path.to_path_buf(),
                                     line_number,
                                     original_line,
-                                    manifest_key: None, registry: None,
+                                    manifest_key: None,
+                                    registry: None,
                                     section: Some("dependencies.pip".to_string()),
                                 });
                             }

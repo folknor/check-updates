@@ -1,19 +1,18 @@
-//! Crash-safe manifest replacement, shared by every updater.
+//! Atomic manifest replacement, shared by every updater.
 //!
 //! ccu, pcu and ncu each rewrite a user's manifest in place. A plain
 //! `fs::write` truncates the file first and fills it afterwards, so a crash,
 //! a signal or a full disk between those two steps leaves an empty or partial
 //! `Cargo.toml`/`pyproject.toml`/`package.json` behind. Writing to a sibling
 //! temporary file and renaming it over the original makes the swap atomic on
-//! every supported platform, because the rename is same-directory.
-//!
-//! One copy of this lives here on purpose. The three tools used to carry one
-//! each, written from the same description; they agreed by luck, and the next
-//! edit to one of them would have silently unpicked that.
+//! every supported platform, because the rename is same-directory. The
+//! replacement file is synced first. The directory entry is not separately
+//! synced, so this does not guarantee that the rename survives power loss.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 /// Why [`write_atomically`] could not replace the file.
@@ -33,50 +32,77 @@ pub enum AtomicWriteError {
     },
 }
 
-/// Replace the contents of `path` with `bytes` through a sibling temporary
-/// file and a rename.
-///
-/// The original file's permission bits are copied onto the temporary file
-/// before the rename where they can be read, so a `0o640` manifest stays
-/// `0o640`. On any failure the temporary file is removed and the original is
-/// left untouched.
-///
-/// Known behaviour: when `path` is a *symlink*, the rename replaces the link
-/// itself with a regular file rather than writing through it. Rare for a
-/// manifest, and accepted in exchange for never truncating one.
+/// Replace the contents of `path` through a sibling temporary file and a rename.
+/// A symlink to an existing file is preserved and its target is replaced.
+/// Existing permissions are copied before the file is synced and renamed.
+/// On Unix, temporary files are created with mode at most `0o600`.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("manifest");
-    let tmp_path = dir.join(format!(
-        ".{file_name}.check-updates-{}.tmp",
-        std::process::id()
-    ));
+    let resolve_error = |source| AtomicWriteError::Rename {
+        path: path.to_path_buf(),
+        source,
+    };
+    let (target, permissions) = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            let target = fs::canonicalize(path).map_err(resolve_error)?;
+            let permissions = fs::metadata(&target).map_err(resolve_error)?.permissions();
+            (target, Some(permissions))
+        }
+        Ok(meta) => (path.to_path_buf(), Some(meta.permissions())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
+        Err(err) => return Err(resolve_error(err)),
+    };
+    let (tmp_path, mut file) = create_temp_file(&target)?;
 
-    let result = (|| {
-        fs::write(&tmp_path, bytes).map_err(|source| AtomicWriteError::Temp {
+    let prepared = (|| {
+        file.write_all(bytes)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+
+    let result = prepared
+        .map_err(|source| AtomicWriteError::Temp {
             path: tmp_path.clone(),
             source,
-        })?;
-
-        // Preserve the original file's permissions where we can read them.
-        if let Ok(meta) = fs::metadata(path) {
-            let _ = fs::set_permissions(&tmp_path, meta.permissions());
-        }
-
-        fs::rename(&tmp_path, path).map_err(|source| AtomicWriteError::Rename {
-            path: path.to_path_buf(),
-            source,
         })
-    })();
+        .and_then(|()| {
+            fs::rename(&tmp_path, &target).map_err(|source| AtomicWriteError::Rename {
+                path: target,
+                source,
+            })
+        });
 
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
 
     result
+}
+
+fn create_temp_file(target: &Path) -> Result<(PathBuf, fs::File), AtomicWriteError> {
+    static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+
+    loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".check-updates-{}-{id}.tmp", std::process::id()));
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(AtomicWriteError::Temp { path, source }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -105,14 +131,66 @@ mod tests {
     #[test]
     fn a_failed_rename_cleans_up_and_keeps_the_original() {
         let dir = tempfile::tempdir().unwrap();
-        // The target's parent is a regular file, so the rename cannot succeed.
-        let blocker = dir.path().join("not-a-dir");
-        fs::write(&blocker, "x").unwrap();
-        let path = blocker.join("manifest.toml");
+        let path = dir.path().join("manifest.toml");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("original"), "old").unwrap();
 
         let err = write_atomically(&path, b"new").unwrap_err();
-        assert!(matches!(err, AtomicWriteError::Temp { .. }), "{err}");
-        assert_eq!(fs::read_to_string(&blocker).unwrap(), "x");
+        assert!(matches!(err, AtomicWriteError::Rename { .. }), "{err}");
+        assert_eq!(fs::read_to_string(path.join("original")).unwrap(), "old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn replaces_the_target_of_relative_symlink_chains() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("manifest.toml"), "old").unwrap();
+        symlink("manifest.toml", target.join("alias")).unwrap();
+        let path = dir.path().join("manifest.toml");
+        symlink("real/alias", &path).unwrap();
+
+        write_atomically(&path, b"new").unwrap();
+
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("real/alias"));
+        assert_eq!(
+            fs::read_link(target.join("alias")).unwrap(),
+            Path::new("manifest.toml")
+        );
+        assert_eq!(fs::read(target.join("manifest.toml")).unwrap(), b"new");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn keeps_dangling_symlinks_on_error() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.toml");
+        symlink("missing.toml", &path).unwrap();
+
+        assert!(write_atomically(&path, b"new").is_err());
+
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing.toml"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn creates_a_private_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (path, file) = create_temp_file(&dir.path().join("manifest.toml")).unwrap();
+
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o177, 0);
+        drop(file);
+        assert!(path.is_file());
     }
 
     #[test]

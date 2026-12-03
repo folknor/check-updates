@@ -321,23 +321,10 @@ Reported by: write-back.
 
 Reported by: write-back.
 
-## BUG-029 - The atomic writer never syncs its temporary file
+## BUG-029 - The atomic writer never syncs the directory after the rename
 
-`core/src/fs.rs` calls itself crash-safe but does not sync before the rename. After a power
-loss the new name can point at missing data.
-
-Reported by: write-back.
-
-## BUG-030 - The atomic writer replaces a symlinked manifest with a regular file
-
-Resolve the link first and write beside the real file.
-
-Reported by: write-back.
-
-## BUG-031 - The atomic writer's temporary file briefly has default permissions
-
-The original's permissions are copied after the file exists, and a failure to copy them is
-ignored.
+`core/src/fs.rs` syncs the temporary file before the rename but not the parent directory after it,
+so a power loss can still lose the rename itself.
 
 Reported by: write-back.
 
@@ -394,12 +381,6 @@ pnpm and otherwise looks for a directory starting with `!`. `packages/{a,b}` is 
 but the `glob` crate has no braces, so it silently matches nothing.
 
 Reported by: manifests.
-
-## BUG-035 - `ncu package.json` exits 0 with "No package.json files found"
-
-ccu and pcu reject a project path that is a file. ncu skips that check.
-
-Reported by: orchestration.
 
 ## BUG-036 - Pipenv projects are half supported
 
@@ -656,10 +637,10 @@ core.
 
 Reported by: version-model, registries.
 
-## BUG-061 - ncu has no HTTP timeout
+## BUG-061 - A failed HTTP client builder falls back to a client with no timeout
 
-`NpmClient::new` uses `reqwest::Client::new()`, so one stalled connection hangs the run. The other clients set
-a timeout but fall back to the same bare client if the builder fails.
+All registry clients set a timeout but fall back to a bare `reqwest::Client` if the builder fails, so one
+stalled connection can then hang the run.
 
 Reported by: registries, global.
 

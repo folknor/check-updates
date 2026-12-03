@@ -13,8 +13,8 @@
 //! unknown rather than disambiguated by requirement matching, which can pick
 //! the edge another table locked.
 
-use anyhow::{Context, Result};
 use crate::registry::RegistryId;
+use anyhow::{Context, Result};
 use check_updates_core::{Installed, Version};
 use std::fs;
 use std::path::Path;
@@ -110,14 +110,17 @@ impl CargoLock {
                 package.get("name").and_then(Value::as_str),
                 package.get("version").and_then(Value::as_str),
             ) else {
-                malformed = Some("Cargo.lock has a package record without a name or version".to_string());
+                malformed =
+                    Some("Cargo.lock has a package record without a name or version".to_string());
                 continue;
             };
             let source = match package.get("source") {
                 None => None,
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => {
-                    malformed = Some(format!("Cargo.lock record for {name} has an unreadable source"));
+                    malformed = Some(format!(
+                        "Cargo.lock record for {name} has an unreadable source"
+                    ));
                     continue;
                 }
             };
@@ -137,7 +140,10 @@ impl CargoLock {
                 replaced: package.get("replace").is_some(),
             });
         }
-        Ok(Self { packages, malformed })
+        Ok(Self {
+            packages,
+            malformed,
+        })
     }
 
     /// Resolve one consumer's declaration.
@@ -181,11 +187,8 @@ impl CargoLock {
             if parsed.name != request.crate_name {
                 continue;
             }
-            let matches: Vec<&LockPackage> = self
-                .packages
-                .iter()
-                .filter(|p| parsed.matches(p))
-                .collect();
+            let matches: Vec<&LockPackage> =
+                self.packages.iter().filter(|p| parsed.matches(p)).collect();
             match matches.as_slice() {
                 [one] => targets.push(one),
                 _ => {
@@ -265,7 +268,10 @@ impl CargoLock {
         }
         match Version::from_str(&locked.version) {
             Ok(version) => Installed::Locked(version),
-            Err(_) => unknown(format!("locked version {:?} could not be read", locked.version)),
+            Err(_) => unknown(format!(
+                "locked version {:?} could not be read",
+                locked.version
+            )),
         }
     }
 }
@@ -359,7 +365,11 @@ version = "9.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
 
-    fn request<'a>(consumer: &'a str, crate_name: &'a str, requirement: &'a str) -> LockRequest<'a> {
+    fn request<'a>(
+        consumer: &'a str,
+        crate_name: &'a str,
+        requirement: &'a str,
+    ) -> LockRequest<'a> {
         LockRequest {
             consumer,
             crate_name,
@@ -477,7 +487,10 @@ version = "2.0.0"
 
     #[test]
     fn a_consumers_own_edge_is_locked() {
-        assert_eq!(lock().installed(&request("app", "serde", "1.0")), locked("1.0.200"));
+        assert_eq!(
+            lock().installed(&request("app", "serde", "1.0")),
+            locked("1.0.200")
+        );
     }
 
     // Two edges to one crate: one may belong to a declaration that was since
@@ -616,12 +629,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 "#,
         )
         .unwrap();
-        assert_eq!(lock.installed(&request("app", "serde", "1")), locked("1.0.0"));
+        assert_eq!(
+            lock.installed(&request("app", "serde", "1")),
+            locked("1.0.0")
+        );
     }
 
     #[test]
     fn git_edges_match_without_the_commit_fragment() {
-        let edge = Edge::parse("gitdep 1.2.0 (git+https://github.com/u/gitdep?branch=main)").unwrap();
+        let edge =
+            Edge::parse("gitdep 1.2.0 (git+https://github.com/u/gitdep?branch=main)").unwrap();
         let lock = lock();
         let package = lock.packages.iter().find(|p| p.name == "gitdep").unwrap();
         assert!(edge.matches(package));

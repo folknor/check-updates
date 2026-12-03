@@ -10,11 +10,6 @@ impl PackageJsonParser {
         Self
     }
 
-    /// Parse dependencies from a package.json file
-    pub fn parse(&self, path: &Path) -> Result<Vec<Dependency>> {
-        Ok(self.parse_all(path)?.0)
-    }
-
     /// Every declaration in a package.json: the ones checked against the
     /// registry, and the ones that are not, each with its reason. Nothing is
     /// dropped - `resolution-principles` rule 3.
@@ -207,10 +202,16 @@ fn explain_unchecked(spec: &str) -> (UncheckedClass, &'static str) {
         return (UncheckedClass::LocalSource, "workspace package");
     }
     if starts(&["link:", "portal:"]) {
-        return (UncheckedClass::LocalSource, "linked local directory; upstream releases not checked");
+        return (
+            UncheckedClass::LocalSource,
+            "linked local directory; upstream releases not checked",
+        );
     }
     if starts(&["file:", "./", "../", "/", "~/"]) {
-        return (UncheckedClass::LocalSource, "local path or tarball; upstream releases not checked");
+        return (
+            UncheckedClass::LocalSource,
+            "local path or tarball; upstream releases not checked",
+        );
     }
     if starts(&["catalog:"]) {
         return (
@@ -232,20 +233,44 @@ fn explain_unchecked(spec: &str) -> (UncheckedClass, &'static str) {
         if tag.is_some_and(|t| {
             !t.is_empty()
                 && !t.chars().any(|c| c.is_ascii_digit())
-                && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         }) {
-            return (UncheckedClass::UnsupportedSource, "npm: alias to a dist-tag; there is no range to compare");
+            return (
+                UncheckedClass::UnsupportedSource,
+                "npm: alias to a dist-tag; there is no range to compare",
+            );
         }
         return (UncheckedClass::InvalidDeclaration, "malformed npm: alias");
     }
-    if starts(&["git", "github:", "gitlab:", "bitbucket:", "http://", "https://"]) {
-        return (UncheckedClass::UnsupportedSource, "git or URL source; newer commits or tags are not checked");
+    if starts(&[
+        "git",
+        "github:",
+        "gitlab:",
+        "bitbucket:",
+        "http://",
+        "https://",
+    ]) {
+        return (
+            UncheckedClass::UnsupportedSource,
+            "git or URL source; newer commits or tags are not checked",
+        );
     }
     if !s.contains(':') && s.contains('/') {
-        return (UncheckedClass::UnsupportedSource, "GitHub shorthand; newer commits or tags are not checked");
+        return (
+            UncheckedClass::UnsupportedSource,
+            "GitHub shorthand; newer commits or tags are not checked",
+        );
     }
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !s.chars().any(|c| c.is_ascii_digit()) {
-        return (UncheckedClass::UnsupportedSource, "dist-tag; there is no range to compare");
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !s.chars().any(|c| c.is_ascii_digit())
+    {
+        return (
+            UncheckedClass::UnsupportedSource,
+            "dist-tag; there is no range to compare",
+        );
     }
     (UncheckedClass::UnsupportedSource, "unrecognized specifier")
 }
@@ -394,7 +419,7 @@ mod tests {
         )?;
 
         let parser = PackageJsonParser::new();
-        let deps = parser.parse(file.path())?;
+        let (deps, _) = parser.parse_all(file.path())?;
 
         assert_eq!(deps.len(), 3);
 
@@ -419,7 +444,7 @@ mod tests {
         )?;
 
         let parser = PackageJsonParser::new();
-        let deps = parser.parse(file.path())?;
+        let (deps, _) = parser.parse_all(file.path())?;
 
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "express");
@@ -469,7 +494,10 @@ mod tests {
         assert_eq!(class("tag"), UncheckedClass::UnsupportedSource);
         assert_eq!(class("weird"), UncheckedClass::UnsupportedSource);
         assert_eq!(class("obj"), UncheckedClass::InvalidDeclaration);
-        assert_eq!(class("peerDependencies"), UncheckedClass::InvalidDeclaration);
+        assert_eq!(
+            class("peerDependencies"),
+            UncheckedClass::InvalidDeclaration
+        );
         assert_eq!(class("react"), UncheckedClass::UnsupportedSource);
         assert_eq!(unchecked.len(), 9);
         Ok(())
@@ -489,7 +517,7 @@ mod tests {
 }}"#
         )?;
 
-        let deps = PackageJsonParser::new().parse(file.path())?;
+        let (deps, _) = PackageJsonParser::new().parse_all(file.path())?;
         assert_eq!(deps.len(), 3);
 
         let lodash = deps.iter().find(|d| d.name == "lodash").unwrap();
@@ -554,7 +582,7 @@ mod tests {
 }}"#
         )?;
 
-        let deps = PackageJsonParser::new().parse(file.path())?;
+        let (deps, _) = PackageJsonParser::new().parse_all(file.path())?;
         assert_eq!(deps[0].name, "lodash");
         assert_eq!(deps[0].manifest_key, None);
 
@@ -577,7 +605,7 @@ mod tests {
         )?;
 
         let parser = PackageJsonParser::new();
-        let deps = parser.parse(file.path())?;
+        let (deps, _) = parser.parse_all(file.path())?;
 
         let runtime = deps
             .iter()

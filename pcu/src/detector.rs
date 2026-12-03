@@ -120,17 +120,6 @@ impl ProjectDetector {
 
         Ok(detected_files)
     }
-
-    /// Get the sync command to run after updating
-    pub fn get_sync_command(&self, pm: &PackageManager) -> &'static str {
-        match pm {
-            PackageManager::Pip => "pip install -r requirements.txt",
-            PackageManager::Uv => "uv lock",
-            PackageManager::Poetry => "poetry lock",
-            PackageManager::Pdm => "pdm lock",
-            PackageManager::Conda => "conda env update",
-        }
-    }
 }
 
 /// Label the package manager that owns a `pyproject.toml`.
@@ -518,27 +507,6 @@ mod tests {
         assert_eq!(
             classify_pyproject(&pyproject_path).unwrap(),
             PackageManager::Uv
-        );
-    }
-
-    #[test]
-    fn test_get_sync_command() {
-        let temp_dir = TempDir::new().unwrap();
-        let detector = ProjectDetector::new(temp_dir.path().to_path_buf());
-
-        assert_eq!(
-            detector.get_sync_command(&PackageManager::Pip),
-            "pip install -r requirements.txt"
-        );
-        assert_eq!(detector.get_sync_command(&PackageManager::Uv), "uv lock");
-        assert_eq!(
-            detector.get_sync_command(&PackageManager::Poetry),
-            "poetry lock"
-        );
-        assert_eq!(detector.get_sync_command(&PackageManager::Pdm), "pdm lock");
-        assert_eq!(
-            detector.get_sync_command(&PackageManager::Conda),
-            "conda env update"
         );
     }
 }

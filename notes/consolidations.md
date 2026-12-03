@@ -101,17 +101,6 @@ redirection question; which mechanisms redirect stays in each tool. The `From` i
 
 Reported by: installed, version-model, manifests, orchestration.
 
-## CON-005 - Does something redirect resolution in this Cargo workspace?
-
-`installed_versions` in ccu reads and parses the root manifest twice. With no lock it looks for `patch` and
-`replace`, and an unreadable manifest means "not redirected". With a lock it looks only for `patch`, and an
-unreadable manifest means "redirected". An earlier parse of the same file normally fails first, so the
-difference is hard to reach.
-
-**Owner:** one `Redirection` value computed once per workspace.
-
-Reported by: installed, manifests, registries, orchestration.
-
 ## CON-006 - Which lock file governs this manifest?
 
 | Tool | Where decided | Rule |

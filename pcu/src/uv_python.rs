@@ -133,7 +133,7 @@ pub struct UvPythonCheck {
     pub series: String,
     /// Currently installed version in this series
     pub installed_version: Version,
-    /// Latest available patch in this series from endoflife.date
+    /// Latest available patch in this series from `uv python list`
     pub latest_version: Version,
     /// Whether an update is available
     pub has_update: bool,

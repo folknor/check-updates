@@ -64,27 +64,16 @@ fn canonical_url(url: &str) -> Option<String> {
     {
         return None;
     }
-    let mut canonical = format!("{}://{}", parsed.scheme(), parsed.host_str()?.to_ascii_lowercase());
+    let mut canonical = format!(
+        "{}://{}",
+        parsed.scheme(),
+        parsed.host_str()?.to_ascii_lowercase()
+    );
     if let Some(port) = parsed.port() {
         canonical.push_str(&format!(":{port}"));
     }
     canonical.push_str(parsed.path().trim_end_matches('/'));
     Some(canonical)
-}
-
-/// Whether any Cargo config file applying at `context_dir` declares
-/// `[patch]`. An unreadable file, or one using `include` (which ccu does not
-/// follow), counts as patched: it might be.
-pub fn config_declares_patch(context_dir: &Path) -> bool {
-    let Ok(files) = config_files(context_dir) else {
-        return true;
-    };
-    files.iter().any(|file| {
-        std::fs::read_to_string(file)
-            .ok()
-            .and_then(|c| c.parse::<toml::Table>().ok())
-            .is_none_or(|t| t.contains_key("patch") || t.contains_key("include"))
-    })
 }
 
 impl RegistryId {
@@ -120,140 +109,168 @@ fn safe_error(error: reqwest::Error) -> String {
     error.without_url().to_string()
 }
 
-/// Find registry `name`'s index as Cargo would when invoked from
-/// `context_dir` (ccu uses the workspace root). `Err` is the reason the
-/// dependency cannot be checked.
-pub fn resolve_registry(context_dir: &Path, name: &str) -> Result<RegistryId, String> {
-    let env_key = format!(
-        "CARGO_REGISTRIES_{}_INDEX",
-        name.to_ascii_uppercase().replace('-', "_")
-    );
-    // Every applicable config file is read and validated first, even when the
-    // environment supplies the index: Cargo itself refuses to run on broken
-    // configuration, and an unvalidated file is not evidence of anything.
-    // A wrongly typed registry setting is only an error if it is the one that
-    // takes effect: the environment overrides every file.
-    let configured = configured_index(context_dir, name)?;
-    let index = match std::env::var(&env_key) {
-        Ok(value) => value,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!("{env_key} is not valid UTF-8"));
-        }
-        Err(std::env::VarError::NotPresent) => configured
-            .ok_or_else(|| format!("registry {name} is not configured"))??,
-    };
-
-    if !index.starts_with("sparse+") {
-        return Err(format!(
-            "registry {name} uses a git index, which ccu cannot read"
-        ));
-    }
-    RegistryId::sparse(&index).ok_or_else(|| {
-        format!(
-            "registry {name} has an index URL ccu cannot use (unparsable, or carrying credentials, a query or a fragment)"
-        )
-    })
+/// The Cargo configuration visible from one workspace root.
+pub struct CargoConfig {
+    files: Result<Vec<(PathBuf, toml::Table)>, String>,
 }
 
-/// Cargo config files in precedence order, nearest first: `.cargo/config`
-/// (which wins over `config.toml` in the same directory) for `context_dir`
-/// and each ancestor, then Cargo home.
-fn config_files(context_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut dirs: Vec<PathBuf> = context_dir
-        .ancestors()
-        .map(|d| d.join(".cargo"))
-        .collect();
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
-    if let Some(home) = cargo_home {
-        dirs.push(home);
+enum ConfiguredIndex<'a> {
+    Missing,
+    Index(&'a str),
+    Invalid(String),
+}
+
+impl CargoConfig {
+    pub fn load(context_dir: &Path) -> Self {
+        Self {
+            files: Self::load_files(context_dir),
+        }
     }
 
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    for dir in dirs {
-        // `config` beats `config.toml`. A file that exists but whose metadata
-        // cannot be read is an error, not a reason to fall to the next one.
-        let mut chosen = None;
-        for candidate in ["config", "config.toml"].map(|name| dir.join(name)) {
-            match std::fs::metadata(&candidate) {
-                Ok(meta) if meta.is_file() => {
-                    chosen = Some(candidate);
-                    break;
+    /// An unreadable or unsupported config may contain a patch.
+    pub fn may_declare_patch(&self) -> bool {
+        match &self.files {
+            Ok(files) => files.iter().any(|(_, table)| table.contains_key("patch")),
+            Err(_) => true,
+        }
+    }
+
+    /// Resolve an alternative registry using this workspace's config and the environment.
+    pub fn resolve_registry(&self, name: &str) -> Result<RegistryId, String> {
+        // Validate the files even if the environment provides an index. A
+        // malformed setting in a valid file matters only if it takes effect.
+        let files = self.files.as_ref().map_err(String::clone)?;
+        let env_key = format!(
+            "CARGO_REGISTRIES_{}_INDEX",
+            name.to_ascii_uppercase().replace('-', "_")
+        );
+        let environment = std::env::var(&env_key);
+        let index = match &environment {
+            Ok(value) => value.as_str(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!("{env_key} is not valid UTF-8"));
+            }
+            Err(std::env::VarError::NotPresent) => match Self::configured_index(files, name) {
+                ConfiguredIndex::Missing => {
+                    return Err(format!("registry {name} is not configured"));
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(format!("{} could not be read", candidate.display())),
-            }
-        }
-        if let Some(file) = chosen {
-            let identity = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-            if seen.insert(identity) {
-                files.push(file);
-            }
-        }
-    }
-    Ok(files)
-}
+                ConfiguredIndex::Index(index) => index,
+                ConfiguredIndex::Invalid(reason) => return Err(reason),
+            },
+        };
 
-/// The configured index for `name`, nearest file first. Every file is read
-/// and validated before any answer is taken from them (outer `Err`). The
-/// effective setting itself may be wrongly typed (inner `Err`), which only
-/// matters if nothing of higher precedence overrides it.
-#[allow(clippy::type_complexity)]
-fn configured_index(
-    context_dir: &Path,
-    name: &str,
-) -> Result<Option<Result<String, String>>, String> {
-    let mut tables = Vec::new();
-    for file in config_files(context_dir)? {
-        let content = std::fs::read_to_string(&file)
-            .map_err(|_| format!("{} could not be read", file.display()))?;
-        // The parse error is deliberately not quoted: TOML errors echo the
-        // offending line, and Cargo config can hold registry tokens.
-        let table: toml::Table = content
-            .parse()
-            .map_err(|_| format!("{} could not be parsed", file.display()))?;
-        // An include could override [registries] from a file this reader
-        // does not follow.
-        if table.contains_key("include") {
+        if !index.starts_with("sparse+") {
             return Err(format!(
-                "{} uses config include, which ccu does not follow",
-                file.display()
+                "registry {name} uses a git index, which ccu cannot read"
             ));
         }
-        tables.push((file, table));
+        RegistryId::sparse(index).ok_or_else(|| {
+            format!(
+                "registry {name} has an index URL ccu cannot use (unparsable, or carrying credentials, a query or a fragment)"
+            )
+        })
     }
 
-    for (file, table) in &tables {
-        let Some(registries) = table.get("registries") else {
-            continue;
-        };
-        let Some(registries) = registries.as_table() else {
-            return Ok(Some(Err(format!("[registries] in {} is not a table", file.display()))));
-        };
-        let Some(registry) = registries.get(name) else {
-            continue;
-        };
-        let Some(registry) = registry.as_table() else {
-            return Ok(Some(Err(format!(
-                "registries.{name} in {} is not a table",
-                file.display()
-            ))));
-        };
-        match registry.get("index") {
-            None => continue,
-            Some(toml::Value::String(index)) => return Ok(Some(Ok(index.clone()))),
-            Some(_) => {
-                return Ok(Some(Err(format!(
-                    "registries.{name}.index in {} is not a string",
+    fn load_files(context_dir: &Path) -> Result<Vec<(PathBuf, toml::Table)>, String> {
+        let mut tables = Vec::new();
+        for file in Self::config_files(context_dir)? {
+            let content = std::fs::read_to_string(&file)
+                .map_err(|_| format!("{} could not be read", file.display()))?;
+            // The parse error is deliberately not quoted: TOML errors echo the
+            // offending line, and Cargo config can hold registry tokens.
+            let table: toml::Table = content
+                .parse()
+                .map_err(|_| format!("{} could not be parsed", file.display()))?;
+            // An include could override [registries] from a file this reader
+            // does not follow.
+            if table.contains_key("include") {
+                return Err(format!(
+                    "{} uses config include, which ccu does not follow",
                     file.display()
-                ))));
+                ));
+            }
+            tables.push((file, table));
+        }
+
+        Ok(tables)
+    }
+
+    /// Cargo config files in precedence order, nearest first: `.cargo/config`
+    /// (which wins over `config.toml` in the same directory) for `context_dir`
+    /// and each ancestor, then Cargo home.
+    fn config_files(context_dir: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut dirs: Vec<PathBuf> = context_dir.ancestors().map(|d| d.join(".cargo")).collect();
+        let cargo_home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+        if let Some(home) = cargo_home {
+            dirs.push(home);
+        }
+
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        for dir in dirs {
+            // `config` beats `config.toml`. A file that exists but whose metadata
+            // cannot be read is an error, not a reason to fall to the next one.
+            let mut chosen = None;
+            for candidate in ["config", "config.toml"].map(|name| dir.join(name)) {
+                match std::fs::metadata(&candidate) {
+                    Ok(meta) if meta.is_file() => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(format!("{} could not be read", candidate.display())),
+                }
+            }
+            if let Some(file) = chosen {
+                let identity = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                if seen.insert(identity) {
+                    files.push(file);
+                }
             }
         }
+        Ok(files)
     }
-    Ok(None)
+
+    /// The first index setting in precedence order, including malformed settings.
+    fn configured_index<'a>(
+        files: &'a [(PathBuf, toml::Table)],
+        name: &str,
+    ) -> ConfiguredIndex<'a> {
+        for (file, table) in files {
+            let Some(registries) = table.get("registries") else {
+                continue;
+            };
+            let Some(registries) = registries.as_table() else {
+                return ConfiguredIndex::Invalid(format!(
+                    "[registries] in {} is not a table",
+                    file.display()
+                ));
+            };
+            let Some(registry) = registries.get(name) else {
+                continue;
+            };
+            let Some(registry) = registry.as_table() else {
+                return ConfiguredIndex::Invalid(format!(
+                    "registries.{name} in {} is not a table",
+                    file.display()
+                ));
+            };
+            match registry.get("index") {
+                None => continue,
+                Some(toml::Value::String(index)) => return ConfiguredIndex::Index(index),
+                Some(_) => {
+                    return ConfiguredIndex::Invalid(format!(
+                        "registries.{name}.index in {} is not a string",
+                        file.display()
+                    ));
+                }
+            }
+        }
+        ConfiguredIndex::Missing
+    }
 }
 
 /// The outcome of asking one registry about one crate.
@@ -326,7 +343,10 @@ fn parse_index_file(
         })?;
         // Build metadata is not release identity: 1.0.0 and 1.0.0+x are the
         // same release to Cargo.
-        let release = format!("{}.{}.{}-{}", semver.major, semver.minor, semver.patch, semver.pre);
+        let release = format!(
+            "{}.{}.{}-{}",
+            semver.major, semver.minor, semver.patch, semver.pre
+        );
         match releases.get(&release) {
             Some(yanked) if *yanked != record.yanked => {
                 return Err(fail(format!(
@@ -355,7 +375,10 @@ fn parse_index_file(
     let usable: Vec<Version> = if include_prerelease {
         versions
     } else {
-        versions.into_iter().filter(|v| !v.is_prerelease()).collect()
+        versions
+            .into_iter()
+            .filter(|v| !v.is_prerelease())
+            .collect()
     };
     let Some(latest) = usable.last().cloned() else {
         return Err(FetchError::new(
@@ -453,10 +476,18 @@ impl SparseClient {
             Ok(None) => false,
             Ok(Some(serde_json::Value::Bool(b))) => *b,
             Ok(Some(_)) => {
-                return self.fail_all(names, registry_name, "config.json auth-required is not a boolean");
+                return self.fail_all(
+                    names,
+                    registry_name,
+                    "config.json auth-required is not a boolean",
+                );
             }
             Err(e) => {
-                return self.fail_all(names, registry_name, &format!("config.json could not be read ({e})"));
+                return self.fail_all(
+                    names,
+                    registry_name,
+                    &format!("config.json could not be read ({e})"),
+                );
             }
         };
         if auth_required {
@@ -494,7 +525,12 @@ impl SparseClient {
             .collect()
     }
 
-    async fn check_one(&self, registry_name: &str, registry: &RegistryId, name: &str) -> RegistryCheck {
+    async fn check_one(
+        &self,
+        registry_name: &str,
+        registry: &RegistryId,
+        name: &str,
+    ) -> RegistryCheck {
         let Some(path) = index_path(name) else {
             return RegistryCheck::NotChecked(format!(
                 "crate name '{name}' cannot be placed in a registry index by ccu"
@@ -647,7 +683,10 @@ mod tests {
         ] {
             std::fs::write(root.join(".cargo/config.toml"), nearer).unwrap();
             assert!(
-                matches!(configured_index(&root, "priv"), Ok(Some(Err(_)))),
+                matches!(
+                    CargoConfig::configured_index(&CargoConfig::load(&root).files.unwrap(), "priv"),
+                    ConfiguredIndex::Invalid(_)
+                ),
                 "{nearer}"
             );
         }
@@ -657,8 +696,12 @@ mod tests {
             "[registries.priv]\nindex = \"sparse+https://inner.test/\"\n",
         )
         .unwrap();
-        std::fs::write(tmp.path().join(".cargo/config.toml"), "include = \"x.toml\"\n").unwrap();
-        assert!(configured_index(&root, "priv").is_err());
+        std::fs::write(
+            tmp.path().join(".cargo/config.toml"),
+            "include = \"x.toml\"\n",
+        )
+        .unwrap();
+        assert!(CargoConfig::load(&root).resolve_registry("priv").is_err());
     }
 
     #[test]
@@ -682,17 +725,27 @@ mod tests {
             "[registries.priv]\nindex = \"sparse+https://inner.test/\"\n",
         )
         .unwrap();
-        assert_eq!(
-            configured_index(&root, "priv").unwrap().unwrap().unwrap(),
-            "sparse+https://inner.test/"
-        );
+        let snapshot = CargoConfig::load(&root);
+        let files = snapshot.files.as_ref().unwrap();
+        assert!(matches!(
+            CargoConfig::configured_index(files, "priv"),
+            ConfiguredIndex::Index("sparse+https://inner.test/")
+        ));
 
         // A nearer table without `index` does not hide the outer one.
-        std::fs::write(root.join(".cargo/config"), "[registries.priv]\ntoken = \"x\"\n").unwrap();
-        assert_eq!(
-            configured_index(&root, "priv").unwrap().unwrap().unwrap(),
-            "sparse+https://outer.test/"
-        );
+        std::fs::write(
+            root.join(".cargo/config"),
+            "[registries.priv]\ntoken = \"x\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            CargoConfig::configured_index(files, "priv"),
+            ConfiguredIndex::Index("sparse+https://inner.test/")
+        ));
+        assert!(matches!(
+            CargoConfig::configured_index(&CargoConfig::load(&root).files.unwrap(), "priv"),
+            ConfiguredIndex::Index("sparse+https://outer.test/")
+        ));
     }
 
     // Cargo reads [patch] from config too; an unreadable file might hold one.
@@ -706,11 +759,11 @@ mod tests {
             "[patch.crates-io]\nfoo = { path = \"../foo\" }\n",
         )
         .unwrap();
-        assert!(config_declares_patch(&root));
+        assert!(CargoConfig::load(&root).may_declare_patch());
         std::fs::write(root.join(".cargo/config.toml"), "[patch\n").unwrap();
-        assert!(config_declares_patch(&root));
+        assert!(CargoConfig::load(&root).may_declare_patch());
         std::fs::write(root.join(".cargo/config.toml"), "include = \"more.toml\"\n").unwrap();
-        assert!(config_declares_patch(&root));
+        assert!(CargoConfig::load(&root).may_declare_patch());
     }
 
     #[test]
@@ -718,8 +771,20 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
         std::fs::write(tmp.path().join(".cargo/config.toml"), "[registries\n").unwrap();
-        assert!(configured_index(tmp.path(), "priv").is_err());
-        std::fs::write(tmp.path().join(".cargo/config.toml"), "include = \"other.toml\"\n").unwrap();
-        assert!(configured_index(tmp.path(), "priv").is_err());
+        assert!(
+            CargoConfig::load(tmp.path())
+                .resolve_registry("priv")
+                .is_err()
+        );
+        std::fs::write(
+            tmp.path().join(".cargo/config.toml"),
+            "include = \"other.toml\"\n",
+        )
+        .unwrap();
+        assert!(
+            CargoConfig::load(tmp.path())
+                .resolve_registry("priv")
+                .is_err()
+        );
     }
 }

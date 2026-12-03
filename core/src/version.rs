@@ -8,8 +8,6 @@ use thiserror::Error;
 pub enum VersionError {
     #[error("Invalid version string: {0}")]
     InvalidVersion(String),
-    #[error("Invalid version specifier: {0}")]
-    InvalidSpecifier(String),
 }
 
 /// A parsed version.
@@ -107,21 +105,6 @@ impl Version {
     /// made its global mode emit an upgrade command that was a downgrade.
     pub fn is_prerelease(&self) -> bool {
         self.pre_release.is_some() || self.dev.is_some()
-    }
-
-    /// Check if this is a PEP 440 post-release.
-    pub fn is_postrelease(&self) -> bool {
-        self.post.is_some()
-    }
-
-    /// Check if this version is in the same major series as another
-    pub fn same_major(&self, other: &Version) -> bool {
-        self.major == other.major
-    }
-
-    /// Check if this version is in the same minor series as another
-    pub fn same_minor(&self, other: &Version) -> bool {
-        self.major == other.major && self.minor == other.minor
     }
 }
 
@@ -697,17 +680,12 @@ pub enum VersionSpec {
     ///
     /// `prefix` is the numeric prefix with no operator and no trailing `.*`
     /// (`"1.2"`); its segment count is the declared precision and is what
-    /// decides which fields [`VersionSpec::satisfies`] compares. `pattern` is
-    /// the raw text the spec was parsed from, kept for diagnostics only - no
-    /// behaviour reads it. `base` is `prefix` parsed as a version, zero-filled
+    /// decides which fields [`VersionSpec::satisfies`] compares.
+    /// `base` is `prefix` parsed as a version, zero-filled
     /// (`1.2` -> `1.2.0`), so a wildcard has a base version like every other
     /// bounded variant; without it a wildcard dependency in a lock-less project
     /// had no `current` at all and could never be reported as updatable.
-    Wildcard {
-        prefix: String,
-        pattern: String,
-        base: Version,
-    },
+    Wildcard { prefix: String, base: Version },
     /// !=1.2.3
     NotEqual(Version),
     /// Complex constraint we store as raw string
@@ -735,7 +713,6 @@ fn parse_wildcard(s: &str) -> Option<VersionSpec> {
     let base = Version::from_str(prefix).ok()?;
     Some(VersionSpec::Wildcard {
         prefix: prefix.to_string(),
-        pattern: s.to_string(),
         base,
     })
 }
@@ -1117,9 +1094,7 @@ impl VersionSpec {
             VersionSpec::Compatible(old) => {
                 VersionSpec::Compatible(with_precision(new_version, declared_precision(old)))
             }
-            VersionSpec::Wildcard {
-                prefix, pattern, ..
-            } => {
+            VersionSpec::Wildcard { prefix, .. } => {
                 // Preserve the original wildcard precision exactly:
                 // "1.*" -> "2.*", "1.2.*" -> "1.3.*", "1.24.0.*" -> "1.26.0.*".
                 // Capping at two segments widened the user's declared precision.
@@ -1127,7 +1102,6 @@ impl VersionSpec {
                 let base = with_precision(new_version, segments);
                 VersionSpec::Wildcard {
                     prefix: base.original.clone(),
-                    pattern: pattern.clone(),
                     base,
                 }
             }
@@ -1530,7 +1504,7 @@ mod tests {
         for s in ["1.4.0.post1", "1.4.0post1", "1.4.0.post", "1.4.0-post1"] {
             let v = Version::from_str(s).unwrap();
             assert!(!v.is_prerelease(), "{s} is not a pre-release");
-            assert!(v.is_postrelease(), "{s} is a post-release");
+            assert!(v.post.is_some(), "{s} is a post-release");
         }
 
         assert_eq!(Version::from_str("1.4.0.post1").unwrap().post, Some(1));

@@ -420,14 +420,10 @@ async fn check_github_repo(
 /// Status of a path-installed crate's local git repo
 #[derive(Debug, Clone)]
 pub struct PathStatus {
-    /// Current HEAD commit hash
-    pub head_hash: String,
     /// How many commits behind the remote tracking branch
     pub commits_behind: u64,
     /// Whether there are uncommitted changes
     pub has_dirty_changes: bool,
-    /// Remote URL (if any) for display/reinstall
-    pub remote_url: Option<String>,
     /// True when the local git commands failed, so `commits_behind: 0` means
     /// "we do not know", not "current".
     pub unknown: bool,
@@ -437,10 +433,8 @@ impl PathStatus {
     /// An indeterminate result: the repo could not be interrogated.
     fn unknown() -> Self {
         Self {
-            head_hash: String::new(),
             commits_behind: 0,
             has_dirty_changes: false,
-            remote_url: None,
             unknown: true,
         }
     }
@@ -510,7 +504,7 @@ fn git_fetch_command() -> std::process::Command {
 fn check_local_git_repo(path: &std::path::Path) -> Option<PathStatus> {
     use std::process::Command;
 
-    // Get current HEAD hash
+    // Require a valid HEAD before inspecting or fetching this repository.
     let head_output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(path)
@@ -519,9 +513,6 @@ fn check_local_git_repo(path: &std::path::Path) -> Option<PathStatus> {
     if !head_output.status.success() {
         return None;
     }
-    let head_hash = String::from_utf8_lossy(&head_output.stdout)
-        .trim()
-        .to_string();
 
     // Check for dirty working tree
     let status_output = Command::new("git")
@@ -537,16 +528,6 @@ fn check_local_git_repo(path: &std::path::Path) -> Option<PathStatus> {
     // Fetch from remote (quick, silent, non-interactive, bounded)
     let _ = git_fetch_command().current_dir(path).output();
 
-    // Get remote URL
-    let remote_output = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(path)
-        .output()
-        .ok();
-    let remote_url = remote_output
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-
     // Count commits behind: git rev-list HEAD..@{upstream}
     let behind_output = Command::new("git")
         .args(["rev-list", "--count", "HEAD..@{upstream}"])
@@ -558,7 +539,7 @@ fn check_local_git_repo(path: &std::path::Path) -> Option<PathStatus> {
     // exits non-zero when the branch has no upstream configured, and the count
     // is stale-or-wrong when the preceding fetch could not reach the remote. In
     // either case we did not determine the distance, so the row is `unknown`
-    // and the dirty/HEAD facts we *did* establish are kept.
+    // and the dirty working tree status is still reported.
     let commits_behind = behind_output.filter(|o| o.status.success()).and_then(|o| {
         String::from_utf8_lossy(&o.stdout)
             .trim()
@@ -569,10 +550,8 @@ fn check_local_git_repo(path: &std::path::Path) -> Option<PathStatus> {
     let unknown = commits_behind.is_none();
 
     Some(PathStatus {
-        head_hash,
         commits_behind: commits_behind.unwrap_or(0),
         has_dirty_changes,
-        remote_url,
         unknown,
     })
 }

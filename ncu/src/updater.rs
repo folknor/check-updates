@@ -31,11 +31,9 @@ fn to_npm_string(spec: &VersionSpec) -> Option<String> {
         VersionSpec::LessThan(ver) => format!("<{}", v(ver)),
         // npm intersects with a space, not a comma.
         VersionSpec::Range { min, max } => format!(">={} <{}", v(min), v(max)),
-        // `1.2.*` is valid npm. Render from `prefix`, never from `pattern`:
-        // `with_version` advances the prefix but carries the *old* pattern
-        // along verbatim, so emitting the pattern would write the spec we
-        // were asked to replace. `==1.2.*` is a Python spelling that never
-        // reaches ncu, and the bare form is what npm accepts anyway.
+        // `1.2.*` is valid npm. Render from `prefix`, which `with_version`
+        // advances. `==1.2.*` is a Python spelling that never reaches ncu,
+        // and the bare form is what npm accepts anyway.
         VersionSpec::Wildcard { prefix, .. } => {
             let prefix = prefix.trim();
             if prefix.is_empty() || !prefix.starts_with(|c: char| c.is_ascii_digit()) {
@@ -369,7 +367,8 @@ mod tests {
                 source_file: path,
                 line_number: Some(2),
                 original_line: format!("\"{name}\": \"{spec_str}\""),
-                manifest_key: None, registry: None,
+                manifest_key: None,
+                registry: None,
                 section: Some(section.to_string()),
             },
             installed: check_updates_core::Installed::Locked(
@@ -472,7 +471,6 @@ mod tests {
         let spec = VersionSpec::parse("1.2.*").unwrap();
         assert_eq!(to_npm_string(&spec).as_deref(), Some("1.2.*"));
 
-        // `with_version` keeps the old `pattern`; the rendering must not.
         let bumped = spec.with_version(&Version::from_str("1.3.0").unwrap());
         assert_eq!(to_npm_string(&bumped).as_deref(), Some("1.3.*"));
     }

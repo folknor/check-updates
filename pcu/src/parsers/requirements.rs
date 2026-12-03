@@ -125,7 +125,8 @@ impl RequirementsParser {
                 // the correct outcome for a line-based rewriter.
                 line_number: Some(logical.line_number),
                 original_line: logical.raw.clone(),
-                manifest_key: None, registry: None,
+                manifest_key: None,
+                registry: None,
                 // requirements.txt is a flat list; there is no section to scope to.
                 section: None,
             });

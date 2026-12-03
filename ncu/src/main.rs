@@ -2,9 +2,9 @@ use anyhow::{Context, Result};
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, UpdateSeverity, progress_bar,
 };
-use serde::Serialize;
 use clap::Parser;
 use colored::Colorize;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -13,9 +13,7 @@ use ncu::detector::{LockfileState, ProjectDetector, importer_key};
 use ncu::global::{GlobalCheck, GlobalPackageDiscovery, generate_upgrade_commands};
 use ncu::npm::{FetchError, NpmClient};
 use ncu::output::{GlobalTableRenderer, TableRenderer};
-use ncu::parsers::{
-    LockIndex, PackageJsonParser, Request, Resolution, Unchecked, UncheckedClass,
-};
+use ncu::parsers::{LockIndex, PackageJsonParser, Request, Resolution, Unchecked, UncheckedClass};
 use ncu::updater::FileUpdater;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -88,7 +86,10 @@ fn print_unchecked(unchecked: &[Unchecked]) {
     if !other.is_empty() {
         println!("{}", format!("Not checked ({}):", other.len()).dimmed());
         for u in other {
-            let raw = u.raw.as_str().map_or_else(|| u.raw.to_string(), str::to_string);
+            let raw = u
+                .raw
+                .as_str()
+                .map_or_else(|| u.raw.to_string(), str::to_string);
             println!("  {}", format!("{} ({raw}): {}", u.key, u.reason).dimmed());
         }
     }
@@ -456,6 +457,10 @@ async fn run_project_mode(args: &Args) -> Result<()> {
         anyhow::bail!("Project path does not exist: {project_path:?}");
     }
 
+    if !project_path.is_dir() {
+        anyhow::bail!("Project path is not a directory: {project_path:?}");
+    }
+
     // Detect package.json files and the lock file that governs them
     let detector = ProjectDetector::new(project_path.clone());
     let workspace = detector.workspace()?;
@@ -612,7 +617,11 @@ async fn run_project_mode(args: &Args) -> Result<()> {
             None => Installed::Unknown("no lock file was selected for this manifest".to_string()),
         };
         if let Some(reason) = installed.unknown_reason() {
-            warnings.push(Warning::for_dep("installed-unknown", dep, reason.to_string()));
+            warnings.push(Warning::for_dep(
+                "installed-unknown",
+                dep,
+                reason.to_string(),
+            ));
         }
         // A package the registry never answered for keeps a check of its own
         // rather than being dropped: the run was asked about it, and silence

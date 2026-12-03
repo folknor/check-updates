@@ -201,9 +201,6 @@ impl LockfileParser {
     }
 
     /// Parse a lock file and return a map of package name -> installed version.
-    ///
-    /// Every name `can_parse` accepts has an arm here; the two must agree, or a
-    /// caller that checked first still gets a hard error.
     pub fn parse(&self, path: &Path) -> Result<HashMap<String, Version>> {
         let filename = path
             .file_name()
@@ -335,14 +332,6 @@ impl LockfileParser {
             }
         }
         None
-    }
-
-    /// Check if we can parse this lock file
-    pub fn can_parse(&self, path: &Path) -> bool {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| LOCK_FILES.contains(&n) || n == "conda-lock.yaml")
-            .unwrap_or(false)
     }
 
     /// Parse a TOML lock file with a package array: `uv.lock`, `poetry.lock`,
@@ -629,24 +618,21 @@ version = "25.1.0"
     }
 
     #[test]
-    fn test_can_parse_matches_parse() {
+    fn every_discoverable_lockfile_can_be_parsed() {
         let parser = LockfileParser::new();
         let temp_dir = tempfile::tempdir().unwrap();
 
         for name in LOCK_FILES {
-            assert!(parser.can_parse(&PathBuf::from(name)), "{name}");
-            // Every accepted name must have a parse arm. The content below is
+            // Every discoverable name must have a parse arm. The content below is
             // an empty but valid document in each format, so the only way this
             // errors is a missing arm.
             let empty = if name == "Pipfile.lock" { "{}" } else { "" };
             let path = write_lock(temp_dir.path(), name, empty);
             assert!(
                 parser.parse(&path).is_ok(),
-                "{name} is accepted by can_parse but parse refused it"
+                "parse refused discoverable lock file {name}"
             );
         }
-
-        assert!(!parser.can_parse(&PathBuf::from("requirements.txt")));
     }
 
     #[test]

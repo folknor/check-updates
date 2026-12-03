@@ -281,13 +281,6 @@ impl ProjectDetector {
         })
     }
 
-    /// Check if Cargo.lock exists
-    ///
-    /// Looked up at the workspace root: cargo keeps a single lockfile per workspace.
-    pub fn has_lockfile(&self) -> bool {
-        self.lockfile_path().exists()
-    }
-
     /// Get path to Cargo.lock (at the workspace root, see `workspace_root`)
     pub fn lockfile_path(&self) -> PathBuf {
         self.workspace_root().join("Cargo.lock")
@@ -455,7 +448,6 @@ mod tests {
 
         let detector = ProjectDetector::new(member.clone());
         assert_eq!(detector.workspace_root(), root);
-        assert!(detector.has_lockfile());
         assert_eq!(detector.lockfile_path(), root.join("Cargo.lock"));
 
         // Detection itself stays scoped to the member the user pointed at.

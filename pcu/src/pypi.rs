@@ -43,18 +43,6 @@ impl FetchErrorKind {
         matches!(self, Self::NotFound)
     }
 
-    /// Failures worth retrying: the package's status is simply unknown.
-    pub fn is_transient(self) -> bool {
-        matches!(
-            self,
-            Self::RateLimited
-                | Self::ServerError
-                | Self::Timeout
-                | Self::Network
-                | Self::TaskFailed
-        )
-    }
-
     /// Stable machine-readable tag for the `--json` envelope.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -527,8 +515,6 @@ mod tests {
             classify_status(reqwest::StatusCode::SERVICE_UNAVAILABLE),
             FetchErrorKind::ServerError
         );
-        assert!(FetchErrorKind::Timeout.is_transient());
-        assert!(!FetchErrorKind::NotFound.is_transient());
     }
 
     #[tokio::test]

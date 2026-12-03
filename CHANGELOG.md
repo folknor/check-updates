@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu` reads each crate's installed version from the Cargo.lock edges of the package that declares it, instead of the highest locked version anywhere in the lock. A stale, ambiguous, `[patch]`/`[replace]`-redirected or non-crates.io lock entry makes the installed version unknown, with a warning.
 
 ### Fixed
+- `ncu` rejects file paths with a nonzero exit status when a project directory is required.
+- `ncu` uses a 30-second timeout for npm registry requests.
 - `ncu` reads pnpm workspace members from `pnpm-workspace.yaml` (with `!` exclusions), so a pnpm workspace root checks its members instead of only the root manifest.
 - `ncu` run inside a workspace member uses the workspace root's lock file, so it reports real installed versions instead of the declared range floors.
 - A `<`, `<=` or `!=` declaration with no lock file no longer treats its upper bound as the installed version, which hid every release below it (all three tools).
@@ -27,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ccu -u` writes a `.workspace = true` dependency's update to its `[workspace.dependencies]` entry; it used to target the root manifest's table of the same name as the member's, which could rewrite an unrelated root dependency.
 - `ccu` and `ncu` keep declarations whose requirement core cannot model (`^1, <2`, `^17 || ^18`) as reported, unwritable rows instead of dropping them.
 - `ncu -u` tells you to run the install command of the package manager whose lock file governs the updated manifests (`pnpm install`, `yarn install`, `bun install`), instead of always `npm install`.
+- `ccu -u`, `pcu -u` and `ncu -u` preserve manifest symlinks, sync replacement contents before renaming, and preserve existing file permissions. On Unix, temporary files start with owner-only access.
 
 ## [0.5.0] - 2026-10-18
 
