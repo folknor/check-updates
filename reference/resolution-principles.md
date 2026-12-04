@@ -46,13 +46,13 @@ one tool meant to cover it.
 
 The residual risk is accepted knowingly: a 2.0.0 published on an abandoned line
 and never promoted to `latest` is still semver-stable, so it will be reported.
-Under rule 2 that is the right trade - the user is told it exists, and
-`will_update` keeps `-u` from writing it.
+Under rule 2 that is the right trade - the user is told it exists, and the
+write policy keeps `-u` from writing it.
 
 **2. Withholding an update and hiding it are different acts.** It is correct to
 refuse to *write* a risky update without `--force`. It is not correct to stop
 *mentioning* it. Every safety mechanism belongs on the write path - severity
-classification and `will_update` - never on the reporting path.
+classification and the write policy - never on the reporting path.
 
 This is why `in_range` for an unbounded floor (`>=`, `>`) is the newest release
 in the dependency's current major series rather than the absolute latest: it
@@ -68,6 +68,22 @@ must admit its target in the declaration's syntax. Ceiling-only constraints,
 exclusions and strict lower bounds remain as written. When updating to latest,
 JSON identifies that target and any blocker. Terminal summaries count blocked
 targets.
+
+Which edit a policy selects for a declaration - and so which version it
+writes - is decided once (`DependencyCheck::selected` in core). The planned
+row (`core::plan`) that the table, JSON, counts, writer and update hint
+consume reads that decision; no CLI re-derives it. A selected edit is a
+validated replacement for the declaration's interval; the writer may still
+report it `unchanged` when the replacement text equals what is there.
+
+A row's `updatable` says whether some policy selects an edit for the version
+the row shows. It is false for an up-to-date row, a failed lookup, a blocked
+target, and a shown version that no policy selects (a major bump the patch and
+minor policies decline while `--force` selects a newer one). `blocked_reason`
+is separate: it explains a shown version the declaration cannot be rewritten
+to, and is absent when the version is expressible but withheld by policy. The
+terminal hint after a report offers only the update flags that select an edit
+for at least one listed row.
 
 **3. A row that cannot be written must still be shown, and must say so.** An
 unmodellable constraint, a registry that could not be reached, a dependency
@@ -93,6 +109,26 @@ write planning. Index settings outside the project's files - `pip.conf`,
 user or system `uv.toml`, `PIP_*` and `UV_*` environment variables - are not
 historical installed-source evidence: the environment pcu runs in does not say which installer,
 or which configuration, produced a project's installed packages.
+
+A uv project's source settings are project-local, and pcu reads which files
+govern them the way uv does, then classifies conservatively. A workspace member's `tool.uv.sources` entry for a name shadows
+the root's whole entry, and otherwise the root's entry applies. Index
+settings that decide where a plain requirement resolves come from the root
+for a member and from the manifest itself otherwise, with a `uv.toml` beside
+that `pyproject.toml` replacing its `tool.uv` settings; a member's own
+indexes serve only its named sources. A setting that may route a plain
+requirement off PyPI makes it ambiguous, and any pinned `index` source is an
+alternate registry even when it names PyPI; `no-sources` is not modelled, so
+a requirement with a source entry stays not checked. If that configuration
+cannot be read, or holds a value of the wrong shape, each requirement whose
+source depends on it is reported as not checked with the reason. A Poetry or
+PDM manifest keeps its own file's settings.
+
+A manifest reached through a symlink whose target lies outside the directory
+it was found in is read and checked, but its declarations carry identity
+only, so the writer does not plan edits to it. The check is made when the
+manifest is parsed; the writer does not repeat it, so a file swapped for an
+outside symlink after parsing is not caught.
 
 Project JSON lists unchecked declarations in `errors`. These entries retain
 the historical `kind: "registry_unsupported"` tag and carry a kebab-case
@@ -131,6 +167,20 @@ exists but cannot answer, the installed version is unknown
 (`Installed::Unknown` in core). An unknown row has no current version at all -
 an override can install below the declared floor, so the floor would hide a
 release - and it is compared against latest, never written, and says why.
+
+For npm-ecosystem locks the edge is the declaration in its dependency group.
+When a package.json names a package in more than one of `dependencies`,
+`optionalDependencies` and `devDependencies`, only the declaration the
+package manager uses resolved to anything, and it must be the one the
+current manifest uses and the one the lock recorded: a shadowed declaration,
+or one the lock recorded in another group, is unknown. A lock format that does
+not record which project declared each range cannot prove an edge at all, so
+npm `lockfileVersion` 1 and yarn classic locks leave every installed version
+they govern unknown. Yarn berry proves the edge from the workspace's own
+entry, which records the range that took effect but not its group, so berry
+cannot see a declaration moved between groups with the same range; berry
+resolves a descriptor without regard to its group, so the move does not
+change the release.
 
 Project JSON reports unknown resolution with `installed_unknown_kind` for
 programs and `installed_unknown_reason` for people. The kind is one of

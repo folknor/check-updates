@@ -76,21 +76,8 @@ the exit status from them, and render "Dependencies updated:" from them.
 
 Reported by: version-model, write-back, orchestration.
 
-## STR-007 - Replace `DependencyCheck` with an outcome enum
-
-Twelve public fields, most combinations meaningless. The states are: lookup failed, current, behind, and baseline unknown.
-
-- `latest` holds a placeholder on failure (installed, else declared, else `0.0.0`) that every reader must guard against.
-- `has_update()` is true for an unknown baseline, and for every row after `retarget_forced`.
-- The failure reason is in a separate `errors` list joined by name. ccu constructs a `FetchError` ("no answer from crates.io")
-  in the resolve loop and discards it.
-- "The registry never answered" also covers a 404 and `NoStableVersions`.
-- Unchecked dependencies are missing from `checks`, though `emit_json_project` in ccu says it carries every one.
-- More than twenty test sites write the struct literally, in states the resolver cannot produce.
-
-**Move:** one outcome per declaration, carrying the comparison, the typed lookup failure or the not-checked reason.
-
-Reported by: version-model, registries, orchestration.
+**Possibly mostly done:** the implementer of the single write decision reports that a `writes` array in the JSON report
+and a non-zero exit on a missed write landed earlier. Verify against HEAD and cut this entry to what remains.
 
 ## STR-009 - Types for ncu's importer, section and package manager
 
@@ -105,7 +92,7 @@ Reported by: installed, manifests, orchestration.
 
 ## STR-017 - Collect diagnostics; stop printing from library code
 
-`warn_unparsed` in the registry clients and pcu's lock-file and detector modules print with `eprintln!`, often over a progress bar. They say that a version
+`warn_unparsed` and other `eprintln!` calls in pcu's lock-file and detector modules print with `eprintln!`, often over a progress bar. They say that a version
 or manifest was skipped, or which lock file was used, and never reach JSON. pcu's `DiscoveryOutcome::errors` is `Vec<String>`. Any `anyhow` error gives empty
 stdout under `--json`. Every tool exits 0 whether all was current, nothing was reachable, or a requested write missed.
 
@@ -192,8 +179,8 @@ Reported by: version-model, manifests, write-back, global, orchestration.
 
 ## STR-032 - Make the flow testable offline
 
-- The registry clients have URL seams (`with_base_url`, `with_index_url`) and stubbed unit tests, but no `main.rs` passes an override, so subprocess tests cannot
-  point a CLI at a stub. CLI `-u` and flag combinations have no subprocess coverage.
+- The registry clients have URL seams (`with_base_url`, `with_index_url`) and stubbed unit tests, but no `main.rs` passes an override. ccu's subprocess
+  tests reach a sparse stub through Cargo config; crates.io, PyPI and npm lookups cannot be pointed at one. CLI `-u` and flag combinations have no subprocess coverage.
 - Tests in `pcu/src/global.rs` depend on the host's Python, and the path test in `ccu/src/global.rs` assumes a git checkout.
 
 Reported by: installed, manifests, registries, global, orchestration.

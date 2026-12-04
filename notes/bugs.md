@@ -56,47 +56,53 @@ Every test uses an absolute temporary directory. The hunters want a `ProjectRoot
 
 Reported by: installed, manifests, registries.
 
-## BUG-150 - ncu reads yarn and bun workspace patterns by neither tool's rules
+## BUG-175 - ncu's ownership search is one generic walk, not each manager's root lookup
 
-Next to a `yarn.lock` or bun lock, ncu takes `workspaces` patterns literally: no brace
-expansion and no `!` exclusions. **[external]** Yarn Berry passes the list to fast-glob
-(braces, order-independent negatives); Yarn Classic uses micromatch for root lookup and globs
-each pattern for discovery; bun documents braces and negatives with an exception for an
-explicitly listed directory. `yarn.lock` alone does not tell Berry from Classic. With no lock,
-npm's rules apply even when `packageManager` names yarn or bun, while registry selection
-honours `packageManager`.
+The governor walks every ancestor and stops at the first claiming one with lock evidence.
+**[external]** The managers differ: Yarn Classic's `findWorkspaceRoot` stops at the first
+ancestor that declares workspaces at all and treats a rejection there as "no root"; Yarn
+Berry finds its project at the nearest `yarn.lock` and discovers workspaces recursively
+(a member's own `workspaces` adds children), which ncu's one-level root discovery misses;
+pnpm walks up from the real cwd to the nearest `pnpm-workspace.yaml`, so a nested pnpm
+root claimed by an outer workspace governs itself, while ncu never asks the project itself
+before accepting an outer claim. A Berry target reached only through an alias the root
+globbed is rejected by Berry as outside the project but treated by ncu as standalone.
 
-Reported by: manifests (detector split review).
+Reported by: manifests (detector manager-rules review).
 
-## BUG-151 - ncu's governor stops at a claiming ancestor whose lock is present but ineligible
+## BUG-176 - ncu combines pnpm lock settings without their precedence
 
-The ownership search returns the nearest claiming ancestor holding any lock file. With
-`package-lock=false` there, lock selection then ignores that file and can fall back to the
-declared floor, even when a farther claiming ancestor has an eligible lock. Conversely, a pnpm
-root with `sharedWorkspaceLockfile: false` has no root lock while the member holds the
-applicable one. Lock presence and lock eligibility should be decided together.
+`lockfile`, `sharedWorkspaceLockfile` and `lockfile-dir` from `pnpm-workspace.yaml` and
+`.npmrc` are combined so that `false` wins wherever it is set. **[external]** pnpm 10 gives
+one source precedence and falls back from an unset `lockfile` to `package-lock`; neither is
+modelled, so an explicit `true` in the winning source can still read as locking off.
 
-Reported by: manifests (detector split review).
+Reported by: manifests (detector manager-rules review).
 
-## BUG-152 - ncu reads `.npmrc` values two ways
+## BUG-177 - Rows whose membership is unknown lose every registry selector
 
-Registry selectors cut a value at an inline `#` or `;`; the lock-selection flags
-(`package-lock`, `lockfile`, `shared-workspace-lockfile`, `lockfile-dir`) compare the whole
-value, so `package-lock=false # off` is not false. **[external]** Which grammar npm's `ini`
-reader applies, and whether quoted values may hold those characters, decides the fix.
+A manifest whose workspace membership is unknown (an unsupported pattern, a Yarn Classic `!`
+pattern, managers that disagree) gets `RegistryConfig::uncertain()`, so every dependency's
+registry is ambiguous and no release is checked, even when the selectors that could apply
+agree. Likewise a lock file conflicting with `packageManager` reads every manager's selectors
+with a private one winning, rather than reconciling the two candidates per selector as
+manifests found under several paths do.
 
-Reported by: manifests (detector split review).
+Reported by: manifests (detector manager-rules review).
 
-## BUG-153 - ncu importer keys through symlinks
+## BUG-178 - ncu does not model some managers' workspace and lock layouts
 
-`importer_key` compares the canonical forms of `lock_dir.join(relative)` and the manifest
-directory, but both are built from the same lexical path, so the check only catches `..`
-components. `root/link/core` with `link` pointing outside the root yields `link/core`. When
-a symlinked alias and its target both match workspace patterns, root discovery keeps the first
-spelling in pattern order, which decides the importer key, while a run inside the target uses
-the target's. A shared policy for symlinked members is needed for both entry points.
+- **[external]** bun can write `bun.lock` and `yarn.lock` in one install
+  (`install.lockfile.print = "yarn"`); ncu reads the pair as two competing managers.
+- **[external]** bun and Yarn Classic skip a matched `package.json` without `name` (Classic
+  also without `version`); ncu checks it as a member.
+- pnpm importers outside the lock directory (`../shared`) have no key, since `importer_key`
+  refuses `..`.
+- Discovery prunes every dot directory and `bower_components`/`jspm_packages` for all
+  managers; Berry's fast-glob selects a literal `packages/.internal` and ignores only
+  `node_modules`, `.git` and `.yarn`.
 
-Reported by: manifests (detector split review).
+Reported by: manifests (detector manager-rules review).
 
 # Establishing installed versions
 
@@ -126,6 +132,10 @@ Reported by: installed, version-model, manifests, orchestration.
 
 `find_and_parse(...)?` fails the whole run. ccu and ncu report every installed version as unknown
 and continue.
+
+Possibly stale: project mode in `pcu/src/main.rs` now reads each lock with `LockfileParser::read` and maps a
+failure to an `UnreadableLock` unknown for that lock's declarations, continuing the run; `find_and_parse` has only
+test callers. Confirm and close, or narrow to whatever path still aborts.
 
 Reported by: installed, orchestration.
 
@@ -159,53 +169,51 @@ pcu compares it with PyPI. Fixing it needs an explicit installer context whose e
 
 Reported by: installed, manifests, registries.
 
-## BUG-122 - A uv workspace member's source ignores the root's sources and indexes
+## BUG-160 - A project `uv.toml` index setting does not stop an unlocked PyPI comparison
 
-pcu now governs a member with the workspace root's lock, but the pyproject parser classifies the member's
-declarations from the member's own file alone. A root `tool.uv.sources` entry (members inherit it unless they
-shadow the name) or a root `[[tool.uv.index]]` can route a member's plain `foo` to Git or a private index. With
-a root lock whose record carries a usable source, the name-keyed lock exception catches it (with the
-over-reach described under the lock-evidence entry); without one, the declaration is marked `redirected` at
-most and is still compared with PyPI.
+`check_unlocked_redirection` reads the project's `pyproject.toml` and `uv.toml` for `sources`,
+`override-dependencies` and `constraint-dependencies` only. The pyproject parser marks declarations ambiguous
+when `[[tool.uv.index]]` or the pip-style index keys are set in `pyproject.toml`, but nothing reads `index`,
+`index-url`, `extra-index-url`, `find-links` or `no-index` from a project-local `uv.toml`. An unlocked uv project
+whose `uv.toml` points at a private index keeps its declared floors and is compared with PyPI. This is project
+configuration, not the ambient settings deliberately left unread.
 
-Reported by: BUG-042 work.
+Reported by: BUG-042 scout (accountant).
 
 ## BUG-054 - ncu cannot see registry choices made outside the project
 
-Project `.npmrc`, yarn, bun and pnpm selectors now gate npm lookups, and unverified tarballs are not public
-proof. User-level settings (`~/.npmrc`, environment), historical install flags, and pnpm's package records are
-still unseen: the pnpm reader judges the importer's version locator alone and never joins it to the
-`packages` entry whose `resolution` (tarball, registry, integrity) says where that release came from. Global
-installs with no recorded origin still go to npmjs.org.
+Project `.npmrc`, yarn, bun and pnpm selectors gate npm lookups, unverified tarballs are not public proof, and
+pnpm package records are joined for their tarball, registry and source resolution. User-level settings
+(`~/.npmrc`, environment) and historical install flags are still unseen (the selector reads are in
+`ncu/src/detector/registry.rs`), so a lock entry carrying only an integrity hash - pnpm, yarn berry, a bun
+tuple with an empty URL - is taken as the registry the project's own selectors name. Global installs with no
+recorded origin still go to npmjs.org.
 
 Reported by: installed, manifests, registries.
 
-## BUG-140 - ncu accepts a lock edge recorded in another dependency group
+## BUG-180 - yarn berry's built-in compat patches are read through the plain descriptor
 
-npm v2/v3 and bun `DeclaredEdges::check` search `dependencies`, `devDependencies` and `optionalDependencies` for a
-matching key and range, and pnpm flattens its importer groups. A lock that records `foo` only under
-`devDependencies` answers a manifest that has since moved `foo`, same range, to `dependencies`. The package managers
-apply a precedence between the groups; ncu should prove the edge in the group the declaration is in, or in the group
-that group's precedence makes effective.
+Berry's compat plugin rewrites every `typescript`, `fsevents` and `resolve` descriptor to a
+`patch:...#optional!builtin<compat/...>` descriptor, and the lock keeps both that entry and the plain
+`<name>@npm:<range>` one. ncu looks up the plain descriptor and reports its release. A plain descriptor whose
+resolution was changed (for example `yarn set resolution`) while the persisted patch locator still wraps the
+older release reports a version that is not installed. Deciding it needs a policy: either read the base
+release from the effective patch locator, after checking that the built-in patch is its only patch, as a
+named exception to "a patched copy is not a release", or leave these packages unknown under berry. Either way
+the reader must build the exact descriptor the hook emits for that range, not scan the lock for patch
+entries, which may belong to another workspace.
 
-Reported by: CON-016 work.
+Reported by: BUG-142 spar.
 
-## BUG-141 - npm v1 locks cannot prove the root declaration is unchanged
+## BUG-181 - yarn berry lock reader is a line scanner, not a SYML parser
 
-`lockfileVersion: 1` has no root record of declared specifiers, so the reader cannot tell a lock made for `foo: ^1`
-from one made for today's `foo: ^2`. It answers with the recorded copy either way. At least a recorded version
-outside the declared range should be stale; with overlapping ranges even that proves nothing.
+`YarnLock::parse` reads entries by indentation, takes quoted values without decoding escapes, and splits
+combined keys only on `", "`. Yarn writes keys over 1,024 characters in the explicit `? <key>` form with the
+`:` on the next line, and its reader accepts other spacing around the comma. A missed package key gives
+`unreadable_entry`, a missed workspace key `consumer_missing`, and an undecoded range `stale`. None of these
+returns a wrong version, but each loses an answer the lock holds.
 
-Reported by: CON-016 work.
-
-## BUG-142 - yarn descriptor matches prove less than the other formats' edges
-
-Yarn records no importer edges. A berry `<name>@workspace:<path>` entry proves only that the workspace exists, and a
-descriptor match proves some importer asked for that range, not that this one did. Two members declaring the same
-range share one entry legitimately, but a stale member whose range happens to match another member's is answered
-too.
-
-Reported by: CON-016 work.
+Reported by: BUG-142 spar.
 
 ## BUG-066 - `errors` order changes between runs
 
@@ -224,22 +232,26 @@ in-major and label it MAJOR. `Version::same_major` and `same_minor` have no call
 
 Reported by: version-model, global, orchestration.
 
-## BUG-145 - Build metadata swallows the rest of a requirement
+## BUG-190 - A declaration operand is not validated in its own syntax before a write
 
-`Version::from_str` takes everything after the first `+` as local or build metadata without validating it. A compound
-npm range with a `+` in its first operand collapses into one bound: `>=1.2.3+build <2.0.0` parses as a bare floor whose
-metadata is `build <2.0.0`, so a rewrite can drop the ceiling. `1.2.3+build || *` parses as a wildcard with prefix
-`1.2.3+build || `. npm resolves the original to `*`; core reports and plans against something else.
+`Version::from_str` and `VersionSpec::parse` accept one union of the Python and SemVer grammars, and a rewrite only
+checks the target it emits, never the operand it replaces. So an operand invalid in the declaration's ecosystem becomes a
+writable spec and is silently discarded: npm `>=1.2.3-alpha..` (both node-semver modes reject it) parses as a `Minimum`
+and can be rewritten to `>=1.3.0`; Python `==1.0+foo__bar` or `==1.0+_` (invalid PEP 440 local labels, admitted by the
+shared metadata grammar) becomes a writable pin. The reverse direction too: a registry release spelled `1.1+_` survives
+the shared release parse and can be written as a Python pin target. pcu's lock reader (`pep440_operand` in
+pcu/src/parsers/lockfiles.rs) already has the stricter Python operand check; the declaration parser does not use it.
+Belongs with the per-ecosystem requirement types in STR-002.
 
-Reported by: BUG-077 work.
+Reported by: BUG-145 work.
 
-## BUG-146 - ncu accepts the comma range form npm rejects
+## BUG-191 - An overlong numeric local segment sorts as a string
 
-ncu's classifier admits `>=1.2.3, <2.0.0`. npm's range grammar has no comma, so npm rejects the declaration, but core
-parses it as a `Range` and `--json` reports it as the valid `>=1.2.3 <2.0.0`. It should be an unchecked invalid
-declaration.
+`compare_local` in core/src/version.rs compares an all-digit local identifier numerically only when it fits `u64`; one
+above `u64::MAX` falls back to a string and sorts below every numeric identifier, though PEP 440 orders it as the larger
+number.
 
-Reported by: BUG-077 work.
+Reported by: BUG-145 work.
 
 # Reporting
 
@@ -256,25 +268,6 @@ Owner: a summary computed once in `core`; the claim is reachable only when nothi
 
 Reported by: registries, global, orchestration.
 
-## BUG-073 - ccu and pcu hide rows before core's deduplication sees them
-
-`TableRenderer::render_deduped` keys on name, registry, from-cell, target and blocker so that an unknown installed
-version cannot vanish into a known one. ccu and pcu filter first on name and target.
-
-- ccu: member A unknown and member B locked, same target, print one row. The unknown state can be hidden.
-- pcu: `flask==2.0.0` in one file and `flask==2.3.0` in another print one row.
-
-The doc comment says a caller that still deduplicates is "correct too, just redundant". Delete the pre-filters; ncu has
-none and is right.
-
-Reported by: version-model, orchestration.
-
-## BUG-074 - The `-u` hint appears when `-u` would write nothing
-
-It appears whenever any row did not fail its lookup, including a table of only blocked rows.
-
-Reported by: orchestration.
-
 ## BUG-075 - A missing baseline is blamed on the declaration's syntax
 
 A lock-less `<3.0` targets absolute latest, ignoring the `in_range` beside it, and says "no target could be expressed in
@@ -282,11 +275,13 @@ this declaration's own syntax".
 
 Reported by: version-model.
 
-## BUG-076 - JSON says `updatable: true` for rows with nothing to update
+## BUG-187 - A comment in core's version tests names the removed `will_update`
 
-Up-to-date rows and failed lookups both carry it, so a consumer cannot filter on it.
+A test comment in `core/src/version.rs` still explains a case through `will_update`, which the single write decision
+(`DependencyCheck::selected`) replaced. `WritableSpec::targets` there is now reached only through the resolver's candidate
+building; check whether that is its intended owner.
 
-Reported by: version-model.
+Reported by: the implementer of the single write decision, while staying out of `core/src/version.rs`.
 
 ## BUG-078 - ccu's unknown-version warning omits the registry, and `--json` omits the warning
 
@@ -346,6 +341,23 @@ The ncu and pcu blocks fall back to the installed version, reporting a registry 
 
 Reported by: global.
 
+## BUG-161 - `-m` and `-f` help describes a global-mode filter that no longer exists
+
+`pcu/src/cli.rs` and `ncu/src/cli.rs` say `-m` "in global mode ... hides major updates from the report" and `-f`
+"lifts the -m filter". Global mode retargets instead: `Verdict::registry_with_syntax` in `core/src/global.rs` picks
+the newest candidate in the installed major and reports it, so major updates are not hidden, only replaced.
+
+Reported by: pcu-python scout (accountant).
+
+## BUG-162 - `ncu -g` takes any public-host tarball as a release of the installed package
+
+`Origin::from_resolved` in `ncu/src/global.rs` classifies a global install as public npm from the `resolved` host
+alone. Project mode proves a release only from a `/<name>/-/<file>` tarball path on a public host
+(`check_registry_tarball`). An aliased global install whose tarball belongs to another package is still compared
+with the npm release of its install name.
+
+Reported by: CON-016 scout (accountant).
+
 ## BUG-118 - `pcu -g` treats every uv tool as a PyPI install when `uv tool dir` fails
 
 If `uv tool dir` fails, pcu skips receipt-based source classification without reporting it, so git, path and URL tool
@@ -353,12 +365,27 @@ installs are compared with PyPI.
 
 Reported by: a wave fixer, while surfacing uv stderr.
 
-## BUG-119 - A symlinked `pyproject.toml` or conda manifest can write outside the project
+## BUG-185 - The manifest writer does not re-check the project boundary at write time
 
-Requirements includes are now bounded by the project directory, but a symlinked `pyproject.toml` or `environment.yml`
-discovered at the root still yields writable declarations in a file outside it.
+pcu's parsers refuse write syntax for a manifest whose canonical target is outside the directory it was found in,
+but `replace_file` in `core/src/fs.rs` follows whatever the recorded canonical path is at write time. If that file
+is replaced by a symlink to an outside file between parse and write (even well before the writer starts), and the
+target's bytes match the snapshot, the write lands outside the project. The boundary the parser decided is not
+carried into the write. The parse itself has a narrower window: `ManifestFile::read` in `pcu/src/parsers/mod.rs`
+decides containment on one canonicalization and `ManifestSource::new` in `core/src/manifest.rs` canonicalizes again,
+so a swap between the two records a writable location for the outside file. A `ManifestSource` constructor that takes
+an already-resolved path (or carries write eligibility) closes that half. Separately, an outside-project declaration surfaces only the generic `unlocatable` blocker;
+the row does not say the file lies outside the project.
 
-Reported by: a wave fixer, while bounding requirements includes.
+Reported by: symlinked-manifest containment work.
+
+## BUG-186 - pcu lock discovery follows symlinked directories and files out of the project
+
+`ProjectDetector::locate_below` in `pcu/src/detector.rs` tests `path.is_dir()` and `lock_at` tests `path.is_file()`,
+both of which follow symlinks, so a symlinked directory below the project is searched and a symlinked lock outside
+the project can govern a manifest. Requirements files reached through symlinks are bounded; lock discovery is not.
+
+Reported by: symlinked-manifest containment work.
 
 ## BUG-130 - `ccu -g` progress finishes short when a git check task panics
 
