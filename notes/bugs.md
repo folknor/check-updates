@@ -39,15 +39,12 @@ Reported by: installed, manifests, write-back, orchestration.
 
 # Finding projects and declarations
 
-## BUG-032 - The default project path `.` disables path filters and parent config lookup
+## BUG-032 - The default project path `.` disables ccu's path filters and parent config lookup
 
-All three CLIs default to `"."` and use that relative path as an identity. Globbing yields
-`packages/a/package.json` without the `./`, `strip_prefix(".")` fails, and filters written as
+ccu defaults to `"."` and uses that relative path as an identity. Globbing yields
+`crates/a/Cargo.toml` without the `./`, `strip_prefix(".")` fails, and filters written as
 "not under the root, return false" let everything through. With no path argument:
 
-- ncu `is_excluded` never excludes. With `"workspaces": ["packages/**"]` it accepts every
-  `package.json` under `packages/*/node_modules`, and `-u` rewrites installed packages.
-- ncu `is_negated` never negates, so pnpm `!packages/skip` is ignored.
 - ccu `is_excluded` never excludes a glob-matched member. `members = ["crates/*"]` with
   `exclude = ["crates/old"]` checks and edits `crates/old`.
 - ccu `config_files` walks `Path::new(".").ancestors()`, which never leaves the directory. A
@@ -59,6 +56,48 @@ Every test uses an absolute temporary directory. The hunters want a `ProjectRoot
 
 Reported by: installed, manifests, registries.
 
+## BUG-150 - ncu reads yarn and bun workspace patterns by neither tool's rules
+
+Next to a `yarn.lock` or bun lock, ncu takes `workspaces` patterns literally: no brace
+expansion and no `!` exclusions. **[external]** Yarn Berry passes the list to fast-glob
+(braces, order-independent negatives); Yarn Classic uses micromatch for root lookup and globs
+each pattern for discovery; bun documents braces and negatives with an exception for an
+explicitly listed directory. `yarn.lock` alone does not tell Berry from Classic. With no lock,
+npm's rules apply even when `packageManager` names yarn or bun, while registry selection
+honours `packageManager`.
+
+Reported by: manifests (detector split review).
+
+## BUG-151 - ncu's governor stops at a claiming ancestor whose lock is present but ineligible
+
+The ownership search returns the nearest claiming ancestor holding any lock file. With
+`package-lock=false` there, lock selection then ignores that file and can fall back to the
+declared floor, even when a farther claiming ancestor has an eligible lock. Conversely, a pnpm
+root with `sharedWorkspaceLockfile: false` has no root lock while the member holds the
+applicable one. Lock presence and lock eligibility should be decided together.
+
+Reported by: manifests (detector split review).
+
+## BUG-152 - ncu reads `.npmrc` values two ways
+
+Registry selectors cut a value at an inline `#` or `;`; the lock-selection flags
+(`package-lock`, `lockfile`, `shared-workspace-lockfile`, `lockfile-dir`) compare the whole
+value, so `package-lock=false # off` is not false. **[external]** Which grammar npm's `ini`
+reader applies, and whether quoted values may hold those characters, decides the fix.
+
+Reported by: manifests (detector split review).
+
+## BUG-153 - ncu importer keys through symlinks
+
+`importer_key` compares the canonical forms of `lock_dir.join(relative)` and the manifest
+directory, but both are built from the same lexical path, so the check only catches `..`
+components. `root/link/core` with `link` pointing outside the root yields `link/core`. When
+a symlinked alias and its target both match workspace patterns, root discovery keeps the first
+spelling in pattern order, which decides the importer key, while a run inside the target uses
+the target's. A shared policy for symlinked members is needed for both entry points.
+
+Reported by: manifests (detector split review).
+
 # Establishing installed versions
 
 ## BUG-042 - pcu lock evidence still has gaps
@@ -66,12 +105,20 @@ Reported by: installed, manifests, registries.
 The pooled lock map and its highest-version fallbacks are gone; `lookup_dependency` resolves uv members,
 sections and constraints and reports ambiguity, staleness and unreadable pins as typed unknowns. Remaining:
 
-- Run from inside a uv workspace member, pcu does not find the ancestor workspace lock.
-- Arbitrary multi-clause PEP 440 specifiers need a full evaluator; competing edges stay unknown.
 - The detector can assign one `requirements.lock` to every discovered `requirements*.txt` without proving
-  which file generated it.
-- The source prefilter is name-based, so a non-PyPI uv variant can suppress a public variant of the same name.
-- Marker-aware selection in Poetry and PDM locks is not modelled.
+  which file generated it. A pip-compile or `uv pip compile` header can name candidate inputs, but it is
+  customizable or absent, its paths are relative to an unrecorded working directory, and `-c` inputs differ
+  from positional ones. Blocked on main.rs: the `mixed_manifests_use_their_own_locks_and_managers` test
+  expects a headerless lock to attach, and the first-wins declaration dedup can keep a standalone include's
+  baseline over the root that owns the lock.
+- The source prefilter is name-based, so a non-PyPI uv variant can suppress a public variant of the same name,
+  and a workspace lock can suppress a public dependency of one member because another member locked the same
+  name from a private index. The fix needs main.rs to take source and version from the same selected edge.
+- Poetry and PDM lookups do not establish that the lock covered the declaration's group or markers. A PDM lock
+  of the default group can hold a transitive `foo` whose version satisfies a `dev` declaration the lock never
+  resolved.
+- Standalone multi-clause sets are evaluated only when every clause is plain PEP 440; `===` and Poetry forms
+  stay unsupported, and competing uv fork edges stay ambiguous.
 
 Reported by: installed, version-model, manifests, orchestration.
 
@@ -101,27 +148,64 @@ Reported by: installed, version-model.
 
 # Asking registries
 
-## BUG-053 - pcu cannot see index choices made outside the parsed files
+## BUG-053 - pcu cannot honor a specified installer's index configuration
 
-Project files now gate PyPI lookups (uv sources, Poetry sources, pip index options, lock record sources), but
-pip settings outside the parsed files (`pip.conf`, `PIP_INDEX_URL`) and historical index choices that left no
-trace in metadata are still unseen, so such packages are compared with PyPI.
+Ambient settings (`pip.conf`, user `uv.toml`, `PIP_*`, `UV_*`) are deliberately not read as historical
+provenance: pcu's environment does not identify the installer, and seeding sources from it would skip locks
+that record PyPI. What remains is the next resolution of an unlocked uv project: run under
+`UV_DEFAULT_INDEX` pointing at a private index, `uv lock` can pick a private project sharing a PyPI name, and
+pcu compares it with PyPI. Fixing it needs an explicit installer context whose effective configuration
+(precedence, `UV_NO_CONFIG`, explicit and default indexes) is applied after recorded evidence.
 
 Reported by: installed, manifests, registries.
+
+## BUG-122 - A uv workspace member's source ignores the root's sources and indexes
+
+pcu now governs a member with the workspace root's lock, but the pyproject parser classifies the member's
+declarations from the member's own file alone. A root `tool.uv.sources` entry (members inherit it unless they
+shadow the name) or a root `[[tool.uv.index]]` can route a member's plain `foo` to Git or a private index. With
+a root lock whose record carries a usable source, the name-keyed lock exception catches it (with the
+over-reach described under the lock-evidence entry); without one, the declaration is marked `redirected` at
+most and is still compared with PyPI.
+
+Reported by: BUG-042 work.
 
 ## BUG-054 - ncu cannot see registry choices made outside the project
 
 Project `.npmrc`, yarn, bun and pnpm selectors now gate npm lookups, and unverified tarballs are not public
-proof. User-level settings (`~/.npmrc`, environment), historical install flags, and package-level tarball
-metadata in pnpm and bun locks are still unseen. Global installs with no recorded origin still go to npmjs.org.
+proof. User-level settings (`~/.npmrc`, environment), historical install flags, and pnpm's package records are
+still unseen: the pnpm reader judges the importer's version locator alone and never joins it to the
+`packages` entry whose `resolution` (tarball, registry, integrity) says where that release came from. Global
+installs with no recorded origin still go to npmjs.org.
 
 Reported by: installed, manifests, registries.
 
-## BUG-064 - Alternative Cargo registries are queried one crate at a time with no progress
+## BUG-140 - ncu accepts a lock edge recorded in another dependency group
 
-The sparse client runs after the progress bar is cleared, so a project with many private crates looks frozen.
+npm v2/v3 and bun `DeclaredEdges::check` search `dependencies`, `devDependencies` and `optionalDependencies` for a
+matching key and range, and pnpm flattens its importer groups. A lock that records `foo` only under
+`devDependencies` answers a manifest that has since moved `foo`, same range, to `dependencies`. The package managers
+apply a precedence between the groups; ncu should prove the edge in the group the declaration is in, or in the group
+that group's precedence makes effective.
 
-Reported by: registries, orchestration.
+Reported by: CON-016 work.
+
+## BUG-141 - npm v1 locks cannot prove the root declaration is unchanged
+
+`lockfileVersion: 1` has no root record of declared specifiers, so the reader cannot tell a lock made for `foo: ^1`
+from one made for today's `foo: ^2`. It answers with the recorded copy either way. At least a recorded version
+outside the declared range should be stale; with overlapping ranges even that proves nothing.
+
+Reported by: CON-016 work.
+
+## BUG-142 - yarn descriptor matches prove less than the other formats' edges
+
+Yarn records no importer edges. A berry `<name>@workspace:<path>` entry proves only that the workspace exists, and a
+descriptor match proves some importer asked for that range, not that this one did. Two members declaring the same
+range share one entry legitimately, but a stale member whose range happens to match another member's is answered
+too.
+
+Reported by: CON-016 work.
 
 ## BUG-066 - `errors` order changes between runs
 
@@ -139,6 +223,23 @@ Only `calculate_severity` includes it. `==1.*` matches `1!1.5`, and `pcu -g -m` 
 in-major and label it MAJOR. `Version::same_major` and `same_minor` have no callers.
 
 Reported by: version-model, global, orchestration.
+
+## BUG-145 - Build metadata swallows the rest of a requirement
+
+`Version::from_str` takes everything after the first `+` as local or build metadata without validating it. A compound
+npm range with a `+` in its first operand collapses into one bound: `>=1.2.3+build <2.0.0` parses as a bare floor whose
+metadata is `build <2.0.0`, so a rewrite can drop the ceiling. `1.2.3+build || *` parses as a wildcard with prefix
+`1.2.3+build || `. npm resolves the original to `*`; core reports and plans against something else.
+
+Reported by: BUG-077 work.
+
+## BUG-146 - ncu accepts the comma range form npm rejects
+
+ncu's classifier admits `>=1.2.3, <2.0.0`. npm's range grammar has no comma, so npm rejects the declaration, but core
+parses it as a `Range` and `--json` reports it as the valid `>=1.2.3 <2.0.0`. It should be an unchecked invalid
+declaration.
+
+Reported by: BUG-077 work.
 
 # Reporting
 
@@ -187,12 +288,6 @@ Up-to-date rows and failed lookups both carry it, so a consumer cannot filter on
 
 Reported by: version-model.
 
-## BUG-077 - ncu's JSON shows constraints npm would reject
-
-`"spec": "==4.18.2"` for a `package.json` that says `4.18.2`; `target_spec` has the same problem.
-
-Reported by: version-model.
-
 ## BUG-078 - ccu's unknown-version warning omits the registry, and `--json` omits the warning
 
 The warning prints only the crate name, though private and public crates of one name are kept apart elsewhere. It is
@@ -219,20 +314,15 @@ The advice always says `pip install -r requirements.txt`, whichever file changed
 
 Reported by: manifests, write-back, orchestration.
 
-## BUG-081 - pcu describes the Python of the current directory, not the project
+## BUG-135 - pcu's Python header does not follow uv's project environment
 
-`detect_python_version` takes no arguments and looks for `.venv` relative to the working directory. `pcu /some/project`
-prints the wrong interpreter above that project's table, and `pcu -g` heads a global report with a project virtualenv's
-Python.
+The header describes `<project>/.venv` if it exists, else the shell's `VIRTUAL_ENV`, else the first Python on PATH, and
+labels each as found rather than as the project's. uv syncs a workspace member into the workspace root's `.venv`, and
+`UV_PROJECT_ENVIRONMENT` (relative paths resolved against the workspace root) moves it anywhere, so a member with a stale
+`.venv` of its own is described from that stale environment, and an override is ignored. The pcu detector already finds
+the uv workspace root for lock files; the header could take its environment from the same discovery.
 
-Reported by: global, orchestration.
-
-## BUG-082 - pcu project mode waits for `uv python list` before querying PyPI
-
-`get_python_info` runs synchronously under a comment saying the two run in parallel. Under `--json` its result is
-discarded.
-
-Reported by: global, orchestration.
+Reported by: an implementer, while giving the header its context.
 
 # Global mode
 
@@ -249,18 +339,6 @@ Reported by: global.
 ccu and ncu emit `latest_version: null`. pcu's rows also lack `severity`.
 
 Reported by: version-model, registries, global, orchestration.
-
-## BUG-099 - `pcu -g` hides uv Python updates when no packages are installed
-
-The human path returns early; the JSON path on the same branch includes them.
-
-Reported by: global, orchestration.
-
-## BUG-105 - pcu's Python release check ignores `--pre-release` **[external]**
-
-The toolchain code never receives the flag, so the header can advertise an alpha of the next Python if uv lists one.
-
-Reported by: global.
 
 ## BUG-107 - `-g -m` invents an answer when the installed major has no releases
 
@@ -281,4 +359,12 @@ Requirements includes are now bounded by the project directory, but a symlinked 
 discovered at the root still yields writable declarations in a file outside it.
 
 Reported by: a wave fixer, while bounding requirements includes.
+
+## BUG-130 - `ccu -g` progress finishes short when a git check task panics
+
+`check_git_updates_with_failures` in `ccu/src/global.rs` reports progress from inside each worker. A worker that panics
+before reporting still yields a `TaskFailed` verdict when joined, but never advances the bar. The crates.io and sparse
+clients count outcomes in their collectors instead, so their bars always finish exactly.
+
+Reported by: the sparse-registry progress fix.
 

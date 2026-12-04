@@ -86,37 +86,6 @@ twice; `get_sync_command` is called only by its test.
 
 Reported by: installed, manifests, write-back, global, orchestration.
 
-## CON-012 - Is this directory an ncu workspace member?
-
-`manifests()` expands patterns from the root; `claims()` matches a path from the member's side. An invalid pattern is a
-diagnostic in one and silently "not claimed" in the other, so a member run from its own directory becomes its own root.
-Exclusions also disagree when the project path is relative.
-
-**Owner:** one membership predicate. Root expansion walks candidate directories and asks it. Patterns compile once, with a
-matcher that supports braces.
-
-Reported by: manifests.
-
-## CON-016 - Is this lock entry a registry release of the package being checked? (ncu)
-
-Decided in `PnpmLock::lookup`, `NpmLock::classify_entry`, `NpmLock::lookup_legacy`, `BunLock::classify_descriptor` and both halves of
-`YarnLock::lookup`, each with its own order of source, tarball, alias and version checks.
-
-**Owner:** each format reads its record into one small origin value (registry name and version, other source, bundled), and one function
-compares that with the declaration.
-
-Reported by: installed.
-
-## CON-017 - What does this npm specifier mean, and where does its alias split?
-
-`classify_specifier` decides whether it addresses the registry; `explain_unchecked` classifies the rejected text again with its own idea of
-a dist-tag; the updater's `replace_spec` and the lock reader's `split_name` split the alias again. Three split at the last `@`, one at the
-first after the scope. The splits agree for every name the parser accepts; the trimming does not.
-
-**Owner:** one total function returning a parsed `Specifier`, carried on the declaration.
-
-Reported by: installed, manifests, write-back.
-
 ## CON-018 - Where does a Python requirement's name end, and where does a comment start?
 
 `pep508::parse` is the grammar, but `name_anchor_end` and `replace_spec_after_name` in pcu's updater are a second splitter. It rejects
@@ -142,9 +111,10 @@ Reported by: installed, manifests, write-back.
 ## CON-020 - Are two versions in the same release series?
 
 Answered separately in the `Caret`, `Tilde`, `Compatible` and `Wildcard` arms, `calculate_in_range`, the `-g -m` filters in ncu's and pcu's
-`main.rs`, `uv_python.rs` and `python.rs` (as strings). Only `calculate_severity` includes the epoch.
+`main.rs`, pcu's `PythonSeries` (Python toolchain checks) and pcu's `python_series_key` (pip `--user` directories, as strings). Only
+`calculate_severity` includes the epoch.
 
-**Owner:** core, with the global cap as an enum and the candidate filter using `calculate_severity`; a `PythonSeries` type in pcu.
+**Owner:** core, with the global cap as an enum and the candidate filter using `calculate_severity`; pcu's `PythonSeries` for the pip `--user` directories too.
 
 Reported by: version-model, global, orchestration.
 
@@ -160,8 +130,8 @@ Reported by: version-model.
 | Site | Not installed | Installed but failing |
 |---|---|---|
 | pcu `SourceOutcome` | silent | reported |
-| pcu `UvPythonError`, as used by global mode | reported as an error | reported |
-| pcu `python.rs` header | "latest unknown" | "latest unknown" |
+| pcu `check_installed_pythons` (global uv Python table) | silent | reported |
+| pcu Python header | "latest unknown" | "latest unknown" |
 | ncu `discover_npm_packages` | silent | silent |
 | ccu `discover` | silent | aborts the run |
 

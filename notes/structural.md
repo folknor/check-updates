@@ -56,11 +56,13 @@ Reported by: version-model, manifests, registries, write-back.
 ## STR-003 - Keep the requirement text the user wrote
 
 `Dependency` has the parsed spec but not its source text, so each tool recovers it. ccu wraps it in `Declaration`.
-pcu re-renders it. ncu rereads and reparses every `package.json` in `main.rs`, falling back to `""` on failure; `""` is
-also a legal specifier, and the lock lookup then says the lock file is stale.
+pcu re-renders it. ncu's parser stores the specifier in `original_line`, a field whose meaning differs per tool (pcu
+puts a whole requirements line there), and an unset one reads as the legal empty specifier.
 
 **Move:** the requirement owns its raw text. ccu's `Declaration.requirement` is the model. ncu's `Request`, five sibling
-`&str` fields, becomes a declaration plus an importer.
+`&str` fields, becomes a declaration plus an importer. JSON `dependency.spec` then reports that decoded selector text;
+until then it is `VersionSpec::render` of the parsed model, which collapses equivalent spellings and echoes a misparse
+as what it was read as.
 
 Reported by: installed, version-model, manifests, orchestration.
 
@@ -101,16 +103,6 @@ Reported by: version-model, registries, orchestration.
 
 Reported by: installed, manifests, orchestration.
 
-## STR-016 - Make Python release data one value, and `PythonInfo` one answer
-
-`latest`, `latest_overall` and `latest_unknown_reason` only make sense together. `fetch_latest_python_versions` returns a swappable
-`(Option<Version>, Option<Version>)` and flattens `UvPythonError` to a string. The `major.minor` series is formatted by hand in five places.
-
-**Move:** a `PythonReleases` value that cannot exist without a baseline, an ordered `PythonSeries`, and an answer that is not asked, unknown with a reason,
-or known.
-
-Reported by: global.
-
 ## STR-017 - Collect diagnostics; stop printing from library code
 
 `warn_unparsed` in the registry clients and pcu's lock-file and detector modules print with `eprintln!`, often over a progress bar. They say that a version
@@ -150,28 +142,14 @@ Each report also gives an order of work. Most start with declaration identity or
 
 Reported by: every scope except global, whose splits are separate entries below.
 
-## STR-020 - Give "what is installed" a module in each tool
+## STR-020 - Give "what is installed" a module in ccu and pcu
 
-The question is split between a detector, a parser and `main.rs`, and the policy half in ccu and ncu has no tests. `ncu/src/parsers/lockfiles.rs` holds four formats, a package
-manager table and a JSONC stripper.
+ncu has one: `ncu/src/installed/` with a file per lock format, one judgment of lock records, and `Locks::installed` as the single entry point `main.rs` calls. In ccu
+and pcu the question is still split between a detector, a parser and `main.rs`, and ccu's policy half has no tests.
 
-**Move:** detectors say which manifests exist and what governs each; `installed` says what a declaration resolved to; `main.rs` calls one function. Split the ncu file by format.
+**Move:** as in ncu - detectors say which manifests exist and what governs each; `installed` says what a declaration resolved to; `main.rs` calls one function.
 
 Reported by: installed.
-
-## STR-021 - Split ncu's detector
-
-`ncu/src/detector.rs` does membership, ownership, lock selection, three configuration readers, override detection and `importer_key`, which is lock-file addressing. `governor` walks to
-the filesystem root for every member, parsing each ancestor's manifest again. A per-run cache of what each directory declares removes that and guarantees one answer per directory.
-
-Reported by: manifests.
-
-## STR-022 - Split ccu's `registry.rs`
-
-It does Cargo config discovery (including `[patch]`, which concerns installed versions), registry identity, index parsing and HTTP. It also imports its failure types from the crates.io
-client, and `cargo_lock.rs` depends on it for `RegistryId`.
-
-Reported by: registries.
 
 ## STR-023 - Investigate dropping the crates.io API
 
@@ -203,17 +181,10 @@ It reads Cargo's install record, talks to GitHub, drives git in checkouts and wr
 
 Reported by: global.
 
-## STR-029 - Divide pcu's Python code by subject
-
-`python.rs` imports release data from `uv_python.rs`, which imports `UpgradeCommand` from `global.rs`. Suggested: `python/releases.rs`, `python/interpreter.rs` and `python/installed.rs`. "The current
-Python" should take its context, a project path or global. **[external]** Newer uv may offer JSON output for `uv python list`, replacing the column guessing.
-
-Reported by: global.
-
 ## STR-030 - Turn stateless structs and unused traits into functions
 
-`DependencyResolver`, the three `FileUpdater`s, the three `GlobalPackageDiscovery`s and `UvPythonDiscovery` hold no state. `DependencyParser` is defined identically in ccu and pcu and never used
-polymorphically; a file no parser accepts is silently ignored. `discover_and_check` is `async` with nothing to await. `show_colors` is `true` at every production call.
+`DependencyResolver`, the three `FileUpdater`s and the three `GlobalPackageDiscovery`s hold no state. `DependencyParser` is defined identically in ccu and pcu and never used
+polymorphically; a file no parser accepts is silently ignored. `show_colors` is `true` at every production call.
 
 Reported by: version-model, manifests, write-back, global, orchestration.
 
@@ -223,7 +194,7 @@ Reported by: version-model, manifests, write-back, global, orchestration.
 
 - The registry clients have URL seams (`with_base_url`, `with_index_url`) and stubbed unit tests, but no `main.rs` passes an override, so subprocess tests cannot
   point a CLI at a stub. CLI `-u` and flag combinations have no subprocess coverage.
-- Tests in `pcu/src/global.rs` and `pcu/src/python.rs` depend on the host's Python, and the path test in `ccu/src/global.rs` assumes a git checkout.
+- Tests in `pcu/src/global.rs` depend on the host's Python, and the path test in `ccu/src/global.rs` assumes a git checkout.
 
 Reported by: installed, manifests, registries, global, orchestration.
 
