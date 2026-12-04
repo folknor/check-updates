@@ -58,6 +58,9 @@ pub fn parse(raw: &str) -> Specifier<'_> {
                 range: selector,
             };
         }
+        if is_comma_range(selector) {
+            return unchecked(UncheckedClass::InvalidDeclaration, COMMA_RANGE);
+        }
         // `npm:react@next` is a valid alias to a dist-tag, not a typo.
         if is_tag_candidate(selector.trim()) {
             return unchecked(
@@ -73,6 +76,9 @@ pub fn parse(raw: &str) -> Specifier<'_> {
             alias: None,
             range: s,
         };
+    }
+    if is_comma_range(s) {
+        return unchecked(UncheckedClass::InvalidDeclaration, COMMA_RANGE);
     }
 
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| s.starts_with(p));
@@ -186,6 +192,25 @@ fn is_registry_range(range: &str) -> bool {
         });
         return BARE_RANGE.is_match(range);
     }
+    is_range_shaped(range, false)
+}
+
+/// Comparators separated by commas, which npm range syntax does not have.
+/// Strict node-semver rejects the range; loose parsing, which npm uses to
+/// install, keeps or drops comparators depending on where the comma sits
+/// (`>=1.2.3, <2.0.0` installs as `<2.0.0`). Reading it as both bounds would
+/// report, and rewrite, a range npm does not apply.
+fn is_comma_range(range: &str) -> bool {
+    let range = range.trim();
+    range.contains(',') && is_range_shaped(range, true)
+}
+
+const COMMA_RANGE: &str =
+    "commas are outside strict npm range syntax; loose parsing can discard comparators";
+
+/// Compound range text: at least one digit and only range characters. A
+/// comma counts only when `comma` is set.
+fn is_range_shaped(range: &str, comma: bool) -> bool {
     if !range.chars().any(|c| c.is_ascii_digit()) {
         return false;
     }
@@ -193,8 +218,9 @@ fn is_registry_range(range: &str) -> bool {
         c.is_ascii_alphanumeric()
             || matches!(
                 c,
-                '.' | '-' | '+' | '^' | '~' | '<' | '>' | '=' | '*' | '|' | ',' | ' '
+                '.' | '-' | '+' | '^' | '~' | '<' | '>' | '=' | '*' | '|' | ' '
             )
+            || (comma && c == ',')
     })
 }
 
@@ -280,6 +306,22 @@ mod tests {
                     range: spec
                 }
             );
+        }
+    }
+
+    #[test]
+    fn comma_ranges_are_invalid_declarations() {
+        for spec in [
+            ">=1.2.3, <2.0.0",
+            ">=1.2.3,<2.0.0",
+            ">=1.2.3 , <2.0.0",
+            "npm:foo@>=1.2.3, <2.0.0",
+        ] {
+            let Specifier::Unchecked { class, reason } = parse(spec) else {
+                panic!("{spec} reached the registry");
+            };
+            assert_eq!(class, UncheckedClass::InvalidDeclaration, "{spec}");
+            assert_eq!(reason, COMMA_RANGE, "{spec}");
         }
     }
 

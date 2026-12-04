@@ -94,9 +94,17 @@ impl FromStr for Version {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
 
-        // Handle local version separator (+)
+        // Split off the local label (Python) or build metadata (SemVer) at
+        // the first `+`, and validate it. Unvalidated, it swallowed the rest of
+        // a requirement: `>=1.2.3+build <2.0.0` read as a bare floor whose
+        // metadata was `build <2.0.0`, so a rewrite replaced the whole text and
+        // dropped the ceiling.
         let (version_part, local) = if let Some(idx) = s.find('+') {
-            (&s[..idx], Some(s[idx + 1..].to_string()))
+            let label = &s[idx + 1..];
+            if !is_metadata_label(label) {
+                return Err(VersionError::InvalidVersion(s.to_string()));
+            }
+            (&s[..idx], Some(label.to_string()))
         } else {
             (s, None)
         };
@@ -148,6 +156,24 @@ impl FromStr for Version {
             original: s.to_string(),
         })
     }
+}
+
+/// Whether `label` (the text after `+`) is a local label or build metadata.
+///
+/// One grammar covers both ecosystems: dot-separated, non-empty identifiers of
+/// ASCII alphanumerics, `-` and `_`. SemVer build metadata is
+/// `[0-9A-Za-z-]+` identifiers joined by `.`; a PEP 440 local label is
+/// alphanumeric runs joined by `.`, `_` or `-`. Every valid spelling of either
+/// passes. The union also admits a few spellings neither ecosystem accepts
+/// (`+_`, `+a__b`); what it exists to reject is whitespace, operators and a
+/// second `+`, so a requirement's next clause can never become metadata.
+fn is_metadata_label(label: &str) -> bool {
+    label.split('.').all(|identifier| {
+        !identifier.is_empty()
+            && identifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 /// Split a leading `N!` epoch off a version string.
@@ -588,6 +614,12 @@ fn parse_wildcard(s: &str) -> Option<VersionSpec> {
         return None;
     }
     let base = Version::from_str(prefix).ok()?;
+    // A prefix match never carries metadata: PEP 440 forbids a local label
+    // in `==X.*`, and Cargo and npm x-ranges put the wildcard in the release.
+    // Accepting one let `1.2+build*` read as the wildcard `1.2.*`.
+    if base.local.is_some() {
+        return None;
+    }
     Some(VersionSpec::Wildcard {
         prefix: prefix.to_string(),
         base,
@@ -1722,6 +1754,36 @@ mod tests {
                 "{s:?} should not parse as a version"
             );
         }
+    }
+
+    #[test]
+    fn metadata_is_validated_and_never_swallows_a_clause() {
+        for s in ["1.2.3+", "1.2.3+a..b", "1.2.3+.a", "1.2.3+a+b", "1.2.3+a b"] {
+            assert!(Version::from_str(s).is_err(), "{s:?} should not parse");
+        }
+        for s in ["1.2.3+-", "1.2.3+foo--bar", "1.2.3+001", "1.0+GPU_01-CUDA"] {
+            assert!(Version::from_str(s).is_ok(), "{s:?} should parse");
+        }
+        // The next clause of a compound requirement is not metadata: these
+        // stay unmodelled rather than becoming a floor or a wildcard.
+        for spec in [
+            ">=1.2.3+build <2.0.0",
+            "1.2.3+build || *",
+            "1.2+build*",
+            "1.2.3+foo.*",
+        ] {
+            assert!(
+                matches!(
+                    VersionSpec::parse(spec),
+                    Ok(VersionSpec::Complex(_)) | Err(_)
+                ),
+                "{spec:?} must not be modelled"
+            );
+        }
+        assert!(matches!(
+            VersionSpec::parse(">=1.2.3+build"),
+            Ok(VersionSpec::Minimum(_))
+        ));
     }
 
     #[test]
