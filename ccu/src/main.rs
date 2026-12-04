@@ -1,13 +1,13 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use colored::Colorize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
+use ccu::cargo_config::CargoConfig;
 use ccu::cli::Args;
-use ccu::cratesio::{CratesIoClient, FetchError};
 use ccu::detector::ProjectDetector;
 use ccu::global::{
     GlobalCheck, GlobalPackageDiscovery, Origin, PATH_INSTALLED_COMMIT_UNKNOWN,
@@ -16,9 +16,9 @@ use ccu::global::{
 use ccu::output::GlobalTableRenderer;
 use ccu::parsers::cargo_toml::ManifestRedirection;
 use ccu::parsers::{CargoLock, CargoTomlParser, Declaration, LockRequest};
-use ccu::registry::{
-    CargoConfig, CargoSource, RegistryCheck, RegistryId, RegistryUnavailable, SparseClient,
-};
+use ccu::registry::{CratesIoClient, RegistryCheck, RegistryUnavailable, SparseClient};
+use ccu::source::{CargoSource, RegistryId};
+use check_updates_core::fetch::{FetchError, FetchErrorKind};
 use check_updates_core::global::{UpgradeCommand, Verdict};
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{
@@ -57,11 +57,8 @@ fn unchecked_registry(declaration: &Declaration, reason: &RegistryUnavailable) -
         | RegistryUnavailable::UnstableIndex => UncheckedClass::AlternateRegistry,
         RegistryUnavailable::Unconfigured(_)
         | RegistryUnavailable::InvalidUrl(_)
-        | RegistryUnavailable::UnreadableConfig(_)
-        | RegistryUnavailable::InvalidConfig(_)
-        | RegistryUnavailable::ConfigInclude(_)
-        | RegistryUnavailable::InvalidSetting(_)
-        | RegistryUnavailable::MissingAnswer(_) => UncheckedClass::AmbiguousRegistry,
+        | RegistryUnavailable::Config(_)
+        | RegistryUnavailable::InvalidSetting(_) => UncheckedClass::AmbiguousRegistry,
     };
     let mut unchecked = Unchecked::new(
         &dep.source_file,
@@ -428,33 +425,19 @@ async fn run_global_mode(args: &Args) -> Result<()> {
 
     let progress_bar = progress_bar((registry_names.len() + git_count) as u64);
 
-    // The bar spans both producers (registry lookups plus git remote checks), so
-    // each reports its own completed count into a shared pair of counters and the
-    // position is their sum. Both callbacks receive an absolute count, not a delta.
-    let registry_done = Arc::new(AtomicUsize::new(0));
+    // The bar spans both producers (registry lookups plus git remote checks).
+    // Each advances it by deltas, so neither can move it backwards. The git
+    // callback reports an absolute count, turned into a delta here.
     let git_done = Arc::new(AtomicUsize::new(0));
-
-    let progress_bar_clone = Arc::new(Mutex::new(progress_bar.clone()));
-    let pb_for_registry = Arc::clone(&progress_bar_clone);
-    let pb_for_git = Arc::clone(&progress_bar_clone);
-    let registry_done_reg = Arc::clone(&registry_done);
-    let git_done_reg = Arc::clone(&git_done);
-    let registry_done_git = Arc::clone(&registry_done);
-    let git_done_git = Arc::clone(&git_done);
+    let registry_bar = progress_bar.clone();
+    let git_bar = progress_bar.clone();
 
     let (path_statuses, cratesio_result, (git_statuses, git_failures)) = tokio::join!(
         check_path_updates(&packages),
-        cratesio_client.get_packages(&registry_names, move |current, _total| {
-            registry_done_reg.store(current, Ordering::Relaxed);
-            let total = current + git_done_reg.load(Ordering::Relaxed);
-            let pb = pb_for_registry.lock().expect("lock poisoned");
-            pb.set_position(total as u64);
-        }),
+        cratesio_client.get_packages(&registry_names, move || registry_bar.inc(1)),
         check_git_updates_with_failures(&packages, move |current| {
-            git_done_git.store(current, Ordering::Relaxed);
-            let total = current + registry_done_git.load(Ordering::Relaxed);
-            let pb = pb_for_git.lock().expect("lock poisoned");
-            pb.set_position(total as u64);
+            let previous = git_done.fetch_max(current, Ordering::Relaxed);
+            git_bar.inc(current.saturating_sub(previous) as u64);
         })
     );
 
@@ -610,45 +593,39 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         })
         .collect();
 
-    let cratesio_client = CratesIoClient::new(args.pre_release);
-
-    let progress_bar = progress_bar(package_names.len() as u64);
-
-    let progress_bar_clone = Arc::new(Mutex::new(progress_bar.clone()));
-
-    let cratesio_result = cratesio_client
-        .get_packages(&package_names, move |current, _total| {
-            let pb = progress_bar_clone.lock().expect("lock poisoned");
-            pb.set_position(current as u64);
-        })
-        .await?;
-
-    let package_infos = cratesio_result.packages;
-    let mut fetch_failures = cratesio_result.failures;
-    progress_bar.finish_and_clear();
-
-    // 3b. Query each resolved alternative registry for its own crates. Answers
-    // are keyed by (registry, crate), never by crate name alone.
-    // Grouped by canonical index identity, so two aliases for one index share
-    // one config fetch and one answer per crate.
-    let sparse = SparseClient::new(args.pre_release);
-    let mut registry_answers = HashMap::new();
-    let mut by_index: HashMap<&RegistryId, HashSet<String>> = HashMap::new();
+    // 3b. Plan each resolved alternative registry's own crates. Answers are
+    // keyed by (registry, crate), never by crate name alone. Grouped by
+    // canonical index identity, so two aliases for one index share one
+    // config fetch and one answer per crate.
+    let mut indexes: HashMap<RegistryId, BTreeSet<String>> = HashMap::new();
     for declaration in &declarations {
         if let Ok(CargoSource::Sparse(id)) = &sources[&declaration.dep.source] {
-            by_index
-                .entry(id)
+            indexes
+                .entry(id.clone())
                 .or_default()
                 .insert(declaration.dep.name.clone());
         }
     }
-    let mut indexes: Vec<_> = by_index.into_iter().collect();
-    indexes.sort_by(|(a, _), (b, _)| a.canonical().cmp(b.canonical()));
-    for (id, crates) in indexes {
-        let mut crates: Vec<_> = crates.into_iter().collect();
-        crates.sort();
-        registry_answers.insert(id, sparse.check_all(id, &crates).await);
-    }
+    let sparse_lookups: usize = indexes.values().map(BTreeSet::len).sum();
+
+    // crates.io and every sparse index are queried at once under one bar
+    // that counts each planned lookup. The steady tick keeps elapsed time
+    // moving while config.json gates hold crate requests back.
+    let progress_bar = progress_bar((package_names.len() + sparse_lookups) as u64);
+    progress_bar.enable_steady_tick(std::time::Duration::from_millis(100));
+    let cratesio_bar = progress_bar.clone();
+    let sparse_bar = progress_bar.clone();
+    let cratesio_client = CratesIoClient::new(args.pre_release);
+    let sparse = SparseClient::new(args.pre_release);
+    let (cratesio_result, registry_answers) = tokio::join!(
+        cratesio_client.get_packages(&package_names, move || cratesio_bar.inc(1)),
+        sparse.check_all(indexes, move |n| sparse_bar.inc(n)),
+    );
+    progress_bar.finish_and_clear();
+    let cratesio_result = cratesio_result?;
+
+    let package_infos = cratesio_result.packages;
+    let mut fetch_failures = cratesio_result.failures;
 
     let public_failures: HashMap<_, _> = fetch_failures
         .iter()
@@ -675,22 +652,23 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                         .unwrap_or_else(|| {
                             FetchError::new(
                                 dependency.name.as_str(),
-                                ccu::cratesio::FetchErrorKind::TaskFailed,
+                                FetchErrorKind::TaskFailed,
                                 "no answer from crates.io",
                             )
                         }),
                 ),
             },
-            CargoSource::Sparse(id) => registry_answers[id]
-                .get(&dependency.name)
+            // Every planned lookup is answered by the client; a gap would be a
+            // lost outcome, reported as a failed lookup rather than a panic.
+            CargoSource::Sparse(id) => registry_answers
+                .get(id)
+                .and_then(|answers| answers.get(&dependency.name))
                 .cloned()
                 .unwrap_or_else(|| {
-                    RegistryCheck::NotChecked(RegistryUnavailable::MissingAnswer(
-                        dependency
-                            .source
-                            .registry_label()
-                            .unwrap_or("index")
-                            .to_string(),
+                    RegistryCheck::Failed(FetchError::new(
+                        dependency.name.as_str(),
+                        FetchErrorKind::TaskFailed,
+                        "no answer from the registry index",
                     ))
                 }),
             _ => RegistryCheck::NotChecked(RegistryUnavailable::Direct),
@@ -913,8 +891,8 @@ mod tests {
         UpdateMode, Verdict, dedupe_declarations, errors_to_json, global_errors_to_json,
         retarget_forced,
     };
-    use ccu::cratesio::FetchErrorKind;
     use ccu::global::GlobalPackage;
+    use check_updates_core::fetch::FetchErrorKind;
     use check_updates_core::{DependencyCheck, Installed, UpdateSeverity, Version, VersionSpec};
     use std::path::PathBuf;
 

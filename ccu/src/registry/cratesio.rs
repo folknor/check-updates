@@ -1,17 +1,16 @@
 use anyhow::Result;
 use check_updates_core::PackageInfo;
 use check_updates_core::fetch::{
-    FetchClient, Registry, Release, Withdrawal, classify_status, classify_transport, package_info,
+    FetchClient, FetchError, FetchErrorKind, Registry, Release, Withdrawal, classify_status,
+    classify_transport, package_info,
 };
 use check_updates_core::types::{PackageId, Source};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
-
-pub use check_updates_core::fetch::{FetchError, FetchErrorKind};
+use tokio::task::JoinSet;
 
 #[derive(Debug, Deserialize)]
 struct CrateVersion {
@@ -148,69 +147,61 @@ impl CratesIoClient {
         package_info(Registry::CratesIo, name, releases, self.include_prerelease)
     }
 
-    /// Fetch multiple packages concurrently
+    /// Fetch multiple packages concurrently. `tick` is called once per
+    /// request as its outcome is recorded, in completion order, including a
+    /// task that panicked. `failures` follow the order of `requests`.
     pub async fn get_packages(
         &self,
         requests: &[PackageId<Source, String>],
-        progress_callback: impl Fn(usize, usize) + Send + Sync + 'static,
+        tick: impl Fn(),
     ) -> Result<GetPackagesResult> {
-        let total = requests.len();
-        let progress_callback = Arc::new(progress_callback);
-
-        // Limit concurrent requests to avoid overwhelming the server
-        // crates.io has rate limits, so be conservative
+        // crates.io publishes a request rate limit, so stay conservative.
         let semaphore = Arc::new(Semaphore::new(Registry::CratesIo.concurrency()));
-        // Completions arrive out of order under the semaphore, so
-        // the spawn index is not a completion count. Count completions.
-        let completed = Arc::new(AtomicUsize::new(0));
 
-        let mut tasks = Vec::new();
-
-        for package in requests {
+        let mut tasks = JoinSet::new();
+        for (position, package) in requests.iter().enumerate() {
             let client = self.clone();
             let package = package.clone();
-            let callback = Arc::clone(&progress_callback);
             let semaphore = Arc::clone(&semaphore);
-            let completed = Arc::clone(&completed);
-
-            let task = tokio::spawn(async move {
-                // Acquire semaphore permit
-                let _permit = semaphore.acquire().await.expect("semaphore closed");
-
+            tasks.spawn(async move {
+                let _permit = semaphore.acquire_owned().await;
                 let result = client
                     .get_package(PackageId {
                         source: package.source,
                         name: &package.name,
                     })
                     .await;
-
-                // Call progress callback
-                callback(completed.fetch_add(1, Ordering::SeqCst) + 1, total);
-
-                (package.name, result)
+                (position, result)
             });
-
-            tasks.push(task);
         }
 
-        // Wait for all tasks to complete. Zipping with the requests keeps the
-        // package name available even when the task itself panicked
-        // (this used to be recorded as the literal "unknown").
+        let mut outcomes: Vec<Option<Result<PackageInfo, FetchError>>> =
+            requests.iter().map(|_| None).collect();
+        while let Some(joined) = tasks.join_next().await {
+            // A panicked task loses its position; it is settled below.
+            if let Ok((position, result)) = joined {
+                outcomes[position] = Some(result);
+                tick();
+            }
+        }
+
         let mut packages = HashMap::new();
         let mut failures: Vec<FetchError> = Vec::new();
-
-        for (package, task) in requests.iter().zip(tasks) {
+        for (package, outcome) in requests.iter().zip(outcomes) {
             let name = &package.name;
-            match task.await {
-                Ok((name, Ok(package_info))) => {
-                    packages.insert(name, package_info);
+            match outcome {
+                Some(Ok(package_info)) => {
+                    packages.insert(name.clone(), package_info);
                 }
-                Ok((_, Err(e))) => failures.push(e),
-                Err(e) => failures.push(FetchError::new(
-                    name.clone(),
-                    FetchErrorKind::TaskFailed,
-                    format!("Task for '{name}' failed: {e}"),
-                )),
+                Some(Err(e)) => failures.push(e),
+                None => {
+                    tick();
+                    failures.push(FetchError::new(
+                        name.clone(),
+                        FetchErrorKind::TaskFailed,
+                        format!("lookup for '{name}' did not complete"),
+                    ));
+                }
             }
         }
 

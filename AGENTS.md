@@ -45,13 +45,14 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 1. `detector.rs` - Finds `Cargo.toml` files (root + workspace members via glob expansion)
 2. `parsers/cargo_toml.rs` - Extracts dependencies with version specs from `Cargo.toml`
 3. `parsers/cargo_lock.rs` - Reads installed versions from `Cargo.lock`
-4. `cratesio.rs` - Queries crates.io API for latest versions
-5. `updater.rs` - Applies version updates back to `Cargo.toml` (preserves formatting via `toml_edit`)
-6. `main.rs` - Orchestrates: detect -> parse -> query -> resolve -> display -> update
+4. `cargo_config.rs` and `source.rs` - Read Cargo config (with includes) and resolve each declaration's registry alias to a source identity
+5. `registry/` - Queries registries for releases: `cratesio.rs` (crates.io API) and `sparse.rs` (alternative sparse indexes, one shared request budget), concurrently under one progress bar
+6. `updater.rs` - Applies version updates back to `Cargo.toml` (preserves formatting via `toml_edit`)
+7. `main.rs` - Orchestrates: detect -> parse -> query -> resolve -> display -> update
 
 **Global mode** (`ccu -g`):
 1. `global.rs` - Parses `~/.cargo/.crates.toml` to discover installed binaries (registry, git, path sources)
-2. For registry crates: queries crates.io for latest versions via `cratesio.rs`
+2. For registry crates: queries crates.io for latest versions via `registry/cratesio.rs` (alternate-registry installs are reported as not checked)
 3. For git installs: queries GitHub compare API to check commits behind
 4. For path installs: runs `git fetch` + `git rev-list` to check upstream, flags dirty working trees
 5. `output.rs` - Renders results grouped by source type, generates upgrade commands

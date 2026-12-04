@@ -13,7 +13,7 @@
 //! unknown rather than disambiguated by requirement matching, which can pick
 //! the edge another table locked.
 
-use crate::registry::CargoSource;
+use crate::source::CargoSource;
 use anyhow::{Context, Result};
 use check_updates_core::Version;
 use check_updates_core::installed::UnknownReason;
@@ -430,14 +430,14 @@ source = "sparse+https://private.test/index/"
         assert_eq!(lock.installed(&request("app", "foo", "1")), locked("1.0.0"));
 
         let private = CargoSource::Sparse(
-            crate::registry::RegistryId::sparse("sparse+https://private.test/index").unwrap(),
+            crate::source::RegistryId::sparse("sparse+https://private.test/index").unwrap(),
         );
         let mut req = request("app", "foo", "5");
         req.expected = &private;
         assert_eq!(lock.installed(&req), locked("5.0.0"));
 
         let other = CargoSource::Sparse(
-            crate::registry::RegistryId::sparse("sparse+https://elsewhere.test/").unwrap(),
+            crate::source::RegistryId::sparse("sparse+https://elsewhere.test/").unwrap(),
         );
         req.expected = &other;
         assert!(lock.installed(&req).is_err());

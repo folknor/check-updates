@@ -1,4 +1,4 @@
-use crate::registry::load_config_tree;
+use crate::cargo_config::load_config_tree;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::env;

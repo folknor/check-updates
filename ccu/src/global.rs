@@ -1,4 +1,4 @@
-use crate::registry::CargoSource;
+use crate::source::CargoSource;
 use anyhow::{Context, Result};
 use check_updates_core::Version;
 use check_updates_core::fetch::{

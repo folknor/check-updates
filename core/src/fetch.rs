@@ -154,10 +154,13 @@ pub enum Registry {
 }
 
 impl Registry {
+    /// Requests in flight at once against this registry. For sparse indexes
+    /// the budget is shared by every index in a run, since several indexes
+    /// can live on one host.
     pub fn concurrency(self) -> usize {
         match self {
             Self::CratesIo => 5,
-            Self::Sparse => 1,
+            Self::Sparse => 4,
             Self::Npm | Self::PyPi => 10,
         }
     }

@@ -73,7 +73,7 @@ impl NpmClient {
     /// release-date column - is built from. Dropping to it would trade a
     /// user-visible feature for bandwidth. Conditional requests need a cache
     /// store this workspace does not have; see
-    /// `ccu/src/cratesio.rs::get_package`.
+    /// `ccu/src/registry/cratesio.rs::get_package`.
     pub async fn get_package(
         &self,
         package: PackageId<Source, &str>,
