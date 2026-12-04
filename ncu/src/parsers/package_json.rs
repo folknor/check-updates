@@ -1,3 +1,4 @@
+use crate::specifier::{self, Specifier};
 use anyhow::{Context, Result};
 use check_updates_core::manifest::{ManifestSource, substring_span};
 pub use check_updates_core::unchecked::UncheckedClass;
@@ -103,25 +104,26 @@ impl PackageJsonParser {
                 continue;
             };
             {
-                // Allow-list, not deny-list: see `classify_specifier`.
-                let Some(specifier) = classify_specifier(version_str) else {
-                    let (class, reason) = explain_unchecked(version_str);
-                    unchecked.push(skip(class, reason));
-                    continue;
+                let (alias, range) = match specifier::parse(version_str) {
+                    Specifier::Registry { alias, range } => (alias, range),
+                    Specifier::Unchecked { class, reason } => {
+                        unchecked.push(skip(class, reason));
+                        continue;
+                    }
                 };
 
-                // A range `classify_specifier` accepted is a valid registry
+                // A range the specifier grammar accepted is a valid registry
                 // range even when core cannot model it (`^17 || ^18`): it stays
                 // a checked row, reported against latest and never rewritten.
-                let version_spec = Self::parse_npm_version(specifier.range)
-                    .unwrap_or_else(|_| VersionSpec::Complex(specifier.range.to_string()));
+                let version_spec = Self::parse_npm_version(range)
+                    .unwrap_or_else(|_| VersionSpec::Complex(range.to_string()));
                 {
                     let found = offsets.and_then(|keys| keys.get(key)).copied();
                     let line_number =
                         found.map(|(key, _)| content[..key].matches('\n').count() + 1);
                     let location = found
                         .and_then(|(_, start)| {
-                            let relative = substring_span(version_str, specifier.range.trim())?;
+                            let relative = substring_span(version_str, range.trim())?;
                             let body_start = start + 1;
                             let body = content.get(start..)?.strip_prefix('"')?;
                             let span = encoded_range(body, version_str, relative)?;
@@ -135,21 +137,22 @@ impl PackageJsonParser {
                             source?.identify(key..value)
                         });
 
-                    let (name, manifest_key) = match specifier.upstream {
+                    let (name, manifest_key) = match alias {
                         Some(upstream) if upstream != key.as_str() => {
                             (upstream.to_string(), Some(key.clone()))
                         }
                         _ => (key.clone(), None),
                     };
-                    let registry =
-                        registries.source_for_declaration(&name, specifier.upstream.is_some());
+                    let registry = registries.source_for_declaration(&name, alias.is_some());
 
                     result.push(Dependency {
                         name,
                         version_spec,
                         source_file: source_file.to_path_buf(),
                         line_number,
-                        original_line: String::new(),
+                        // The specifier exactly as written: the lock readers
+                        // compare it with the range each lock recorded.
+                        original_line: version_str.to_string(),
                         location,
                         manifest_key,
                         source: registry,
@@ -243,202 +246,6 @@ fn encoded_range(raw: &str, decoded: &str, span: Range<usize>) -> Option<Range<u
         };
     }
     (span.end == decoded.len()).then_some(start?..offset)
-}
-
-/// Classify a string specifier `classify_specifier` refused. Total: anything
-/// not recognized lands in "unrecognized specifier" rather than vanishing.
-fn explain_unchecked(spec: &str) -> (UncheckedClass, &'static str) {
-    let s = spec.trim();
-    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| s.starts_with(p));
-
-    if starts(&["workspace:"]) {
-        return (UncheckedClass::LocalSource, "workspace package");
-    }
-    if starts(&["link:", "portal:"]) {
-        return (
-            UncheckedClass::LocalSource,
-            "linked local directory; upstream releases not checked",
-        );
-    }
-    if starts(&["file:", "./", "../", "/", "~/"]) {
-        return (
-            UncheckedClass::LocalSource,
-            "local path or tarball; upstream releases not checked",
-        );
-    }
-    if starts(&["catalog:"]) {
-        return (
-            UncheckedClass::UnsupportedSource,
-            "pnpm catalog; its range lives in pnpm-workspace.yaml and is not checked",
-        );
-    }
-    if starts(&["patch:"]) {
-        return (UncheckedClass::UnsupportedSource, "yarn patch; not checked");
-    }
-    if let Some(alias) = s.strip_prefix("npm:") {
-        // `npm:react@next` is a valid alias to a dist-tag, not a typo.
-        let (name, selector) = split_alias(alias);
-        if is_package_name(name) && is_tag_candidate(selector.trim()) {
-            return (
-                UncheckedClass::UnsupportedSource,
-                "npm: alias to a dist-tag; there is no range to compare",
-            );
-        }
-        return (UncheckedClass::InvalidDeclaration, "malformed npm: alias");
-    }
-    if starts(&[
-        "git:",
-        "git+",
-        "git@",
-        "github:",
-        "gitlab:",
-        "bitbucket:",
-        "http://",
-        "https://",
-    ]) {
-        return (
-            UncheckedClass::UnsupportedSource,
-            "git or URL source; newer commits or tags are not checked",
-        );
-    }
-    if !s.contains(':') && s.contains('/') {
-        return (
-            UncheckedClass::UnsupportedSource,
-            "GitHub shorthand; newer commits or tags are not checked",
-        );
-    }
-    if is_tag_candidate(s) {
-        return (
-            UncheckedClass::UnsupportedSource,
-            "dist-tag; there is no range to compare",
-        );
-    }
-    (UncheckedClass::UnsupportedSource, "unrecognized specifier")
-}
-
-/// A package.json specifier we are prepared to resolve against the npm registry.
-pub struct RegistrySpecifier<'a> {
-    /// Upstream package name, when the specifier names one explicitly
-    /// (`npm:lodash@^4`). `None` means "whatever the table key says".
-    pub upstream: Option<&'a str>,
-    /// The semver range part, with any alias prefix removed.
-    pub range: &'a str,
-}
-
-/// Decide whether a package.json specifier addresses the npm registry, and if
-/// so under which name and range.
-///
-/// This replaced a deny-list (`git`/`file:`/`link:`/`workspace:`/`github:`/
-/// `://`). A deny-list cannot work here, for a structural reason:
-/// `VersionSpec::parse` never fails - anything it does not recognise becomes
-/// `VersionSpec::Complex(text)` - so every specifier the deny-list forgot was
-/// shipped to the registry verbatim as a package name. The list forgot pnpm
-/// `catalog:`, yarn berry `patch:`/`portal:`/`exec:`, bare GitHub shorthand
-/// (`user/repo`), dist-tags (`latest`, `next`), tarball paths and `npm:`
-/// aliases; npm's specifier grammar is open-ended, so it would have kept
-/// forgetting new ones. The allow-list inverts the failure mode: an unknown
-/// specifier is reported as unchecked before any registry query.
-///
-/// Bare selectors that could be dist-tags must match npm's loose range syntax.
-/// Compound ranges still use a character filter so core can report ranges it
-/// cannot model, such as `^17 || ^18`.
-pub fn classify_specifier(version_str: &str) -> Option<RegistrySpecifier<'_>> {
-    let s = version_str.trim();
-
-    if let Some(rest) = s.strip_prefix("npm:") {
-        let (name, range) = split_alias(rest);
-        if !is_package_name(name) || !is_registry_range(range) {
-            return None;
-        }
-        return Some(RegistrySpecifier {
-            upstream: Some(name),
-            range,
-        });
-    }
-
-    if is_registry_range(s) {
-        Some(RegistrySpecifier {
-            upstream: None,
-            range: s,
-        })
-    } else {
-        None
-    }
-}
-
-fn split_alias(alias: &str) -> (&str, &str) {
-    match alias.rsplit_once('@') {
-        Some((name, selector)) if !name.is_empty() => (name, selector),
-        _ => (alias, "*"),
-    }
-}
-
-fn is_package_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 214 {
-        return false;
-    }
-    let body = match name.strip_prefix('@') {
-        // Scoped: exactly one `/`, both halves non-empty.
-        Some(scoped) => match scoped.split_once('/') {
-            Some((scope, pkg)) if !scope.is_empty() && !pkg.is_empty() && !pkg.contains('/') => {
-                return scope.chars().chain(pkg.chars()).all(is_name_char);
-            }
-            _ => return false,
-        },
-        None => name,
-    };
-    body.chars().all(is_name_char)
-}
-
-fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-}
-
-fn is_registry_range(range: &str) -> bool {
-    let range = range.trim();
-    if range.is_empty() {
-        return true;
-    }
-    if is_tag_candidate(range) {
-        // npm and pnpm try loose SemVer before treating a bare selector as a
-        // tag. An x-range can omit minor and patch, but a prerelease suffix
-        // needs all three components. Loose mode allows an omitted hyphen.
-        // Compound forms are handled below.
-        static BARE_RANGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(
-                r"(?x)\A ~? v* (?:[0-9]+|[xX*])
-                    (?: \.(?:[0-9]+|[xX*])
-                        (?: \.(?:[0-9]+|[xX*])
-                            (?: -?[0-9A-Za-z-]+ (?:\.[0-9A-Za-z-]+)* )?
-                        )?
-                    )?
-                  \z",
-            )
-            .expect("bare npm range regex is valid")
-        });
-        return BARE_RANGE.is_match(range);
-    }
-    if !range.chars().any(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    range.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '.' | '-' | '+' | '^' | '~' | '<' | '>' | '=' | '*' | '|' | ',' | ' '
-            )
-    })
-}
-
-fn is_tag_candidate(spec: &str) -> bool {
-    // npm permits the characters left alone by encodeURIComponent for tags,
-    // after it has checked for file specs such as bare tarball names.
-    !spec.is_empty()
-        && !spec.ends_with(".tgz")
-        && !spec.ends_with(".tar.gz")
-        && spec
-            .chars()
-            .all(|c| is_name_char(c) || matches!(c, '!' | '~' | '*' | '\'' | '(' | ')'))
 }
 
 /// package.json dependency tables ncu reads and writes, in file-conventional order.
@@ -593,70 +400,6 @@ mod tests {
         assert!(matches!(whole.version_spec, VersionSpec::Any));
 
         Ok(())
-    }
-
-    #[test]
-    fn non_registry_protocols_are_not_queried() {
-        for spec in [
-            "catalog:",
-            "catalog:default",
-            "patch:left-pad@1.0.0#./patch.diff",
-            "portal:../pkg",
-            "exec:./gen.js",
-            "workspace:*",
-            "link:../pkg",
-            "file:../pkg",
-            "git+ssh://git@github.com/u/r.git",
-            "user/repo",
-            "user/repo#semver:^1.0.0",
-            "https://example.com/pkg.tgz",
-            "latest",
-            "next",
-            "npm:",
-            "npm:@scope@1.0.0",
-        ] {
-            assert!(
-                classify_specifier(spec).is_none(),
-                "{spec} must not reach the registry"
-            );
-        }
-    }
-
-    #[test]
-    fn dist_tags_with_digits_are_reported_as_unsupported() {
-        for spec in ["latest-9", "v17-lts", "next-14", "17-lts", "next_14"] {
-            assert!(classify_specifier(spec).is_none(), "{spec}");
-            let alias = format!("npm:@scope/pkg@{spec}");
-            assert!(classify_specifier(&alias).is_none(), "{alias}");
-            for selector in [spec, &alias] {
-                let (class, reason) = explain_unchecked(selector);
-                assert_eq!(class, UncheckedClass::UnsupportedSource);
-                assert!(reason.contains("dist-tag"), "{selector}: {reason}");
-            }
-        }
-    }
-
-    #[test]
-    fn plain_ranges_are_accepted_without_an_upstream_override() {
-        for spec in [
-            "^1.2.3",
-            "~1.2",
-            "1.x",
-            ">=1.0.0 <2.0.0",
-            "^17 || ^18",
-            "1.2 - 2.3",
-            "v17",
-            "v17.0.0-lts",
-            "1.2.3beta",
-            "1.2.3-beta.1+build",
-            "x.x",
-            "*",
-            "",
-        ] {
-            let parsed = classify_specifier(spec).unwrap_or_else(|| panic!("{spec}"));
-            assert!(parsed.upstream.is_none());
-            assert_eq!(parsed.range, spec);
-        }
     }
 
     #[test]

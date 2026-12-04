@@ -12,14 +12,15 @@ use clap::Parser;
 use colored::Colorize;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ncu::cli::Args;
-use ncu::detector::{LockfileState, ProjectDetector, importer_key};
+use ncu::detector::{LockfileState, ProjectDetector};
 use ncu::global::{GlobalCheck, GlobalPackageDiscovery, generate_upgrade_commands};
+use ncu::installed::Locks;
 use ncu::npm::{FetchError, NpmClient};
 use ncu::output::{GlobalTableRenderer, TableRenderer};
-use ncu::parsers::{LockIndex, PackageJsonParser, Request, Unchecked, UncheckedClass};
+use ncu::parsers::{PackageJsonParser, Unchecked, UncheckedClass};
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "ncu";
@@ -137,64 +138,6 @@ fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
     forced.target_spec = check.force_spec.clone();
     forced.target_released_at = check.latest_released_at.clone();
     forced
-}
-
-/// Where installed versions come from for this run.
-enum LockSource {
-    /// A parsed lock file, with the directory importer keys are relative to.
-    Index(LockIndex, PathBuf),
-    /// The manifest's default declared or unknown baseline.
-    Baseline(Installed),
-}
-
-impl LockSource {
-    fn installed(
-        &self,
-        dep: &Dependency,
-        manifests: &HashMap<PathBuf, serde_json::Value>,
-    ) -> Installed {
-        let (index, lock_dir) = match self {
-            LockSource::Index(index, dir) => (index, dir),
-            LockSource::Baseline(Installed::Declared(_))
-                if dep.section.as_deref() == Some("peerDependencies") =>
-            {
-                return Installed::Unknown(UnknownReason::UnsupportedResolution(
-                    "the peer range constrains what the consumer provides".to_string(),
-                ));
-            }
-            LockSource::Baseline(installed) => return installed.clone(),
-        };
-
-        let manifest_dir = dep
-            .source_file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let Some(importer) = importer_key(lock_dir, manifest_dir) else {
-            return Installed::Unknown(UnknownReason::UnclearOwnership(
-                "this package's directory could not be located in the lock file's workspace"
-                    .to_string(),
-            ));
-        };
-
-        // Lock files key edges by the name the manifest declares, which is
-        // the alias for an `npm:` dependency, not the upstream name.
-        let local_key = dep.manifest_key.as_deref().unwrap_or(&dep.name);
-        let raw_spec = manifests
-            .get(&dep.source_file)
-            .zip(dep.section.as_deref())
-            .and_then(|(json, section)| json.get(section)?.get(local_key)?.as_str())
-            .unwrap_or("");
-
-        let request = Request {
-            importer: &importer,
-            local_key,
-            upstream: &dep.name,
-            raw_spec,
-            section: dep.section.as_deref().unwrap_or(""),
-        };
-        Installed::from(index.lookup(&request))
-    }
 }
 
 /// One diagnostic about how the run was set up or what it could not resolve.
@@ -427,75 +370,25 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    // Load the governing lock file. A failure to read it is a warning and
-    // makes every installed version unknown - never an empty map, which is
-    // indistinguishable from "nothing installed".
     let mut warnings: Vec<Warning> = workspace
         .diagnostics
         .iter()
         .map(|message| Warning::general("setup", message.clone()))
         .collect();
-    // One source per manifest, each lock file loaded once however many
-    // manifests it governs.
-    let mut sources: Vec<LockSource> = Vec::new();
-    let mut source_of: HashMap<PathBuf, usize> = HashMap::new();
-    let mut loaded: HashMap<PathBuf, usize> = HashMap::new();
-    for context in &workspace.manifests {
-        let file = &context.file;
-        let index = match &context.lockfile {
-            LockfileState::Found { path, kind, dir } => {
-                if let Some(&i) = loaded.get(path) {
-                    i
-                } else {
-                    let source = match LockIndex::load(path, *kind, &context.lock_context) {
-                        Ok(index) => LockSource::Index(index, dir.clone()),
-                        Err(e) => LockSource::Baseline(Installed::Unknown(
-                            UnknownReason::UnreadableLock(format!("{e:#}")),
-                        )),
-                    };
-                    sources.push(source);
-                    loaded.insert(path.clone(), sources.len() - 1);
-                    sources.len() - 1
-                }
-            }
-            LockfileState::Unlocked(redirection_check) => {
-                if redirection_check.is_ok() {
-                    warnings.push(Warning::general(
-                        "no-lockfile",
-                        format!(
-                            "no lock file governs {}; using declared range floors where applicable",
-                            file.path.display()
-                        ),
-                    ));
-                }
-                sources.push(LockSource::Baseline(Installed::without_lock(
-                    redirection_check.clone(),
-                )));
-                sources.len() - 1
-            }
-            LockfileState::Unknown(reason) => {
-                sources.push(LockSource::Baseline(Installed::Unknown(
-                    UnknownReason::UnclearOwnership(reason.clone()),
-                )));
-                sources.len() - 1
-            }
-        };
-        source_of.insert(file.path.clone(), index);
-    }
+    let (locks, unlocked) = Locks::load(&workspace);
+    warnings.extend(
+        unlocked
+            .into_iter()
+            .map(|message| Warning::general("no-lockfile", message)),
+    );
 
     // Parse all package.json files
     let parser = PackageJsonParser::new();
     let mut all_deps = Vec::new();
     let mut unchecked: Vec<Unchecked> = Vec::new();
-    let mut manifests: HashMap<PathBuf, serde_json::Value> = HashMap::new();
 
     for context in detected_files {
         let file = &context.file;
-        if let Ok(content) = std::fs::read_to_string(&file.path)
-            && let Ok(json) = serde_json::from_str(&content)
-        {
-            manifests.insert(file.path.clone(), json);
-        }
         let (deps, skipped) = parser
             .parse_with_registries(&file.path, &context.registries)
             .with_context(|| format!("Failed to parse {}", file.path.display()))?;
@@ -513,12 +406,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     for dep in all_deps {
         let (class, reason) = match dep.source {
             Source::Npm => {
-                let installed = match source_of.get(&dep.source_file) {
-                    Some(&i) => sources[i].installed(&dep, &manifests),
-                    None => Installed::Unknown(UnknownReason::UnclearOwnership(
-                        "no lock file was selected for this manifest".to_string(),
-                    )),
-                };
+                let installed = locks.installed(&dep);
                 match installed {
                     Installed::Unknown(UnknownReason::UnverifiedRegistry(reason)) => {
                         (UncheckedClass::AmbiguousRegistry, reason)
@@ -540,16 +428,11 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         };
         let key = dep.manifest_key.as_ref().unwrap_or(&dep.name);
         let section = dep.section.as_deref().unwrap_or_default();
-        let raw = manifests
-            .get(&dep.source_file)
-            .and_then(|manifest| manifest.get(section)?.get(key))
-            .cloned()
-            .unwrap_or_default();
         unchecked.push(Unchecked {
             file: dep.source_file,
             section: section.to_string(),
             key: key.clone(),
-            raw,
+            raw: serde_json::Value::String(dep.original_line),
             package: None,
             registry: None,
             class,
@@ -780,35 +663,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use check_updates_core::VersionSpec;
-
-    #[test]
-    fn no_lock_baseline_does_not_use_a_peer_range_floor() {
-        let source = LockSource::Baseline(Installed::without_lock(Ok(())));
-        let manifests = HashMap::new();
-        let mut dep = Dependency {
-            name: "react".to_string(),
-            version_spec: VersionSpec::parse("^18.0.0").expect("valid npm range"),
-            source_file: PathBuf::from("package.json"),
-            line_number: None,
-            location: None,
-            original_line: String::new(),
-            manifest_key: None,
-            section: Some("peerDependencies".to_string()),
-            source: check_updates_core::types::Source::Npm,
-        };
-
-        assert!(matches!(
-            source.installed(&dep, &manifests),
-            Installed::Unknown(UnknownReason::UnsupportedResolution(_))
-        ));
-
-        dep.section = Some("devDependencies".to_string());
-        assert!(matches!(
-            source.installed(&dep, &manifests),
-            Installed::Declared(_)
-        ));
-    }
+    use ncu::installed::LockSource;
 
     /// A peer range is the package's promise to its consumers, so no update
     /// policy may narrow it. This drives the no-lock path, the one that would
@@ -838,7 +693,6 @@ mod tests {
         // so it gets a release set where that holds.
         let patch_only = releases(&["18.0.0", "18.0.1"]);
         let full = releases(&["18.0.0", "18.0.1", "18.3.1", "19.0.0"]);
-        let manifests = HashMap::new();
 
         for (mode, info) in [
             (UpdateMode::Patch, &patch_only),
@@ -858,7 +712,7 @@ mod tests {
                     DependencyResolver::new().resolve(
                         dep,
                         info,
-                        &source.installed(dep, &manifests),
+                        &source.installed(dep),
                         RequirementSyntax::Npm,
                     )
                 })
