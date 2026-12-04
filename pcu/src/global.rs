@@ -1,3 +1,4 @@
+use crate::launcher::missing_launcher;
 use crate::parsers::pep508::{normalize_name, parse};
 use crate::parsers::requirements::IndexOptions;
 use anyhow::Result;
@@ -92,27 +93,6 @@ fn classify_spawn_error(program: &str, tool: &str, err: &std::io::Error) -> Sour
     }
 }
 
-/// A missing script interpreter (or symlink target) can also cause ENOENT.
-pub(crate) fn missing_launcher(program: &str, err: &std::io::Error) -> bool {
-    if err.kind() != std::io::ErrorKind::NotFound {
-        return false;
-    }
-    let program = Path::new(program);
-    if program.components().count() > 1 {
-        return !launcher_exists(program);
-    }
-    !std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| launcher_exists(&dir.join(program)))
-    })
-}
-
-fn launcher_exists(path: &Path) -> bool {
-    let is_launcher = |path: &Path| {
-        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() || metadata.is_symlink())
-    };
-    is_launcher(path) || (cfg!(windows) && is_launcher(&path.with_extension("exe")))
-}
-
 /// Describe a non-zero exit, including whatever the tool said on stderr.
 fn failed_exit(tool: &str, output: &std::process::Output) -> SourceOutcome {
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -142,7 +122,8 @@ impl GlobalPackageDiscovery {
     /// Discovery reports what is installed; an installed pre-release is an
     /// installed package either way, so there is nothing here for the flag to
     /// filter. `--pre-release` acts where the question is "what could this move
-    /// to" - the PyPI client, which global mode constructs with the same flag.
+    /// to" - the PyPI client, which global mode constructs with the same flag,
+    /// and the uv Python catalog, which global and project mode query with it.
     /// It used to be stored in an `_include_prerelease` field that nothing ever
     /// read, which looked like an unimplemented filter rather than an absent
     /// one. The parameter stays so the call site keeps reading as "this flag was

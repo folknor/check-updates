@@ -15,14 +15,17 @@ use colored::Colorize;
 use pcu::cli::Args;
 use pcu::detector::{DetectedFile, ManifestBaseline, PackageManager, ProjectDetector};
 use pcu::global::{GlobalCheck, GlobalPackageDiscovery, UpgradeCommand, generate_upgrade_commands};
-use pcu::output::{GlobalTableRenderer, TableRenderer, UvPythonTableRenderer};
+use pcu::output::{GlobalTableRenderer, TableRenderer, UvPythonTableRenderer, python_header};
 use pcu::parsers::requirements::IncludeKind;
 use pcu::parsers::{
     CondaParser, DependencyParser, LockfileParser, PyProjectParser, RequirementsParser,
 };
 use pcu::pypi::{FetchError, PyPiClient};
-use pcu::python::get_python_info;
-use pcu::uv_python::{UvPythonCheck, UvPythonDiscovery, generate_uv_python_upgrade_commands};
+use pcu::python::installed::{
+    InstalledPythons, UvPythonCheck, check_installed_pythons, generate_uv_python_upgrade_commands,
+};
+use pcu::python::interpreter::PythonContext;
+use pcu::python::{PythonReport, python_report};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -229,63 +232,120 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         );
     }
 
-    // 1. Discover global packages, fetch Python info, and check uv Python
-    //    versions concurrently.
+    // 1. Discover global packages, describe the machine's Python, and check
+    //    uv's Pythons concurrently.
     //
-    //    All three of these shell out to `uv`/`pipx`/`python`. They used to sit
-    //    inside `async { <blocking call> }` blocks, which runs them strictly
-    //    serially on one runtime worker while claiming concurrency.
-    //    They go on the blocking pool instead. `discover_and_check` is declared
-    //    async but is blocking throughout, so it is driven with
-    //    `Handle::block_on` from a blocking thread rather than occupying a
-    //    runtime worker; tokio here has no `time`/`process` features, so there
-    //    is no timeout to wrap any of it in.
+    //    All three shell out to `uv`/`pipx`/`python` and block, so they go on
+    //    the blocking pool rather than occupying runtime workers. tokio here has
+    //    no `time`/`process` features, so there is no timeout to wrap any of it
+    //    in. The header is not part of the JSON envelope, so `--json` does not
+    //    look for it.
     let discovery = GlobalPackageDiscovery::new(args.pre_release);
-    let uv_python_discovery = UvPythonDiscovery::new();
+    let include_prerelease = args.pre_release;
 
-    let python_info_task = tokio::task::spawn_blocking(|| get_python_info(true));
-    let discovery_task = tokio::task::spawn_blocking(move || discovery.discover());
-    let uv_python_task = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(uv_python_discovery.discover_and_check())
+    let python_task = (!args.json).then(|| {
+        tokio::task::spawn_blocking(move || {
+            python_report(PythonContext::Global, include_prerelease)
+        })
     });
+    let discovery_task = tokio::task::spawn_blocking(move || discovery.discover());
+    let uv_python_task =
+        tokio::task::spawn_blocking(move || check_installed_pythons(include_prerelease));
 
-    let python_info = python_info_task.await.unwrap_or(None);
+    let python = join_python_report(python_task).await;
     let discovery_outcome = discovery_task
         .await
         .map_err(|e| anyhow::anyhow!("global package discovery panicked: {e}"))?;
-    let uv_python_checks = match uv_python_task.await {
-        Ok(result) => result,
-        Err(e) => Err(anyhow::anyhow!("uv Python discovery panicked: {e}")),
-    };
 
     let packages = discovery_outcome.packages;
     // Errors that are not PyPI fetch failures: a discovery tool that is
-    // installed but broken, and a failing `uv python list`. Without these the
-    // envelope asserts "no packages, no errors" when it simply does not know.
+    // installed but broken, a series uv could not be checked for, and a
+    // failing uv query. Without these the envelope asserts "no packages, no
+    // errors" when it simply does not know.
     let mut tool_errors = discovery_outcome.errors;
-    if let Err(e) = &uv_python_checks {
-        tool_errors.push(format!("uv python list: {e}"));
-    }
-
-    // Print Python version header (suppress in JSON mode)
-    if !args.json
-        && let Some(py_info) = python_info
-    {
-        println!("{}\n", python_header(&py_info));
-    }
-
-    if packages.is_empty() {
-        if args.json {
-            let uv_checks = uv_python_checks.unwrap_or_default();
-            emit_json_global(&[], &uv_checks, &[], &tool_errors)?;
-        } else {
-            println!("No globally installed packages found.");
-            println!("Checked: uv tools, pipx, pip --user");
-            print_tool_errors(&tool_errors);
+    let uv_checks = match uv_python_task.await {
+        Ok(Ok(InstalledPythons {
+            checks,
+            diagnostics,
+        })) => {
+            tool_errors.extend(diagnostics);
+            checks
         }
+        Ok(Err(e)) => {
+            tool_errors.push(format!("uv Python installations unchecked: {e}"));
+            Vec::new()
+        }
+        Err(e) => {
+            tool_errors.push(format!(
+                "uv Python installations unchecked: check panicked: {e}"
+            ));
+            Vec::new()
+        }
+    };
+
+    print_python_header(python);
+
+    // No packages is not the end of the report: uv's Pythons are checked
+    // either way, and the human path and the JSON path show the same rows.
+    let (checks, fetch_failures) = if packages.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        check_global_packages(args, update_mode, packages).await?
+    };
+
+    // 4. Display results (renderer shows "All packages up to date." per section if needed)
+    if args.json {
+        emit_json_global(&checks, &uv_checks, &fetch_failures, &tool_errors)?;
         return Ok(());
     }
 
+    if checks.is_empty() {
+        println!("No globally installed packages found.");
+        println!("Checked: uv tools, pipx, pip --user");
+    } else {
+        let renderer = GlobalTableRenderer::new(true);
+        renderer.render(&checks);
+    }
+
+    // 4b. Display uv Python version checks
+    if !uv_checks.is_empty() {
+        println!();
+        let uv_renderer = UvPythonTableRenderer::new(true);
+        uv_renderer.render(&uv_checks);
+    }
+
+    // 5. Print upgrade commands
+    let mut commands = generate_upgrade_commands(&checks);
+    commands.extend(generate_uv_python_upgrade_commands(&uv_checks));
+
+    if !commands.is_empty() {
+        println!();
+        println!("To upgrade, run:\n");
+        for cmd in &commands {
+            match cmd {
+                UpgradeCommand::Command(c) => println!("  $ {c}"),
+                UpgradeCommand::Comment(c) => println!("  # {}", c.dimmed()),
+            }
+        }
+    }
+
+    // 6. Print fetch failures at the end
+    if !fetch_failures.is_empty() {
+        println!();
+        print_fetch_failures(&fetch_failures);
+    }
+
+    print_tool_errors(&tool_errors);
+
+    Ok(())
+}
+
+/// Look up globally installed packages on PyPI and give each a verdict.
+async fn check_global_packages(
+    args: &Args,
+    update_mode: UpdateMode,
+    packages: Vec<pcu::global::GlobalPackage>,
+) -> Result<(Vec<GlobalCheck>, Vec<FetchError>)> {
     // These discovery sources identify the package manager. A uv, pipx, or
     // pip manager record alone cannot establish the package's original index.
     // Keep the existing PyPI name lookup for these records, except direct
@@ -320,9 +380,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     progress_bar.finish_and_clear();
 
     let package_infos = result.packages;
-    let fetch_failures = result.failures;
-
-    let checks: Vec<GlobalCheck> = packages
+    let checks = packages
         .into_iter()
         .map(|package| {
             let verdict = package.registry_verdict(
@@ -332,101 +390,39 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             GlobalCheck { package, verdict }
         })
         .collect();
-
-    // 4. Display results (renderer shows "All packages up to date." per section if needed)
-    if args.json {
-        let uv_checks: Vec<UvPythonCheck> = match &uv_python_checks {
-            Ok(v) => v.clone(),
-            Err(_) => Vec::new(),
-        };
-        emit_json_global(&checks, &uv_checks, &fetch_failures, &tool_errors)?;
-        return Ok(());
-    }
-
-    let renderer = GlobalTableRenderer::new(true);
-    renderer.render(&checks);
-
-    // 4b. Display uv Python version checks
-    if let Ok(uv_checks) = &uv_python_checks
-        && !uv_checks.is_empty()
-    {
-        println!();
-        let uv_renderer = UvPythonTableRenderer::new(true);
-        uv_renderer.render(uv_checks);
-    }
-
-    // 5. Print upgrade commands
-    let mut commands = generate_upgrade_commands(&checks);
-
-    // Add uv Python upgrade commands
-    if let Ok(uv_checks) = &uv_python_checks {
-        commands.extend(generate_uv_python_upgrade_commands(uv_checks));
-    }
-
-    if !commands.is_empty() {
-        println!();
-        println!("To upgrade, run:\n");
-        for cmd in &commands {
-            match cmd {
-                UpgradeCommand::Command(c) => println!("  $ {c}"),
-                UpgradeCommand::Comment(c) => println!("  # {}", c.dimmed()),
-            }
-        }
-    }
-
-    // 6. Print fetch failures at the end
-    if !fetch_failures.is_empty() {
-        println!();
-        print_fetch_failures(&fetch_failures);
-    }
-
-    print_tool_errors(&tool_errors);
-
-    Ok(())
+    Ok((checks, result.failures))
 }
 
-/// The one-line Python header printed above both tables.
+/// Wait for a header lookup started earlier, if one was.
 ///
-/// `PythonInfo::latest` is the newest patch *within the current series*, and
-/// the header has to say so: the old text printed "(latest)" for a 3.11.14 on
-/// a machine where 3.14 exists, and printed nothing at all when the lookup
-/// had failed, which made "uv is broken" and "this is the newest Python"
-/// look identical. Every state the struct distinguishes gets its
-/// own wording here.
-fn python_header(info: &pcu::python::PythonInfo) -> String {
-    use pcu::python::PythonSource;
-
-    let mut line = format!("Python {}", info.current);
-    if let PythonSource::Venv(path) = &info.source {
-        line.push_str(&format!(" in {}", path.display().to_string().dimmed()));
+/// A lookup that panicked still says so: a missing header with no reason would
+/// read like a machine without Python.
+async fn join_python_report(
+    task: Option<tokio::task::JoinHandle<PythonReport>>,
+) -> Option<PythonReport> {
+    match task?.await {
+        Ok(report) => Some(report),
+        Err(e) => Some(PythonReport {
+            info: None,
+            diagnostics: vec![format!("Python lookup panicked: {e}")],
+        }),
     }
+}
 
-    let series = format!("{}.{}", info.current.major, info.current.minor);
-    match (&info.latest, &info.latest_unknown_reason) {
-        (Some(latest), _) if info.has_update() => {
-            line.push_str(&format!(" ({} available)", latest.to_string().yellow()));
-        }
-        (Some(_), _) => line.push_str(&format!(" (latest in {series} series)")),
-        (None, Some(reason)) => {
-            line.push_str(&format!(
-                " ({})",
-                format!("latest unknown: {reason}").dimmed()
-            ));
-        }
-        (None, None) => {}
+/// Print the Python header and why any interpreter was passed over.
+fn print_python_header(report: Option<PythonReport>) {
+    let Some(report) = report else {
+        return;
+    };
+    if let Some(info) = &report.info {
+        println!("{}", python_header(info));
     }
-
-    if info.newer_series_available()
-        && let Some(overall) = &info.latest_overall
-    {
-        line.push_str(&format!(
-            "; Python {} is available via {}",
-            overall.to_string().yellow(),
-            "uv python install".cyan()
-        ));
+    for diagnostic in &report.diagnostics {
+        println!("  {}", diagnostic.dimmed());
     }
-
-    line
+    if report.info.is_some() || !report.diagnostics.is_empty() {
+        println!();
+    }
 }
 
 /// Report discovery tools that are installed but did not answer
@@ -550,7 +546,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    // 3. Query PyPI for latest versions (and Python version in parallel)
+    // 3. Query PyPI for latest versions (and describe the Python in parallel)
     let package_names: Vec<_> = all_dependencies
         .iter()
         .map(|(dep, _)| PackageId {
@@ -567,8 +563,17 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     let progress_bar_clone = Arc::new(Mutex::new(progress_bar.clone()));
 
-    // Fetch package info and Python version
-    let python_info = get_python_info(true);
+    // The Python header runs `python` and `uv` subprocesses. It starts on the
+    // blocking pool before the PyPI requests and is joined after them, so
+    // neither waits for the other. It is not part of the JSON envelope, so
+    // `--json` does not start it.
+    let python_task = (!args.json).then(|| {
+        let project = project_path.clone();
+        let include_prerelease = args.pre_release;
+        tokio::task::spawn_blocking(move || {
+            python_report(PythonContext::Project(&project), include_prerelease)
+        })
+    });
     let pypi_result = pypi_client
         .get_packages(&package_names, move |current, _total| {
             let pb = progress_bar_clone.lock().expect("lock poisoned");
@@ -581,12 +586,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let fetch_failures = pypi_result.failures;
     progress_bar.finish_and_clear();
 
-    // Print Python version header (suppress in JSON mode)
-    if !args.json
-        && let Some(py_info) = python_info
-    {
-        println!("{}\n", python_header(&py_info));
-    }
+    print_python_header(join_python_report(python_task).await);
 
     // Print fetch failures if any (suppressed in JSON mode; included in payload)
     if !args.json {
