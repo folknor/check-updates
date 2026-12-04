@@ -2,111 +2,162 @@
 
 use anyhow::Result;
 use check_updates_core::installed::UnknownReason;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    Evidence, Identity, Origin, Request, Resolution, consumer_missing, edge_missing,
-    is_npm_release, is_source, judge, stale, unreadable_version,
+    Evidence, Group, Origin, PNPM_PRECEDENCE, Request, Resolution, consumer_missing, edge_missing,
+    is_npm_release, is_source, judge, other_group_reason, stale, unreadable_version,
 };
 use crate::specifier::split_package;
 
-/// `importers[k]` records every declared edge of importer `k` with the version
-/// it resolved to, which is exactly the question asked. Pre-workspace lock
-/// files keep the root's edges at the top level instead, which is read as
-/// importer `"."`. The importer version alone does not identify which registry
-/// served it. Project registry selectors supply that evidence for pnpm;
-/// package-level tarball metadata is not interpreted here.
+/// `importers[k]` records every declared edge of importer `k`, under the
+/// group whose declaration took effect, with the version it resolved to,
+/// which is exactly the question asked. Pre-workspace lock files keep the
+/// root's edges at the top level instead, which is read as importer `"."`.
+///
+/// The importer version is a reference to a package record: v9 keeps the
+/// peer-resolved instance in `snapshots` and the package's `resolution` in
+/// `packages`; v5 and v6 key `packages` by the full reference. The resolution
+/// says where the release came from: a tarball URL is checked like any other,
+/// a git or directory source is not a registry release, and an integrity
+/// hash alone means the registry pnpm was configured with, which project
+/// registry selectors gate before any lookup.
 pub struct PnpmLock {
-    importers: HashMap<String, HashMap<String, PnpmEdge>>,
-    legacy_paths: bool,
+    importers: HashMap<String, [HashMap<String, PnpmEdge>; 3]>,
+    /// The lockfileVersion major, when it is one of the formats read here.
+    major: Option<u8>,
+    packages: HashMap<String, serde_yaml::Value>,
+    snapshots: HashSet<String>,
 }
 
+/// One recorded edge. Kept even when it cannot be decoded, so a malformed
+/// copy in another group still counts as a second record of the name.
 struct PnpmEdge {
     /// Newer formats store this inline; v5 stores it in a separate map.
     specifier: Option<String>,
-    version: String,
+    version: Option<String>,
 }
 
 impl PnpmLock {
-    const FIELDS: [&'static str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
-
     pub(super) fn parse(content: &str) -> Result<Self> {
         let parsed: serde_yaml::Value = serde_yaml::from_str(content)?;
+        let version = match parsed.get("lockfileVersion") {
+            Some(serde_yaml::Value::Number(version)) => Some(version.to_string()),
+            Some(serde_yaml::Value::String(version)) => Some(version.clone()),
+            _ => None,
+        };
+        let major = match version.as_deref().and_then(|v| v.split('.').next()) {
+            Some("5") => Some(5),
+            Some("6") => Some(6),
+            Some("9") => Some(9),
+            _ => None,
+        };
+        let v5 = major == Some(5);
         let mut importers = HashMap::new();
-
-        match parsed.get("importers").and_then(|v| v.as_mapping()) {
-            Some(map) => {
+        match parsed.get("importers") {
+            Some(serde_yaml::Value::Mapping(map)) => {
                 for (key, importer) in map {
                     if let Some(key) = key.as_str() {
-                        importers.insert(key.to_string(), Self::edges(importer));
+                        importers.insert(key.to_string(), Self::edges(importer, v5));
                     }
                 }
             }
+            Some(_) => anyhow::bail!("pnpm lock `importers` is not a map"),
             None => {
-                importers.insert(".".to_string(), Self::edges(&parsed));
+                importers.insert(".".to_string(), Self::edges(&parsed, v5));
             }
         }
-        let legacy_paths = match parsed.get("lockfileVersion") {
-            Some(serde_yaml::Value::Number(version)) => {
-                matches!(version.to_string().split('.').next(), Some("5" | "6"))
-            }
-            Some(serde_yaml::Value::String(version)) => {
-                matches!(version.split('.').next(), Some("5" | "6"))
-            }
-            _ => false,
+        let keys = |field: &str| {
+            parsed
+                .get(field)
+                .and_then(|v| v.as_mapping())
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.as_str()?.to_string(), value.clone())))
         };
         Ok(Self {
             importers,
-            legacy_paths,
+            major,
+            packages: keys("packages").collect(),
+            snapshots: keys("snapshots")
+                .filter(|(_, value)| value.is_mapping())
+                .map(|(key, _)| key)
+                .collect(),
         })
     }
 
-    fn edges(importer: &serde_yaml::Value) -> HashMap<String, PnpmEdge> {
-        let mut edges = HashMap::new();
+    fn legacy_paths(&self) -> bool {
+        matches!(self.major, Some(5 | 6))
+    }
+
+    /// `v5`: the lock is lockfileVersion 5, the only format whose edges are
+    /// bare version strings with the specifiers in a separate map.
+    fn edges(importer: &serde_yaml::Value, v5: bool) -> [HashMap<String, PnpmEdge>; 3] {
+        let mut groups: [HashMap<String, PnpmEdge>; 3] = Default::default();
         // In v5 the declared specifiers live in a separate map beside the
         // edges rather than inline in each one.
-        let specifiers = importer.get("specifiers").and_then(|v| v.as_mapping());
-        for field in Self::FIELDS {
-            let Some(map) = importer.get(field).and_then(|v| v.as_mapping()) else {
+        let specifiers = importer
+            .get("specifiers")
+            .and_then(|v| v.as_mapping())
+            .filter(|_| v5);
+        for group in Group::ALL {
+            let edges = &mut groups[group as usize];
+            let Some(map) = importer.get(group.field()).and_then(|v| v.as_mapping()) else {
                 continue;
             };
             for (name, entry) in map {
                 let Some(name) = name.as_str() else { continue };
-                // v6/v9: { specifier, version }; v5: a bare version string.
-                let version = entry
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| entry.as_str());
-                if let Some(version) = version {
-                    let specifier = entry
-                        .get("specifier")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| {
-                            specifiers?
-                                .get(serde_yaml::Value::from(name))
-                                .and_then(|v| v.as_str())
-                        })
-                        .map(str::to_string);
-                    edges.insert(
-                        name.to_string(),
-                        PnpmEdge {
-                            specifier,
-                            version: version.to_string(),
-                        },
-                    );
-                }
+                // v6/v9: { specifier, version } with nothing outside it; v5:
+                // a bare version string, its specifier in the separate map.
+                // The other format's shape decodes to nothing.
+                let (specifier, version) = if v5 {
+                    (
+                        specifiers
+                            .and_then(|s| s.get(serde_yaml::Value::from(name)))
+                            .and_then(|v| v.as_str()),
+                        entry.as_str(),
+                    )
+                } else {
+                    (
+                        entry.get("specifier").and_then(|v| v.as_str()),
+                        entry.get("version").and_then(|v| v.as_str()),
+                    )
+                };
+                edges.insert(
+                    name.to_string(),
+                    PnpmEdge {
+                        specifier: specifier.map(str::to_string),
+                        version: version.map(str::to_string),
+                    },
+                );
             }
         }
-        edges
+        groups
     }
 
     pub(super) fn lookup(&self, request: &Request<'_>) -> Resolution {
-        let Some(edges) = self.importers.get(request.importer) else {
+        request.check_effective(PNPM_PRECEDENCE)?;
+        let Some(groups) = self.importers.get(request.importer) else {
             return consumer_missing();
         };
-        let Some(edge) = edges.get(request.local_key) else {
-            return edge_missing();
+        // pnpm records a name under the one group that took effect.
+        let recorded: Vec<Group> = Group::ALL
+            .into_iter()
+            .filter(|g| groups[*g as usize].contains_key(request.local_key))
+            .collect();
+        let group = match recorded[..] {
+            [] => return edge_missing(),
+            [group] => group,
+            _ => {
+                return Err(UnknownReason::UnreadableEntry(
+                    "the lock file records this dependency in more than one group".to_string(),
+                ));
+            }
         };
+        if group != request.group {
+            return Err(other_group_reason(group, request));
+        }
+        let edge = &groups[group as usize][request.local_key];
         // Without the declared specifier there is no proof the edge belongs to
         // the current declaration rather than an older one. pnpm records the
         // manifest value verbatim and validates its lock by exact equality, so
@@ -121,10 +172,110 @@ impl PnpmLock {
                 ));
             }
         }
-        let Some(origin) = self.origin(&edge.version, request) else {
-            return unreadable_version(edge.version.clone());
+        let Some(reference) = edge.version.as_deref() else {
+            return unreadable_version("<no version>".to_string());
+        };
+        let Some(origin) = self.origin(reference, request) else {
+            return unreadable_version(reference.to_string());
+        };
+        let origin = match origin {
+            Origin::Registry { name, version, .. } => {
+                self.package_origin(reference, name, version)?
+            }
+            origin => origin,
         };
         judge(origin, request.upstream)
+    }
+
+    /// Join a registry reference to its package record and read where the
+    /// release came from. `reference` is the importer's version as written;
+    /// `name` the package it names, `version` its release.
+    fn package_origin<'a>(
+        &'a self,
+        reference: &'a str,
+        name: &'a str,
+        version: Option<&'a str>,
+    ) -> Result<Origin<'a>, UnknownReason> {
+        // An alias reference spells the target first: `foo@1.2.0(...)`.
+        let rest = reference
+            .strip_prefix(name)
+            .and_then(|r| r.strip_prefix('@'))
+            .unwrap_or(reference);
+        let key = match self.major {
+            Some(5 | 6) if reference.starts_with('/') => reference.to_string(),
+            Some(5) => format!("/{name}/{rest}"),
+            Some(6) => format!("/{name}@{rest}"),
+            Some(9) => {
+                // The snapshot is the peer-resolved instance the importer
+                // uses; the package record holds what all instances share.
+                let instance = format!("{name}@{rest}");
+                if !self.snapshots.contains(&instance) {
+                    return Err(UnknownReason::UnreadableEntry(format!(
+                        "the lock file has no snapshot {instance:?} for this dependency"
+                    )));
+                }
+                format!("{name}@{}", rest.split('(').next().unwrap_or(rest))
+            }
+            _ => {
+                return Err(UnknownReason::UnsupportedResolution(
+                    "ncu does not read package records for this pnpm lockfileVersion".to_string(),
+                ));
+            }
+        };
+        let Some(record) = self.packages.get(&key) else {
+            return Err(UnknownReason::UnreadableEntry(format!(
+                "the lock file has no package record {key:?} for this dependency"
+            )));
+        };
+        if record.get("patched").and_then(serde_yaml::Value::as_bool) == Some(true) {
+            return Ok(Origin::Source(format!("a patched copy ({key})")));
+        }
+        let Some(resolution) = record.get("resolution").and_then(|r| r.as_mapping()) else {
+            return Err(UnknownReason::UnreadableEntry(format!(
+                "the lock file's package record {key:?} has no resolution"
+            )));
+        };
+        let field = |name: &str| resolution.get(serde_yaml::Value::from(name));
+        // A git, directory or sub-path tarball resolution is a source, even
+        // when it also names a tarball.
+        if field("type").is_some() || field("path").is_some() {
+            return Ok(Origin::Source(format!("a non-registry resolution ({key})")));
+        }
+        // pnpm 7 records the registry a release came from when it is not the
+        // one the lock was resolved against.
+        if let Some(registry) = field("registry") {
+            let public = registry
+                .as_str()
+                .and_then(|r| reqwest::Url::parse(r).ok())
+                .is_some_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && crate::npm::is_public_registry_host(&url)
+                });
+            if !public {
+                return Err(UnknownReason::UnverifiedRegistry(format!(
+                    "the lock file's package record {key:?} names a registry outside the known public npm endpoints"
+                )));
+            }
+        }
+        let evidence = match field("tarball").map(|t| t.as_str()) {
+            Some(Some(url)) => Evidence::Tarball(url),
+            Some(None) => {
+                return Err(UnknownReason::UnreadableEntry(format!(
+                    "the lock file's package record {key:?} has an unreadable tarball"
+                )));
+            }
+            None if field("integrity").and_then(|i| i.as_str()).is_some() => Evidence::None,
+            None => {
+                return Err(UnknownReason::UnreadableEntry(format!(
+                    "the lock file's package record {key:?} has an unreadable resolution"
+                )));
+            }
+        };
+        Ok(Origin::Registry {
+            name,
+            version,
+            evidence,
+        })
     }
 
     /// Read an importer version: `1.2.3`, `name@1.2.3` (an alias), a source,
@@ -141,13 +292,13 @@ impl PnpmLock {
             return Some(Origin::Source(format!("a patched copy ({version})")));
         }
         let registry = |name, version| Origin::Registry {
-            identity: Identity::Named(name),
+            name,
             version: Some(version),
             evidence: Evidence::None,
         };
         if let Some((raw, _)) = &groups
             && let Some(path) = raw.strip_prefix('/')
-            && self.legacy_paths
+            && self.legacy_paths()
         {
             // Registry-relative locators use /name/version in v5 and
             // /name@version in v6. Require a package name and a release
@@ -174,7 +325,7 @@ impl PnpmLock {
         let (raw, _) = groups?;
         // Check a bare legacy peer suffix before treating its @ as the
         // separator in an alias. Underscores in package names are valid.
-        if self.legacy_paths {
+        if self.legacy_paths() {
             let bare = strip_legacy_peer_suffix(raw);
             if bare != raw {
                 return Some(registry(request.local_key, bare));
@@ -243,8 +394,8 @@ fn strip_legacy_peer_suffix(raw: &str) -> &str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
-    use super::super::tests::{load, req, resolved};
-    use super::super::{LockfileType, consumer_missing, edge_missing, stale};
+    use super::super::tests::{assert_lock_load_error, load, req, req_in, resolved};
+    use super::super::{Group, LockfileType, consumer_missing, edge_missing, stale};
     use super::split_groups;
     use check_updates_core::installed::UnknownReason;
 
@@ -282,8 +433,24 @@ importers:
         specifier: file:vendor/(kit)
         version: file:vendor/(kit)/
 packages:
+  biome@2.6.7:
+    resolution: {integrity: sha512-a}
+  marked@18.2.0:
+    resolution: {integrity: sha512-b}
+  marked@17.0.0:
+    resolution: {integrity: sha512-c}
+  marked-footnote@1.4.0:
+    resolution: {integrity: sha512-d}
+  foo@1.2.0:
+    resolution: {integrity: sha512-e}
+  peer-patched@1.0.0:
+    resolution: {integrity: sha512-f}
+snapshots:
+  biome@2.6.7: {}
   marked@18.2.0: {}
-  marked@17.0.0: {}
+  marked-footnote@1.4.0(marked@18.2.0): {}
+  foo@1.2.0: {}
+  peer-patched@1.0.0(react@18.2.0(patch_hash=abc123)): {}
 ";
 
     // The mdforge case: a member's edge resolves through its own importer, not
@@ -299,7 +466,10 @@ packages:
             lock.lookup(&req("packages/core", "marked-footnote", "^1.4.0")),
             resolved("1.4.0")
         );
-        assert_eq!(lock.lookup(&req(".", "biome", "^2.6.7")), resolved("2.6.7"));
+        assert_eq!(
+            lock.lookup(&req_in(".", "biome", "^2.6.7", Group::Dev, &[])),
+            resolved("2.6.7")
+        );
     }
 
     #[test]
@@ -372,7 +542,7 @@ packages:
         let lock = load(
             ".yaml",
             LockfileType::Pnpm,
-            "lockfileVersion: 5.4\nspecifiers:\n  lodash: ^4.0.0\n  bare: ^1\ndependencies:\n  lodash: 4.17.20\n",
+            "lockfileVersion: 5.4\nspecifiers:\n  lodash: ^4.0.0\n  bare: ^1\ndependencies:\n  lodash: 4.17.20\npackages:\n  /lodash/4.17.20:\n    resolution: {integrity: sha512-x}\n",
         );
         assert_eq!(
             lock.lookup(&req(".", "lodash", "^4.0.0")),
@@ -408,6 +578,11 @@ dependencies:
   bar: 1.4.0_react@17.0.2
   path: /opt/path/1.2.0
   short: /short/1.2
+packages:
+  /@scope/foo/1.2.0_react@17.0.2:
+    resolution: {integrity: sha512-x}
+  /bar/1.4.0_react@17.0.2:
+    resolution: {integrity: sha512-y}
 ",
         );
         let v6 = load(
@@ -418,6 +593,9 @@ dependencies:
   old:
     specifier: npm:@scope/foo@^1
     version: /@scope/foo@1.2.0(react@17.0.2)
+packages:
+  /@scope/foo@1.2.0(react@17.0.2):
+    resolution: {integrity: sha512-x}
 ",
         );
         let mut alias = req(".", "old", "npm:@scope/foo@^1");
@@ -435,6 +613,190 @@ dependencies:
         assert!(matches!(
             v6.lookup(&alias),
             Err(UnknownReason::OtherSource(_))
+        ));
+    }
+
+    // The importer version names a package record; its resolution says where
+    // the release came from.
+    #[test]
+    fn pnpm_package_records_carry_the_registry_evidence() {
+        let lock = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            r"lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      pub: {specifier: ^1, version: 1.0.0}
+      far: {specifier: ^1, version: 1.0.0}
+      git: {specifier: ^1, version: 1.0.0}
+      sub: {specifier: ^1, version: 1.0.0}
+      gone: {specifier: ^1, version: 1.0.0}
+      peer: {specifier: ^1, version: 1.0.0(react@18.0.0)}
+packages:
+  pub@1.0.0:
+    resolution: {integrity: sha512-a, tarball: https://registry.npmjs.org/pub/-/pub-1.0.0.tgz}
+  far@1.0.0:
+    resolution: {integrity: sha512-b, tarball: https://private.example/far/-/far-1.0.0.tgz}
+  git@1.0.0:
+    resolution: {type: git, repo: https://example.org/git.git, commit: abc}
+  sub@1.0.0:
+    resolution: {tarball: https://registry.npmjs.org/sub/-/sub-1.0.0.tgz, path: pkg}
+  peer@1.0.0:
+    resolution: {integrity: sha512-c}
+snapshots:
+  pub@1.0.0: {}
+  far@1.0.0: {}
+  git@1.0.0: {}
+  sub@1.0.0: {}
+  gone@1.0.0: {}
+  peer@1.0.0(react@19.0.0): {}
+",
+        );
+        assert_eq!(lock.lookup(&req(".", "pub", "^1")), resolved("1.0.0"));
+        assert!(matches!(
+            lock.lookup(&req(".", "far", "^1")),
+            Err(UnknownReason::UnverifiedRegistry(_))
+        ));
+        for source in ["git", "sub"] {
+            assert!(matches!(
+                lock.lookup(&req(".", source, "^1")),
+                Err(UnknownReason::OtherSource(_))
+            ));
+        }
+        // No package record, and a snapshot for another peer instance.
+        for dangling in ["gone", "peer"] {
+            assert!(matches!(
+                lock.lookup(&req(".", dangling, "^1")),
+                Err(UnknownReason::UnreadableEntry(_))
+            ));
+        }
+
+        // pnpm 7 marks a patched record and spells the hash as a suffix.
+        let v5 = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            "lockfileVersion: 5.4\nspecifiers:\n  foo: ^1\ndependencies:\n  foo: 1.0.0_abcdef\npackages:\n  /foo/1.0.0_abcdef:\n    resolution: {integrity: sha512-x}\n    patched: true\n",
+        );
+        assert!(matches!(
+            v5.lookup(&req(".", "foo", "^1")),
+            Err(UnknownReason::OtherSource(_))
+        ));
+
+        // v5 records the specifier only in its separate map.
+        let inline = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            "lockfileVersion: 5.4\ndependencies:\n  foo: {specifier: ^1, version: 1.0.0}\npackages:\n  /foo/1.0.0:\n    resolution: {integrity: sha512-x}\n",
+        );
+        assert!(inline.lookup(&req(".", "foo", "^1")).is_err());
+    }
+
+    // Records that are present but unusable prove nothing.
+    #[test]
+    fn pnpm_malformed_records_are_not_proof() {
+        let lock = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            r"lockfileVersion: '9.0'
+importers:
+  .:
+    specifiers:
+      mixed: ^1
+    dependencies:
+      dup: {specifier: ^1, version: 1.0.0}
+      mixed: 1.0.0
+      nosnap: {specifier: ^1, version: 1.0.0}
+      noint: {specifier: ^1, version: 1.0.0}
+      priv: {specifier: ^1, version: 1.0.0}
+    optionalDependencies:
+      dup: {specifier: ^1, version: null}
+packages:
+  dup@1.0.0:
+    resolution: {integrity: sha512-a}
+  mixed@1.0.0:
+    resolution: {integrity: sha512-a}
+  nosnap@1.0.0:
+    resolution: {integrity: sha512-a}
+  noint@1.0.0:
+    resolution: {integrity: null}
+  priv@1.0.0:
+    resolution: {integrity: sha512-a, registry: 'https://private.example/'}
+snapshots:
+  dup@1.0.0: {}
+  mixed@1.0.0: {}
+  nosnap@1.0.0: null
+  noint@1.0.0: {}
+  priv@1.0.0: {}
+",
+        );
+        assert!(matches!(
+            lock.lookup(&req(".", "dup", "^1")),
+            Err(UnknownReason::UnreadableEntry(_))
+        ));
+        // v9 keeps the specifier inline; the v5 map does not stand in for it.
+        assert!(matches!(
+            lock.lookup(&req(".", "mixed", "^1")),
+            Err(UnknownReason::UnsupportedResolution(_))
+        ));
+        for unusable in ["nosnap", "noint"] {
+            assert!(matches!(
+                lock.lookup(&req(".", unusable, "^1")),
+                Err(UnknownReason::UnreadableEntry(_))
+            ));
+        }
+        assert!(matches!(
+            lock.lookup(&req(".", "priv", "^1")),
+            Err(UnknownReason::UnverifiedRegistry(_))
+        ));
+        // A malformed importers field is not a pre-workspace lock.
+        assert_lock_load_error(
+            ".yaml",
+            LockfileType::Pnpm,
+            "lockfileVersion: '9.0'\nimporters: []\ndependencies:\n  foo: {specifier: ^1, version: 1.0.0}\n",
+        );
+    }
+
+    // pnpm records a name only under the group whose declaration took effect:
+    // optional over production over dev.
+    #[test]
+    fn pnpm_proves_the_edge_in_the_group_that_takes_effect() {
+        let lock = load(
+            ".yaml",
+            LockfileType::Pnpm,
+            r"lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      foo: {specifier: ^1, version: 1.0.0}
+    devDependencies:
+      moved: {specifier: ^1, version: 1.0.0}
+packages:
+  foo@1.0.0:
+    resolution: {integrity: sha512-a}
+  moved@1.0.0:
+    resolution: {integrity: sha512-b}
+snapshots:
+  foo@1.0.0: {}
+  moved@1.0.0: {}
+",
+        );
+        assert_eq!(
+            lock.lookup(&req_in(".", "foo", "^1", Group::Prod, &[Group::Dev])),
+            resolved("1.0.0")
+        );
+        assert!(matches!(
+            lock.lookup(&req_in(".", "foo", "^1", Group::Dev, &[Group::Prod])),
+            Err(UnknownReason::UnsupportedResolution(_))
+        ));
+        assert!(matches!(
+            lock.lookup(&req_in(".", "moved", "^1", Group::Prod, &[])),
+            Err(UnknownReason::Stale(_))
+        ));
+        // An optional declaration added since the install now wins.
+        assert!(matches!(
+            lock.lookup(&req_in(".", "foo", "^1", Group::Prod, &[Group::Optional])),
+            Err(UnknownReason::UnsupportedResolution(_))
         ));
     }
 

@@ -70,6 +70,8 @@ $ ncu -g --json | jq '.checks[] | {name: .package.name, installed: .package.inst
 
 Bun's text `bun.lock` is read for installed versions and is preferred when both bun lock files are present. When the binary `bun.lockb` governs, ncu reports installed versions as unknown and suggests `bun install --save-text-lockfile` to produce a readable lock file.
 
+An npm `lockfileVersion` 1 lock and a yarn classic (v1) `yarn.lock` record what was installed but not which project declared each range, so ncu reports the installed versions they govern as unknown. `npm install --lockfile-version=3` (npm 8 or newer) rewrites an npm lock; yarn berry locks are read.
+
 ## Related
 
 Part of the [check-updates](https://github.com/folknor/check-updates) family:

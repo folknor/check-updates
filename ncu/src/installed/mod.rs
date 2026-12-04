@@ -96,6 +96,9 @@ pub struct LockContext {
 pub struct Locks {
     sources: Vec<LockSource>,
     source_of: HashMap<PathBuf, usize>,
+    /// Which groups each manifest declares each name in, or why that could
+    /// not be read.
+    declared: HashMap<PathBuf, Result<ManifestGroups, String>>,
 }
 
 /// Where installed versions come from for one manifest.
@@ -116,8 +119,10 @@ impl Locks {
         let mut source_of: HashMap<PathBuf, usize> = HashMap::new();
         let mut loaded: HashMap<PathBuf, usize> = HashMap::new();
         let mut unlocked = Vec::new();
+        let mut declared = HashMap::new();
         for context in &workspace.manifests {
             let file = &context.file;
+            declared.insert(file.path.clone(), ManifestGroups::read(&file.path));
             let index = match &context.lockfile {
                 LockfileState::Found { path, kind, dir } => {
                     if let Some(&i) = loaded.get(path) {
@@ -155,13 +160,22 @@ impl Locks {
             };
             source_of.insert(file.path.clone(), index);
         }
-        (Self { sources, source_of }, unlocked)
+        (
+            Self {
+                sources,
+                source_of,
+                declared,
+            },
+            unlocked,
+        )
     }
 
     /// What `dep` resolved to, from the lock that governs its manifest.
     pub fn installed(&self, dep: &Dependency) -> Installed {
+        let unread = Err("this manifest was not among the ones loaded".to_string());
+        let declared = self.declared.get(&dep.source_file).unwrap_or(&unread);
         match self.source_of.get(&dep.source_file) {
-            Some(&i) => self.sources[i].installed(dep),
+            Some(&i) => self.sources[i].answer(dep, Some(declared)),
             None => Installed::Unknown(UnknownReason::UnclearOwnership(
                 "no lock file was selected for this manifest".to_string(),
             )),
@@ -173,6 +187,18 @@ impl LockSource {
     /// Precedence: a lock-wide failure first, so it is reported on every row
     /// it governs; then the peer rule; then the lock or the declared floor.
     pub fn installed(&self, dep: &Dependency) -> Installed {
+        self.answer(dep, None)
+    }
+
+    /// [`Self::installed`], with the manifest's group record when the caller
+    /// already read it. A lock lookup needs it to tell whether this
+    /// declaration is the one its package manager uses; without it the
+    /// manifest is read here.
+    fn answer(
+        &self,
+        dep: &Dependency,
+        declared: Option<&Result<ManifestGroups, String>>,
+    ) -> Installed {
         let section = dep.section.as_deref().unwrap_or("");
         let (index, lock_dir) = match self {
             LockSource::Baseline(Installed::Unknown(reason))
@@ -182,6 +208,27 @@ impl LockSource {
             _ if section == "peerDependencies" => return Installed::Unknown(peer()),
             LockSource::Baseline(installed) => return installed.clone(),
             LockSource::Index(index, dir) => (index, dir),
+        };
+        let Some(group) = Group::of_section(section) else {
+            return Installed::Unknown(UnknownReason::UnsupportedResolution(format!(
+                "ncu does not read installed versions for the {section:?} table"
+            )));
+        };
+        let read;
+        let declared = match declared {
+            Some(declared) => declared,
+            None => {
+                read = ManifestGroups::read(&dep.source_file);
+                &read
+            }
+        };
+        let declared = match declared {
+            Ok(groups) => groups,
+            Err(e) => {
+                return Installed::Unknown(UnknownReason::UnreadableLock(format!(
+                    "could not read which dependency groups the manifest uses: {e}"
+                )));
+            }
         };
 
         let manifest_dir = dep
@@ -196,17 +243,129 @@ impl LockSource {
             ));
         };
 
+        // Lock files key edges by the name the manifest declares, which is
+        // the alias for an `npm:` dependency, not the upstream name.
+        let local_key = dep.manifest_key.as_deref().unwrap_or(&dep.name);
+        let declared_in = declared.groups_of(local_key);
+        if !declared_in[group as usize] {
+            return Installed::Unknown(UnknownReason::UnclearOwnership(
+                "package.json changed while ncu was reading it".to_string(),
+            ));
+        }
         let request = Request {
             importer: &importer,
-            // Lock files key edges by the name the manifest declares, which
-            // is the alias for an `npm:` dependency, not the upstream name.
-            local_key: dep.manifest_key.as_deref().unwrap_or(&dep.name),
+            local_key,
             upstream: &dep.name,
             // ncu's parser keeps the specifier as written here.
             raw_spec: &dep.original_line,
-            section,
+            group,
+            declared_in,
         };
         Installed::from(index.lookup(&request))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dependency groups
+// ---------------------------------------------------------------------------
+
+/// A package.json table whose declarations install something. Peer ranges
+/// constrain the consumer instead and are answered before any lock is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Prod = 0,
+    Optional = 1,
+    Dev = 2,
+}
+
+impl Group {
+    const ALL: [Group; 3] = [Group::Prod, Group::Optional, Group::Dev];
+
+    /// The table's name in package.json, and in the npm, bun and pnpm locks
+    /// that copy it.
+    fn field(self) -> &'static str {
+        match self {
+            Group::Prod => "dependencies",
+            Group::Optional => "optionalDependencies",
+            Group::Dev => "devDependencies",
+        }
+    }
+
+    fn of_section(section: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|g| g.field() == section)
+    }
+}
+
+/// How a package manager picks one declaration when a manifest names the
+/// same package in several groups.
+#[derive(Debug, Clone, Copy)]
+enum Precedence {
+    /// The last group in this order that declares the name wins.
+    LastWins([Group; 3]),
+    /// Not modelled: a name in more than one group cannot be answered.
+    Unmodelled(&'static str),
+}
+
+/// npm's Arborist loads `dependencies`, `optionalDependencies`, then
+/// `devDependencies`, each replacing the edge before it. Yarn berry folds
+/// optional declarations into the production ones, then overlays dev.
+const NPM_PRECEDENCE: Precedence = Precedence::LastWins([Group::Prod, Group::Optional, Group::Dev]);
+
+/// pnpm merges dev, then production, then optional declarations, and records
+/// the name only under the group that won.
+const PNPM_PRECEDENCE: Precedence =
+    Precedence::LastWins([Group::Dev, Group::Prod, Group::Optional]);
+
+const BUN_PRECEDENCE: Precedence = Precedence::Unmodelled("bun");
+
+impl Precedence {
+    /// The group whose declaration takes effect, given which groups declare
+    /// the name.
+    fn effective(self, declared_in: [bool; 3]) -> Result<Option<Group>, UnknownReason> {
+        match self {
+            Precedence::LastWins(order) => {
+                Ok(order.into_iter().rev().find(|g| declared_in[*g as usize]))
+            }
+            Precedence::Unmodelled(manager) => {
+                let mut groups = Group::ALL.into_iter().filter(|g| declared_in[*g as usize]);
+                let first = groups.next();
+                if groups.next().is_some() {
+                    return Err(UnknownReason::Ambiguous(format!(
+                        "this name is declared in more than one dependency group, and ncu does not model which one {manager} uses"
+                    )));
+                }
+                Ok(first)
+            }
+        }
+    }
+}
+
+/// Which groups of one package.json declare each name. Read leniently: a
+/// value that is not a string still declares the name, because it can still
+/// shadow a declaration in another group; a table that is not an object
+/// declares nothing.
+#[derive(Debug, Default)]
+pub struct ManifestGroups {
+    groups: [std::collections::HashSet<String>; 3],
+}
+
+impl ManifestGroups {
+    fn read(path: &Path) -> Result<Self, String> {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|e| format!("could not parse {}: {e}", path.display()))?;
+        let mut groups = Self::default();
+        for group in Group::ALL {
+            if let Some(table) = value.get(group.field()).and_then(|t| t.as_object()) {
+                groups.groups[group as usize] = table.keys().cloned().collect();
+            }
+        }
+        Ok(groups)
+    }
+
+    fn groups_of(&self, key: &str) -> [bool; 3] {
+        Group::ALL.map(|g| self.groups[g as usize].contains(key))
     }
 }
 
@@ -236,7 +395,27 @@ pub struct Request<'a> {
     /// The specifier exactly as written in package.json.
     pub raw_spec: &'a str,
     /// The package.json table the declaration is in.
-    pub section: &'a str,
+    pub group: Group,
+    /// Every group of the same manifest that declares `local_key`, indexed
+    /// by [`Group`]; `group` is always among them.
+    pub declared_in: [bool; 3],
+}
+
+impl Request<'_> {
+    /// The manifest side of the edge proof: this declaration must be the one
+    /// its package manager uses. A shadowed declaration resolved to nothing
+    /// of its own, and reinstalling does not change that.
+    fn check_effective(&self, precedence: Precedence) -> Result<(), UnknownReason> {
+        match precedence.effective(self.declared_in)? {
+            Some(group) if group != self.group => {
+                Err(UnknownReason::UnsupportedResolution(format!(
+                    "the {} declaration of this name takes precedence over this one",
+                    group.field()
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// What the lock file says about one dependency edge.
@@ -269,7 +448,10 @@ impl LockIndex {
             LockfileType::Pnpm => {
                 LockIndex::Pnpm(PnpmLock::parse(&content).with_context(parse_err)?)
             }
-            LockfileType::Npm => LockIndex::Npm(NpmLock::parse(&content).with_context(parse_err)?),
+            LockfileType::Npm => match NpmLock::parse(&content).with_context(parse_err)? {
+                Ok(lock) => LockIndex::Npm(lock),
+                Err(reason) => LockIndex::Opaque(reason),
+            },
             LockfileType::Bun => LockIndex::Bun(BunLock::parse(&content).with_context(parse_err)?),
             LockfileType::Yarn => match YarnLock::parse(&content, context) {
                 Ok(lock) => LockIndex::Yarn(lock),
@@ -301,7 +483,11 @@ enum Origin<'a> {
     /// A registry-style record: a package and a version, with whatever
     /// evidence of which registry served it the format keeps.
     Registry {
-        identity: Identity<'a>,
+        /// The package the record installed. A record that only sits under
+        /// an install key names the package of that key: npm writes `name`
+        /// only for an alias, and pnpm and yarn spell an alias out in the
+        /// version or locator.
+        name: &'a str,
         version: Option<&'a str>,
         evidence: Evidence<'a>,
     },
@@ -312,26 +498,12 @@ enum Origin<'a> {
     Bundled,
 }
 
-/// Which package a registry record installed.
-#[derive(Debug)]
-enum Identity<'a> {
-    /// The record names the package. A record that only sits under an install
-    /// key names the package of that key: npm writes `name` only for an alias,
-    /// and npm v1, pnpm and yarn spell an alias out in the version.
-    Named(&'a str),
-    /// The record names no package (a yarn classic alias); only a verified
-    /// public tarball can say which one it is.
-    Unnamed,
-    /// The record spells an alias the reader could not split.
-    Unreadable(&'a str),
-}
-
 /// Evidence of the registry that served a record.
 #[derive(Debug)]
 enum Evidence<'a> {
     None,
-    /// A tarball URL (npm `resolved`, yarn classic `resolved`, the URL in a
-    /// bun registry tuple).
+    /// A tarball URL (npm `resolved`, a pnpm package record's `tarball`, the
+    /// URL in a bun registry tuple).
     Tarball(&'a str),
 }
 
@@ -339,10 +511,10 @@ enum Evidence<'a> {
 ///
 /// Order: sources and bundled copies are never releases; registry evidence is
 /// checked before identity, so a foreign registry is reported as such rather
-/// than as an alias; identity before the version, so an alias is reported as
+/// than as an alias; the name before the version, so an alias is reported as
 /// one even when its version is missing.
 fn judge(origin: Origin<'_>, upstream: &str) -> Resolution {
-    let (identity, version, evidence) = match origin {
+    let (name, version, evidence) = match origin {
         Origin::Source(source) => return other_source(source),
         Origin::Bundled => {
             return Err(UnknownReason::OtherSource(
@@ -350,10 +522,10 @@ fn judge(origin: Origin<'_>, upstream: &str) -> Resolution {
             ));
         }
         Origin::Registry {
-            identity,
+            name,
             version,
             evidence,
-        } => (identity, version, evidence),
+        } => (name, version, evidence),
     };
     // `Some` when a public tarball of `upstream` was recorded; inside it, the
     // release its file name spells, when it spells one.
@@ -361,18 +533,8 @@ fn judge(origin: Origin<'_>, upstream: &str) -> Resolution {
         Evidence::None => None,
         Evidence::Tarball(url) => Some(check_registry_tarball(url, upstream)?),
     };
-    match identity {
-        Identity::Named(name) if name != upstream => {
-            return other_source(format!("alias of {name}"));
-        }
-        Identity::Named(_) => {}
-        Identity::Unnamed if tarball.is_some() => {}
-        Identity::Unnamed => {
-            return Err(UnknownReason::UnclearOwnership(
-                "the lock entry is an alias whose target ncu could not confirm".to_string(),
-            ));
-        }
-        Identity::Unreadable(raw) => return unreadable_version(raw.to_string()),
+    if name != upstream {
+        return other_source(format!("alias of {name}"));
     }
     let Some(version) = version else {
         return unreadable_version("<no version>".to_string());
@@ -502,27 +664,35 @@ struct DeclaredEdges {
 }
 
 impl DeclaredEdges {
-    /// Check that the importer recorded the declaration under its current
-    /// range. Both sides are trimmed: npm and bun copy the manifest value.
-    fn check(&self, request: &Request<'_>) -> Result<(), UnknownReason> {
-        let mut declared = false;
-        for edges in [
-            &self.dependencies,
-            &self.dev_dependencies,
-            &self.optional_dependencies,
-        ] {
-            if let Some(spec) = edges.get(request.local_key) {
-                declared = true;
+    fn group(&self, group: Group) -> &HashMap<String, String> {
+        match group {
+            Group::Prod => &self.dependencies,
+            Group::Optional => &self.optional_dependencies,
+            Group::Dev => &self.dev_dependencies,
+        }
+    }
+
+    /// Check that this declaration takes effect in the manifest and that the
+    /// importer recorded it, as the declaration that took effect then, under
+    /// its current group and range. npm and bun copy the manifest's groups
+    /// into the importer record, so the same precedence applies to both
+    /// sides. Specs are trimmed on both sides: the record copies the
+    /// manifest value.
+    fn check(&self, request: &Request<'_>, precedence: Precedence) -> Result<(), UnknownReason> {
+        request.check_effective(precedence)?;
+        let recorded_in = Group::ALL.map(|g| self.group(g).contains_key(request.local_key));
+        match precedence.effective(recorded_in)? {
+            None => Err(edge_missing_reason()),
+            Some(group) if group != request.group => Err(other_group_reason(group, request)),
+            Some(group) => {
+                let spec = &self.group(group)[request.local_key];
                 if spec.trim() == request.raw_spec.trim() {
-                    return Ok(());
+                    Ok(())
+                } else {
+                    Err(stale_reason())
                 }
             }
         }
-        Err(if declared {
-            stale_reason()
-        } else {
-            edge_missing_reason()
-        })
     }
 }
 
@@ -537,6 +707,16 @@ fn stale_reason() -> UnknownReason {
         "the lock file was written for a different range of this dependency; run an install"
             .to_string(),
     )
+}
+
+/// The lock file's effective declaration of the name is in another group
+/// than the manifest's: the lock was written for a different manifest.
+fn other_group_reason(recorded: Group, request: &Request<'_>) -> UnknownReason {
+    UnknownReason::Stale(format!(
+        "the lock file records this dependency under {}, not {}; run an install",
+        recorded.field(),
+        request.group.field()
+    ))
 }
 
 fn edge_missing_reason() -> UnknownReason {
@@ -606,8 +786,24 @@ pub(crate) mod tests {
             local_key: key,
             upstream: key,
             raw_spec,
-            section: "dependencies",
+            group: Group::Prod,
+            declared_in: [true, false, false],
         }
+    }
+
+    /// `req` for a declaration in `group`, with the manifest also declaring
+    /// the name in `others`.
+    pub(crate) fn req_in<'a>(
+        importer: &'a str,
+        key: &'a str,
+        raw_spec: &'a str,
+        group: Group,
+        others: &[Group],
+    ) -> Request<'a> {
+        let mut request = req(importer, key, raw_spec);
+        request.group = group;
+        request.declared_in = Group::ALL.map(|g| g == group || others.contains(&g));
+        request
     }
 
     pub(crate) fn resolved(v: &str) -> Resolution {
@@ -634,15 +830,20 @@ pub(crate) mod tests {
     // in the test's working directory, the manifest's importer `.`.
     #[test]
     fn a_dev_install_cannot_supply_the_peer_declaration() {
-        let installed = |lock, section, spec| {
-            LockSource::Index(lock, PathBuf::from(".")).installed(&dependency(section, spec))
+        let installed = |lock, section: &str, spec| {
+            let mut declared = ManifestGroups::default();
+            if let Some(group) = Group::of_section(section) {
+                declared.groups[group as usize].insert("react".to_string());
+            }
+            LockSource::Index(lock, PathBuf::from("."))
+                .answer(&dependency(section, spec), Some(&Ok(declared)))
         };
         let locks = || {
             [
                 load(
                     ".yaml",
                     LockfileType::Pnpm,
-                    "lockfileVersion: '9.0'\ndevDependencies:\n  react:\n    specifier: ^18.2.0\n    version: 18.2.0\n",
+                    "lockfileVersion: '9.0'\ndevDependencies:\n  react:\n    specifier: ^18.2.0\n    version: 18.2.0\npackages:\n  react@18.2.0:\n    resolution: {integrity: sha512-test}\nsnapshots:\n  react@18.2.0: {}\n",
                 ),
                 load(
                     ".json",
@@ -660,12 +861,14 @@ pub(crate) mod tests {
                     },"packages":{"react":["react@18.2.0","",{},"sha512-test"]}}"#,
                 ),
                 // A peer range is not a yarn resolution request either:
-                // `react@>=17` belongs to whatever transitive dependency asked.
+                // `react@npm:>=17` belongs to whatever transitive dependency
+                // asked.
                 load(
                     ".lock",
                     LockfileType::Yarn,
-                    "react@>=17:\n  version \"18.2.0\"\n  resolved \"https://registry.yarnpkg.com/react/-/react-18.2.0.tgz\"\n\n\
-react@^18.2.0:\n  version \"18.2.0\"\n  resolved \"https://registry.yarnpkg.com/react/-/react-18.2.0.tgz\"\n",
+                    "__metadata:\n  version: 8\n\n\
+\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  dependencies:\n    react: \"npm:^18.2.0\"\n  peerDependencies:\n    react: \">=17\"\n\n\
+\"react@npm:>=17, react@npm:^18.2.0\":\n  version: 18.2.0\n  resolution: \"react@npm:18.2.0\"\n",
                 ),
             ]
         };
@@ -687,7 +890,11 @@ react@^18.2.0:\n  version \"18.2.0\"\n  resolved \"https://registry.yarnpkg.com/
 
     #[test]
     fn valid_empty_json_locks_still_report_missing_edges() {
-        let npm = load(".json", LockfileType::Npm, r#"{"lockfileVersion":1}"#);
+        let npm = load(
+            ".json",
+            LockfileType::Npm,
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        );
         let bun = load(
             ".lock",
             LockfileType::Bun,
@@ -775,11 +982,12 @@ react@^18.2.0:\n  version \"18.2.0\"\n  resolved \"https://registry.yarnpkg.com/
 
     #[test]
     fn a_tarball_proves_only_its_own_package_and_release() {
-        let tarball = |url| Origin::Registry {
-            identity: Identity::Unnamed,
+        let named = |name, url| Origin::Registry {
+            name,
             version: Some("1.2.3"),
             evidence: Evidence::Tarball(url),
         };
+        let tarball = |url| named("foo", url);
         assert_eq!(
             judge(
                 tarball("https://registry.npmjs.org/foo/-/foo-1.2.3.tgz"),
@@ -789,7 +997,10 @@ react@^18.2.0:\n  version \"18.2.0\"\n  resolved \"https://registry.yarnpkg.com/
         );
         assert_eq!(
             judge(
-                tarball("https://registry.yarnpkg.com/@s/foo/-/foo-1.2.3.tgz#sha1"),
+                named(
+                    "@s/foo",
+                    "https://registry.yarnpkg.com/@s/foo/-/foo-1.2.3.tgz#sha1"
+                ),
                 "@s/foo"
             ),
             resolved("1.2.3")
@@ -813,18 +1024,6 @@ react@^18.2.0:\n  version \"18.2.0\"\n  resolved \"https://registry.yarnpkg.com/
         assert!(matches!(
             judge(tarball("https://mirror.example/foo/-/foo-1.2.3.tgz"), "foo"),
             Err(UnknownReason::UnverifiedRegistry(_))
-        ));
-        // An unnamed record without a tarball proves nothing.
-        assert!(matches!(
-            judge(
-                Origin::Registry {
-                    identity: Identity::Unnamed,
-                    version: Some("1.2.3"),
-                    evidence: Evidence::None,
-                },
-                "foo"
-            ),
-            Err(UnknownReason::UnclearOwnership(_))
         ));
     }
 }

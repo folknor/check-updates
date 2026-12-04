@@ -3,11 +3,11 @@
 use anyhow::Result;
 use check_updates_core::installed::UnknownReason;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    DeclaredEdges, Evidence, Identity, Origin, Request, Resolution, consumer_missing, edge_missing,
-    judge, strip_peer_suffix, unreadable_version,
+    BUN_PRECEDENCE, DeclaredEdges, Evidence, Origin, Request, Resolution, consumer_missing,
+    edge_missing, judge, strip_peer_suffix, unreadable_version,
 };
 use crate::specifier::split_package;
 
@@ -20,6 +20,8 @@ use crate::specifier::split_package;
 pub struct BunLock {
     workspaces: HashMap<String, BunWorkspace>,
     packages: HashMap<String, BunPackage>,
+    /// `patchedDependencies` keys: `<name>@<version>` of the resolved package.
+    patched: HashSet<String>,
     unsupported_config: Option<u64>,
 }
 
@@ -33,6 +35,8 @@ struct BunDocument {
     // Bun treats an omitted packages map as empty.
     #[serde(default)]
     packages: HashMap<String, BunPackage>,
+    #[serde(default)]
+    patched_dependencies: HashMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +110,7 @@ impl BunLock {
         Ok(Self {
             workspaces: parsed.workspaces,
             packages: parsed.packages,
+            patched: parsed.patched_dependencies.into_keys().collect(),
             unsupported_config: (parsed.config_version > 1).then_some(parsed.config_version),
         })
     }
@@ -130,7 +135,7 @@ impl BunLock {
         let Some(workspace) = self.workspaces.get(importer) else {
             return consumer_missing();
         };
-        workspace.edges.check(request)?;
+        workspace.edges.check(request, BUN_PRECEDENCE)?;
 
         let local = request.local_key;
         let mut keys = Vec::new();
@@ -153,7 +158,7 @@ impl BunLock {
 
         for key in &keys {
             if let Some(package) = self.packages.get(key) {
-                let Some(origin) = Self::origin(package) else {
+                let Some(origin) = self.origin(package) else {
                     return unreadable_version(package.descriptor.clone());
                 };
                 return judge(origin, request.upstream);
@@ -162,7 +167,7 @@ impl BunLock {
         edge_missing()
     }
 
-    fn origin(package: &BunPackage) -> Option<Origin<'_>> {
+    fn origin<'a>(&self, package: &'a BunPackage) -> Option<Origin<'a>> {
         let (name, version) = split_package(&package.descriptor)?;
         let version = strip_peer_suffix(version);
         // Any protocol (`workspace:`, `github:`, a URL) is a source; bare
@@ -170,8 +175,14 @@ impl BunLock {
         if version.contains(':') || version.contains('/') {
             return Some(Origin::Source(version.to_string()));
         }
+        // Bun keys a patch by the resolved package, not the declaring alias.
+        if self.patched.contains(&format!("{name}@{version}")) {
+            return Some(Origin::Source(format!(
+                "a patched copy of {name}@{version}"
+            )));
+        }
         Some(Origin::Registry {
-            identity: Identity::Named(name),
+            name,
             version: Some(version),
             evidence: match package.tarball.as_deref() {
                 None | Some("") => Evidence::None,
@@ -184,8 +195,8 @@ impl BunLock {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::tests::{assert_lock_load_error, load, req, resolved};
-    use super::super::{LockfileType, consumer_missing};
+    use super::super::tests::{assert_lock_load_error, load, req, req_in, resolved};
+    use super::super::{Group, LockfileType, consumer_missing};
     use check_updates_core::installed::UnknownReason;
 
     #[test]
@@ -224,6 +235,48 @@ mod tests {
             lock.lookup(&req("packages/z", "lodash", "^3.0.0")),
             consumer_missing()
         );
+    }
+
+    // Bun's precedence between groups is not modelled, so a name in two
+    // groups of either the manifest or the lock is not answered; one group
+    // must be the declaration's own.
+    #[test]
+    fn bun_proves_the_edge_in_its_own_group_and_skips_patches() {
+        let lock = load(
+            ".lock",
+            LockfileType::Bun,
+            r#"{"lockfileVersion":1,"workspaces":{"":{
+                  "dependencies":{"foo":"^1","both":"^1","old":"npm:pat@^1"},
+                  "devDependencies":{"moved":"^1","both":"^1"}}},
+                "patchedDependencies":{"pat@1.0.0":"patches/pat.patch"},
+                "packages":{
+                  "foo":["foo@1.0.0","",{},"x"],
+                  "moved":["moved@1.0.0","",{},"x"],
+                  "both":["both@1.0.0","",{},"x"],
+                  "old":["pat@1.0.0","",{},"x"]}}"#,
+        );
+        assert_eq!(
+            lock.lookup(&req_in(".", "foo", "^1", Group::Prod, &[])),
+            resolved("1.0.0")
+        );
+        assert!(matches!(
+            lock.lookup(&req_in(".", "foo", "^1", Group::Prod, &[Group::Dev])),
+            Err(UnknownReason::Ambiguous(_))
+        ));
+        assert!(matches!(
+            lock.lookup(&req_in(".", "moved", "^1", Group::Prod, &[])),
+            Err(UnknownReason::Stale(_))
+        ));
+        assert!(matches!(
+            lock.lookup(&req_in(".", "both", "^1", Group::Prod, &[])),
+            Err(UnknownReason::Ambiguous(_))
+        ));
+        let mut alias = req(".", "old", "npm:pat@^1");
+        alias.upstream = "pat";
+        assert!(matches!(
+            lock.lookup(&alias),
+            Err(UnknownReason::OtherSource(_))
+        ));
     }
 
     // A registry tuple's URL is checked like any tarball, whatever the
