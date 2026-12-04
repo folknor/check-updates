@@ -37,13 +37,6 @@ workspace even when the report covers one member.
 
 Reported by: installed, manifests, write-back, orchestration.
 
-## BUG-026 - `ncu -u` narrows peer ranges
-
-`peerDependencies` rows are planned like any other, so `^18.0.0` becomes `^18.3.1` for every
-consumer of the package.
-
-Reported by: version-model.
-
 # Finding projects and declarations
 
 ## BUG-032 - The default project path `.` disables path filters and parent config lookup

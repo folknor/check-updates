@@ -809,4 +809,86 @@ mod tests {
             Installed::Declared(_)
         ));
     }
+
+    /// A peer range is the package's promise to its consumers, so no update
+    /// policy may narrow it. This drives the no-lock path, the one that would
+    /// otherwise offer the declared range as a floor, from parsed manifest to
+    /// written text. The twin `devDependencies` row proves the same releases
+    /// do produce a write.
+    #[test]
+    fn no_update_mode_writes_a_peer_range() {
+        use check_updates_core::fetch::{Registry, Release, package_info};
+
+        let input =
+            r#"{"devDependencies":{"react":"^18.0.0"},"peerDependencies":{"react":"^18.0.0"}}"#;
+        let releases = |versions: &[&str]| {
+            package_info(
+                Registry::Npm,
+                "react",
+                versions.iter().map(|version| Release {
+                    version,
+                    published_at: None,
+                    withdrawal: None,
+                }),
+                false,
+            )
+            .expect("valid releases")
+        };
+        // Patch policy writes only when the best in-range release is a patch,
+        // so it gets a release set where that holds.
+        let patch_only = releases(&["18.0.0", "18.0.1"]);
+        let full = releases(&["18.0.0", "18.0.1", "18.3.1", "19.0.0"]);
+        let manifests = HashMap::new();
+
+        for (mode, info) in [
+            (UpdateMode::Patch, &patch_only),
+            (UpdateMode::Minor, &full),
+            (UpdateMode::Latest, &full),
+        ] {
+            let project = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("create project");
+            let path = project.path().join("package.json");
+            std::fs::write(&path, input).expect("write package.json");
+            let (deps, _) = PackageJsonParser::new()
+                .parse_all(&path)
+                .expect("parse package.json");
+            let source = LockSource::Baseline(Installed::without_lock(Ok(())));
+            let checks: Vec<_> = deps
+                .iter()
+                .map(|dep| {
+                    DependencyResolver::new().resolve(
+                        dep,
+                        info,
+                        &source.installed(dep, &manifests),
+                        RequirementSyntax::Npm,
+                    )
+                })
+                .collect();
+            let peer = checks
+                .iter()
+                .find(|check| check.dependency.section.as_deref() == Some("peerDependencies"))
+                .expect("peer row parsed");
+            assert!(peer.writable_spec(mode).is_none(), "{mode:?}");
+            let dev = checks
+                .iter()
+                .find(|check| check.dependency.section.as_deref() == Some("devDependencies"))
+                .expect("dev row parsed");
+            assert!(dev.writable_spec(mode).is_some(), "{mode:?}");
+
+            write_requirements_report(checks.iter().filter_map(|check| {
+                check
+                    .dependency
+                    .location
+                    .as_ref()
+                    .zip(check.writable_spec(mode))
+            }))
+            .into_result()
+            .expect("write succeeds");
+            let written = std::fs::read_to_string(&path).expect("read package.json");
+            assert!(
+                written.ends_with(r#""peerDependencies":{"react":"^18.0.0"}}"#),
+                "{mode:?}: {written}"
+            );
+            assert_ne!(written, input, "{mode:?}");
+        }
+    }
 }
