@@ -2,16 +2,31 @@
 
 use std::path::Path;
 
-use crate::parsers::LockfileType;
-
-use super::LockfileState;
 use super::files::DirFacts;
+use super::npmrc::Value;
+
+/// What one registry selector says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selector {
+    Public,
+    Private,
+    /// Set, but to something the project files alone cannot resolve (an
+    /// environment reference, a list): the packages it selects for have an
+    /// ambiguous registry, while other selectors still answer for theirs.
+    Unknown,
+}
+
+impl Selector {
+    fn of(public: bool) -> Self {
+        if public { Self::Public } else { Self::Private }
+    }
+}
 
 /// Registry selectors from the governing project's package manager config.
 #[derive(Debug, Clone, Default)]
 pub struct RegistryConfig {
-    default: Option<bool>,
-    scopes: std::collections::HashMap<String, bool>,
+    default: Option<Selector>,
+    scopes: std::collections::HashMap<String, Selector>,
     uncertain: bool,
     pub(super) yarn_redirects_bare_ranges: bool,
 }
@@ -34,23 +49,12 @@ impl RegistryConfig {
     /// The selectors beside one manifest, read outside any detector run.
     pub(crate) fn for_manifest(path: &Path) -> Self {
         let root = path.parent().unwrap_or_else(|| Path::new("."));
-        Self::read(&DirFacts::new(root), None, &LockfileState::Unlocked(Ok(())))
+        Self::read(&DirFacts::new(root), None)
     }
 
-    pub(super) fn read(
-        root: &DirFacts,
-        manifest: Option<&serde_json::Value>,
-        lockfile: &LockfileState,
-    ) -> Self {
-        let manager = declared_manager(manifest).or(match lockfile {
-            LockfileState::Found { kind, .. } => Some(match kind {
-                LockfileType::Npm => "npm",
-                LockfileType::Pnpm => "pnpm",
-                LockfileType::Yarn => "yarn",
-                LockfileType::Bun => "bun",
-            }),
-            _ => None,
-        });
+    /// The selectors at `root` that `manager` reads; with no manager known,
+    /// every manager's, a private one winning.
+    pub(super) fn read(root: &DirFacts, manager: Option<&str>) -> Self {
         let mut config = Self::default();
         if let Err(()) = config.read_selectors(root, manager) {
             config.uncertain = true;
@@ -62,21 +66,23 @@ impl RegistryConfig {
         // These are project selectors. User/global config and installer flags
         // can differ from the historical invocation and are not reconstructed.
         let npmrc = root.npmrc().as_ref().map_err(|_| ())?;
-        for (key, value) in &npmrc.entries {
-            let value = value
-                .split(['#', ';'])
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .trim_matches(['"', '\'']);
+        if npmrc.has_unresolved_key() {
+            // Any key, `registry` included, may be hiding behind it.
+            return Err(());
+        }
+        for key in npmrc.keys() {
+            let selector = match npmrc.get(key) {
+                Some(Value::Scalar(value)) => Selector::of(is_public_registry(&value)),
+                Some(Value::NonScalar | Value::Unresolved) => Selector::Unknown,
+                None => continue,
+            };
             if key == "registry" {
-                self.default = Some(is_public_registry(value));
+                self.default = Some(selector);
             } else if let Some(scope) = key
                 .strip_prefix('@')
                 .and_then(|key| key.strip_suffix(":registry"))
             {
-                self.scopes
-                    .insert(scope.to_string(), is_public_registry(value));
+                self.scopes.insert(scope.to_string(), selector);
             }
         }
         let npmrc_default = self.default;
@@ -87,7 +93,9 @@ impl RegistryConfig {
                 return Err(());
             }
             if let Some(registry) = pnpm.get("registry") {
-                self.default = Some(registry.as_str().is_some_and(is_public_registry));
+                self.default = Some(Selector::of(
+                    registry.as_str().is_some_and(is_public_registry),
+                ));
             }
             if let Some(registries) = pnpm.get("registries") {
                 for (scope, registry) in registries.as_mapping().ok_or(())? {
@@ -99,7 +107,7 @@ impl RegistryConfig {
                     };
                     self.scopes.insert(
                         scope.to_string(),
-                        registry.as_str().is_some_and(is_public_registry),
+                        Selector::of(registry.as_str().is_some_and(is_public_registry)),
                     );
                 }
             }
@@ -112,7 +120,9 @@ impl RegistryConfig {
                 .filter_map(|line| line.trim().split_once(char::is_whitespace))
             {
                 if matches!(key, "registry" | "--registry" | "--install.registry") {
-                    self.default = Some(is_public_registry(value.trim().trim_matches(['"', '\''])));
+                    self.default = Some(Selector::of(is_public_registry(
+                        value.trim().trim_matches(['"', '\'']),
+                    )));
                 }
             }
         }
@@ -120,14 +130,14 @@ impl RegistryConfig {
             && let Some(config) = root.yarnrc_yml().as_ref().map_err(|_| ())?
         {
             if let Some(value) = config.get("npmRegistryServer") {
-                self.default = Some(value.as_str().is_some_and(is_public_registry));
+                self.default = Some(Selector::of(value.as_str().is_some_and(is_public_registry)));
             }
             if let Some(scopes) = config.get("npmScopes") {
                 for (scope, settings) in scopes.as_mapping().ok_or(())? {
                     if let Some(value) = settings.get("npmRegistryServer") {
                         self.scopes.insert(
                             scope.as_str().ok_or(())?.to_string(),
-                            value.as_str().is_some_and(is_public_registry),
+                            Selector::of(value.as_str().is_some_and(is_public_registry)),
                         );
                     }
                 }
@@ -138,25 +148,65 @@ impl RegistryConfig {
             && let Some(install) = config.get("install")
         {
             if let Some(registry) = install.get("registry") {
-                self.default = Some(bun_registry_is_public(registry));
+                self.default = Some(Selector::of(bun_registry_is_public(registry)));
             }
             if let Some(scopes) = install.get("scopes") {
                 for (scope, registry) in scopes.as_table().ok_or(())? {
                     self.scopes.insert(
                         scope.trim_start_matches('@').to_string(),
-                        bun_registry_is_public(registry),
+                        Selector::of(bun_registry_is_public(registry)),
                     );
                 }
             }
         }
         if manager.is_none() {
-            if npmrc_default == Some(false) {
-                self.default = Some(false);
+            if let Some(selector @ (Selector::Private | Selector::Unknown)) = npmrc_default {
+                self.default = Some(selector);
             }
-            self.scopes
-                .extend(npmrc_scopes.into_iter().filter(|(_, public)| !public));
+            self.scopes.extend(
+                npmrc_scopes
+                    .into_iter()
+                    .filter(|(_, selector)| *selector != Selector::Public),
+            );
         }
         Ok(())
+    }
+
+    /// Fold in the selectors another context of the same manifest would use:
+    /// a package whose registry the two would choose differently has an
+    /// ambiguous one.
+    pub(super) fn reconcile(&mut self, other: &Self) {
+        self.uncertain |= other.uncertain;
+        self.yarn_redirects_bare_ranges |= other.yarn_redirects_bare_ranges;
+        let effective = |config: &Self, scope: &str| {
+            config
+                .scopes
+                .get(scope)
+                .copied()
+                .or(config.default)
+                .unwrap_or(Selector::Public)
+        };
+        let scopes: Vec<String> = self
+            .scopes
+            .keys()
+            .chain(other.scopes.keys())
+            .cloned()
+            .collect();
+        let mut reconciled = std::collections::HashMap::new();
+        for scope in scopes {
+            let (mine, theirs) = (effective(self, &scope), effective(other, &scope));
+            let selector = if mine == theirs {
+                mine
+            } else {
+                Selector::Unknown
+            };
+            reconciled.insert(scope, selector);
+        }
+        let default = |config: &Self| config.default.unwrap_or(Selector::Public);
+        if default(self) != default(other) {
+            self.default = Some(Selector::Unknown);
+        }
+        self.scopes = reconciled;
     }
 
     pub fn source(&self, name: &str) -> check_updates_core::types::Source {
@@ -177,10 +227,10 @@ impl RegistryConfig {
             .and_then(|name| name.split_once('/'))
             .and_then(|(scope, _)| self.scopes.get(scope))
             .copied();
-        if scoped.or(self.default).unwrap_or(true) {
-            Source::Npm
-        } else {
-            Source::AlternateRegistry
+        match scoped.or(self.default) {
+            None | Some(Selector::Public) => Source::Npm,
+            Some(Selector::Private) => Source::AlternateRegistry,
+            Some(Selector::Unknown) => Source::AmbiguousRegistry,
         }
     }
 }

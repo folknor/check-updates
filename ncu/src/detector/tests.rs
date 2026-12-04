@@ -863,9 +863,11 @@ fn several_lockfiles_at_the_root_are_unknown() -> Result<()> {
     Ok(())
 }
 
+// Lock writers record a member under the path their glob produced, symlinks
+// and all, so the key is the lexical spelling; only `..` is refused.
 #[cfg(unix)]
 #[test]
-fn importer_key_refuses_a_path_through_a_symlink() -> Result<()> {
+fn importer_key_is_the_lexical_spelling() -> Result<()> {
     let tmp = TempDir::new()?;
     let root = tmp.path().join("repo");
     fs::create_dir_all(root.join("packages/core"))?;
@@ -877,7 +879,288 @@ fn importer_key_refuses_a_path_through_a_symlink() -> Result<()> {
         Some("packages/core")
     );
     assert_eq!(importer_key(&root, &root), Some(".".to_string()));
+    assert_eq!(
+        importer_key(&root, &root.join("link/core")).as_deref(),
+        Some("link/core")
+    );
     // `link/../core` reaches elsewhere/core on disk but reads as repo/core.
     assert_eq!(importer_key(&root, &root.join("link/../core")), None);
+    Ok(())
+}
+
+// One manifest discovered under two spellings is two importer records; the
+// lock does not say which one the declaration resolved through.
+#[cfg(unix)]
+#[test]
+fn a_member_found_under_two_paths_has_an_unknown_lock() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(
+        root,
+        r#"{"name":"root","workspaces":["packages/*","alias/*"]}"#,
+    )?;
+    fs::write(root.join("package-lock.json"), "{}")?;
+    write_package_json(&root.join("packages/core"), r#"{"name":"core"}"#)?;
+    fs::create_dir_all(root.join("alias"))?;
+    std::os::unix::fs::symlink(root.join("packages/core"), root.join("alias/core"))?;
+
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert_eq!(ws.manifests.len(), 2);
+    let core = &ws.manifests[1];
+    assert!(
+        matches!(&core.lockfile, LockfileState::Unknown(reason) if reason.contains("several paths")),
+        "{:?}",
+        core.lockfile
+    );
+    // The root itself is unaffected.
+    assert!(matches!(lockfile(&ws), LockfileState::Found { .. }));
+    Ok(())
+}
+
+// The kept spelling may reach only a lock-less workspace while another
+// spelling is governed by a nested workspace's lock: still unknown.
+#[cfg(unix)]
+#[test]
+fn a_member_whose_other_spelling_is_locked_has_an_unknown_lock() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"name":"root","workspaces":["alias","nested/p"]}"#)?;
+    write_package_json(&root.join("nested"), r#"{"name":"n","workspaces":["p"]}"#)?;
+    fs::write(root.join("nested/package-lock.json"), "{}")?;
+    write_package_json(&root.join("nested/p"), r#"{"name":"p"}"#)?;
+    std::os::unix::fs::symlink(root.join("nested/p"), root.join("alias"))?;
+
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert_eq!(ws.manifests.len(), 2);
+    assert!(ws.manifests[1].file.path.ends_with("alias/package.json"));
+    assert!(
+        matches!(&ws.manifests[1].lockfile, LockfileState::Unknown(reason) if reason.contains("several paths")),
+        "{:?}",
+        ws.manifests[1].lockfile
+    );
+    Ok(())
+}
+
+// Spellings governed by different roots can select different registries;
+// a package they disagree on has an ambiguous one.
+#[cfg(unix)]
+#[test]
+fn spellings_that_select_different_registries_are_ambiguous() -> Result<()> {
+    use check_updates_core::types::Source;
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"name":"root","workspaces":["alias","nested/p"]}"#)?;
+    write_package_json(&root.join("nested"), r#"{"name":"n","workspaces":["p"]}"#)?;
+    fs::write(
+        root.join("nested/.npmrc"),
+        "@team:registry=https://registry.example/\n",
+    )?;
+    write_package_json(&root.join("nested/p"), r#"{"name":"p"}"#)?;
+    std::os::unix::fs::symlink(root.join("nested/p"), root.join("alias"))?;
+
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    let member = &ws.manifests[1];
+    assert!(matches!(member.lockfile, LockfileState::Unlocked(Ok(()))));
+    assert!(matches!(
+        member.registries.source("@team/x"),
+        Source::AmbiguousRegistry
+    ));
+    assert!(matches!(member.registries.source("left-pad"), Source::Npm));
+    Ok(())
+}
+
+// A claiming ancestor's lock decision, not the presence of a lock file, ends
+// the ownership search: `package-lock=false` makes the nearer workspace the
+// install context even with a lock on disk further up, and an inline comment
+// does not hide the setting.
+#[test]
+fn package_lock_false_at_a_nearer_workspace_stops_the_search() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"name":"root","workspaces":["group/*"]}"#)?;
+    fs::write(root.join("package-lock.json"), "{}")?;
+    write_package_json(&root.join("group"), r#"{"name":"g","workspaces":["*"]}"#)?;
+    fs::write(
+        root.join("group/.npmrc"),
+        "package-lock=false # no lock here\n",
+    )?;
+    write_package_json(&root.join("group/core"), r#"{"name":"core"}"#)?;
+
+    let ws = ProjectDetector::new(root.join("group/core")).workspace()?;
+    assert!(
+        matches!(lockfile(&ws), LockfileState::Unlocked(Ok(()))),
+        "{:?}",
+        lockfile(&ws)
+    );
+
+    // A value npm would not read as a boolean leaves the lock unknown.
+    fs::write(root.join("group/.npmrc"), "package-lock=${LOCK}\n")?;
+    let ws = ProjectDetector::new(root.join("group/core")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+    Ok(())
+}
+
+// A pnpm root keeping per-project lock files governs its member even when the
+// member's own lock file is missing; an outer lock does not take over.
+#[test]
+fn a_per_project_pnpm_root_governs_a_member_without_its_lock() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let outer = tmp.path();
+    write_package_json(outer, r#"{"name":"outer"}"#)?;
+    fs::write(
+        outer.join("pnpm-workspace.yaml"),
+        "packages:\n  - 'inner/**'\n",
+    )?;
+    fs::write(outer.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+    let inner = outer.join("inner");
+    write_package_json(&inner, r#"{"name":"inner"}"#)?;
+    fs::write(
+        inner.join("pnpm-workspace.yaml"),
+        "packages:\n  - packages/*\nsharedWorkspaceLockfile: false\n",
+    )?;
+    write_package_json(&inner.join("packages/core"), r#"{"name":"core"}"#)?;
+
+    let ws = ProjectDetector::new(inner.join("packages/core")).workspace()?;
+    assert!(
+        matches!(lockfile(&ws), LockfileState::Unlocked(_)),
+        "{:?}",
+        lockfile(&ws)
+    );
+    Ok(())
+}
+
+/// A root with `workspaces`, a lock file, and members a, b, c and skip.
+fn workspaces_root(root: &Path, workspaces: &str, lock: (&str, &str)) -> Result<()> {
+    write_package_json(
+        root,
+        &format!(r#"{{"name":"root","workspaces":{workspaces}}}"#),
+    )?;
+    fs::write(root.join(lock.0), lock.1)?;
+    for member in ["a", "b", "c", "skip"] {
+        write_package_json(&root.join("packages").join(member), r#"{"name":"m"}"#)?;
+    }
+    Ok(())
+}
+
+fn member_names(ws: &Workspace) -> Vec<String> {
+    let mut names: Vec<String> = ws.manifests[1..]
+        .iter()
+        .filter_map(|m| {
+            m.file
+                .path
+                .parent()?
+                .file_name()?
+                .to_str()
+                .map(str::to_string)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+const BERRY_LOCK: &str = "__metadata:\n  version: 8\n";
+const CLASSIC_LOCK: &str = "# THIS IS AN AUTOGENERATED FILE.\n# yarn lockfile v1\n";
+
+// Yarn Berry globs with fast-glob: braces expand, and `!` removes what it
+// matches wherever it stands.
+#[test]
+fn yarn_berry_expands_braces_and_excludes() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    workspaces_root(
+        root,
+        r#"["!packages/skip","packages/{a,b,skip}"]"#,
+        ("yarn.lock", BERRY_LOCK),
+    )?;
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert_eq!(member_names(&ws), ["a", "b"]);
+
+    let ws = ProjectDetector::new(root.join("packages/skip")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Unlocked(_)));
+    let ws = ProjectDetector::new(root.join("packages/a")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Found { .. }));
+    Ok(())
+}
+
+// bun excludes like Berry, except that a directory listed by its path stays.
+#[test]
+fn bun_keeps_a_listed_path_its_exclusions_match() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    workspaces_root(
+        root,
+        r#"["packages/{a,b}","packages/skip","!packages/skip","!packages/b"]"#,
+        ("bun.lock", "{}"),
+    )?;
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert_eq!(member_names(&ws), ["a", "skip"]);
+    Ok(())
+}
+
+// Yarn Classic honours `!` when a member looks for its root but not when the
+// root discovers members, so a member it could name is uncertain from both
+// sides; braces still expand.
+#[test]
+fn yarn_classic_negation_is_uncertain() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    workspaces_root(root, r#"["packages/{a,b}"]"#, ("yarn.lock", CLASSIC_LOCK))?;
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert_eq!(member_names(&ws), ["a", "b"]);
+
+    workspaces_root(
+        root,
+        r#"["packages/*","!packages/skip"]"#,
+        ("yarn.lock", CLASSIC_LOCK),
+    )?;
+    let ws = ProjectDetector::new(root.join("packages/a")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    // Kept, with the same unknown answer a run inside it gets.
+    assert_eq!(member_names(&ws), ["a", "b", "c", "skip"]);
+    assert!(
+        ws.manifests[1..]
+            .iter()
+            .all(|m| matches!(m.lockfile, LockfileState::Unknown(_)))
+    );
+    Ok(())
+}
+
+// With no lock file, `packageManager` picks the rules.
+#[test]
+fn package_manager_picks_the_rules_without_a_lock() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    workspaces_root(root, r#"["packages/*","!packages/skip"]"#, ("x", ""))?;
+    write_package_json(
+        root,
+        r#"{"name":"root","packageManager":"yarn@4.1.0","workspaces":["!packages/skip","packages/*"]}"#,
+    )?;
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    // npm's ordered cancellation would keep skip; Berry removes it.
+    assert_eq!(member_names(&ws), ["a", "b", "c"]);
+    Ok(())
+}
+
+// A lock file of another manager than `packageManager` names is no proof;
+// where the two managers' rules agree the member is still found.
+#[test]
+fn a_lock_conflicting_with_package_manager_is_unknown() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    workspaces_root(root, r#"["packages/*"]"#, ("package-lock.json", "{}"))?;
+    write_package_json(
+        root,
+        r#"{"name":"root","packageManager":"bun@1.2.0","workspaces":["packages/*"]}"#,
+    )?;
+    let ws = ProjectDetector::new(root.join("packages/a")).workspace()?;
+    assert!(
+        matches!(lockfile(&ws), LockfileState::Unknown(reason) if reason.contains("packageManager")),
+        "{:?}",
+        lockfile(&ws)
+    );
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert_eq!(member_names(&ws), ["a", "b", "c", "skip"]);
     Ok(())
 }

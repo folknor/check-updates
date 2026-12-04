@@ -1,89 +1,125 @@
 //! Which lock file answers for a manifest, how to address the manifest inside
 //! it, and what can redirect resolution when there is none.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::parsers::{LockContext, LockfileType};
 
-use super::LockfileState;
-use super::files::{DirFacts, Npmrc};
-use super::membership::{slash_path, uses_pnpm};
+use super::files::DirFacts;
+use super::membership::slash_path;
 
-/// The lock file governing the manifest in `project`, under the workspace
-/// root `root`.
-pub(super) fn select_lockfile(
+/// What a workspace root says about the lock file of one project under it.
+/// Lock presence and lock eligibility are one decision, so ownership and
+/// selection can never disagree about a root.
+#[derive(Debug, Clone)]
+pub(super) enum LockDecision {
+    /// Read this file; importer keys are relative to `dir`.
+    Found {
+        path: PathBuf,
+        kind: LockfileType,
+        dir: PathBuf,
+    },
+    /// The root's lock situation cannot be resolved safely.
+    Unknown(String),
+    /// The root's configuration establishes that no lock file records the
+    /// project: locking is switched off, or the per-project lock file pnpm
+    /// was told to keep is missing. The root still governs.
+    Unlocked,
+    /// No lock file, and no configuration that says where one belongs. A
+    /// claiming root like this does not hide a workspace above it.
+    NoEvidence,
+}
+
+/// The lock decision of workspace root `root` for the manifest in `project`
+/// (which may be `root` itself).
+pub(super) fn decide(
     root: &DirFacts,
     project: &DirFacts,
     diagnostics: &mut Vec<String>,
-    unlocked: impl Fn() -> LockfileState,
-) -> LockfileState {
+) -> LockDecision {
     let lock = match root.root_lock() {
         Ok(lock) => lock,
-        Err(reason) => return LockfileState::Unknown(reason),
+        Err(reason) => return LockDecision::Unknown(reason),
     };
-    let kind = lock.as_ref().map(|(_, kind)| *kind);
-    let pnpm_context = uses_pnpm(root, kind);
-    let empty = Npmrc {
-        entries: Vec::new(),
-    };
-    let npmrc = if pnpm_context || matches!(kind, None | Some(LockfileType::Npm)) {
-        match root.npmrc() {
-            Ok(config) => config,
-            Err(error) => return LockfileState::Unknown(error.clone()),
-        }
-    } else {
-        &empty
-    };
+    let managers = root.managers();
+    if let Some(conflict) = &managers.conflict {
+        return LockDecision::Unknown(conflict.clone());
+    }
+    let family = managers.lock_kind();
 
-    if pnpm_context {
+    if family == Some(LockfileType::Pnpm) {
+        let npmrc = match root.npmrc() {
+            Ok(config) => config,
+            Err(error) => return LockDecision::Unknown(error.clone()),
+        };
         let pnpm = root.pnpm();
         if let Some(error) = &pnpm.error {
-            return LockfileState::Unknown(error.clone());
+            return LockDecision::Unknown(error.clone());
         }
         if pnpm.get("lockfileDir").is_some() || npmrc.get("lockfile-dir").is_some() {
-            return LockfileState::Unknown(
+            return LockDecision::Unknown(
                 "a custom pnpm lockfileDir is set, which ncu does not support".to_string(),
             );
         }
-        if pnpm.flag("lockfile") == Some(false) || npmrc.is_false("lockfile") {
+        let locking_off = match npmrc.flag("lockfile") {
+            Ok(flag) => pnpm.flag("lockfile") == Some(false) || flag == Some(false),
+            Err(reason) => return LockDecision::Unknown(reason),
+        };
+        if locking_off {
             if lock.is_some() {
                 diagnostics.push(format!(
                     "pnpm is configured with lockfile: false, so {} is ignored",
                     root.dir().join("pnpm-lock.yaml").display()
                 ));
             }
-            return unlocked();
+            return LockDecision::Unlocked;
         }
         // Per-project lock files only when pnpm is explicitly told so.
-        if project.dir() != root.dir()
-            && (pnpm.flag("sharedWorkspaceLockfile") == Some(false)
-                || npmrc.is_false("shared-workspace-lockfile"))
-        {
+        let per_project = match npmrc.flag("shared-workspace-lockfile") {
+            Ok(flag) => pnpm.flag("sharedWorkspaceLockfile") == Some(false) || flag == Some(false),
+            Err(reason) => return LockDecision::Unknown(reason),
+        };
+        if per_project && project.dir() != root.dir() {
             return match project.has_lock(LockfileType::Pnpm) {
-                Some(own) => LockfileState::Found {
+                Ok(Some(own)) => LockDecision::Found {
                     path: own,
                     kind: LockfileType::Pnpm,
                     dir: project.dir().to_path_buf(),
                 },
-                None => unlocked(),
+                Ok(None) => LockDecision::Unlocked,
+                Err(reason) => LockDecision::Unknown(reason),
             };
         }
     }
 
-    let Some((path, kind)) = lock else {
-        return unlocked();
-    };
-    if kind == LockfileType::Npm && npmrc.is_false("package-lock") {
-        diagnostics.push(format!(
-            "npm is configured with package-lock=false, so {} is ignored",
-            path.display()
-        ));
-        return unlocked();
+    if family == Some(LockfileType::Npm) {
+        // Checked before the lock file's presence: `package-lock=false` at a
+        // root makes it the install context whether or not a lock is on disk.
+        let disabled = match root.npmrc() {
+            Ok(npmrc) => match npmrc.flag("package-lock") {
+                Ok(flag) => flag == Some(false),
+                Err(reason) => return LockDecision::Unknown(reason),
+            },
+            Err(error) => return LockDecision::Unknown(error.clone()),
+        };
+        if disabled {
+            if let Some((path, _)) = &lock {
+                diagnostics.push(format!(
+                    "npm is configured with package-lock=false, so {} is ignored",
+                    path.display()
+                ));
+            }
+            return LockDecision::Unlocked;
+        }
     }
-    LockfileState::Found {
-        path,
-        kind,
-        dir: root.dir().to_path_buf(),
+
+    match lock {
+        Some((path, kind)) => LockDecision::Found {
+            path,
+            kind,
+            dir: root.dir().to_path_buf(),
+        },
+        None => LockDecision::NoEvidence,
     }
 }
 
@@ -138,11 +174,18 @@ pub(super) fn lock_context(root: &DirFacts, manifest: Option<&serde_json::Value>
     }
 }
 
-/// The importer key of the project in `manifest_dir` inside a lock file in
-/// `lock_dir`: the relative path, forward slashes, `"."` for the lock file's
-/// own project. `None` when `manifest_dir` is not lexically below `lock_dir`,
-/// or when the lexical path and the filesystem disagree about which directory
-/// it names (a symlink in between) - then the key would name another importer.
+/// The importer key of the project in `manifest_dir` inside a path-keyed lock
+/// file in `lock_dir`: the relative path, forward slashes, `"."` for the lock
+/// file's own project. `None` when `manifest_dir` is not lexically below
+/// `lock_dir` (`..` included).
+///
+/// The key is the lexical spelling, symlinks and all, never the resolved
+/// target: npm (`@npmcli/map-workspaces`), pnpm (`getLockfileImporterId` of
+/// the discovered directory) and Yarn Berry (`relativeCwd` of the globbed
+/// path) all record a workspace under the path their glob produced. A member
+/// reached through a symlink is recorded as `link/core`, so that is the key.
+/// When one manifest is discovered under several spellings, the detector
+/// marks its lock state unknown instead of choosing one here.
 pub fn importer_key(lock_dir: &Path, manifest_dir: &Path) -> Option<String> {
     let lock_dir = std::path::absolute(lock_dir).ok()?;
     let manifest_dir = std::path::absolute(manifest_dir).ok()?;
@@ -151,11 +194,6 @@ pub fn importer_key(lock_dir: &Path, manifest_dir: &Path) -> Option<String> {
         .components()
         .any(|c| !matches!(c, Component::Normal(_)))
     {
-        return None;
-    }
-    let same_dir = std::fs::canonicalize(lock_dir.join(relative)).ok()?
-        == std::fs::canonicalize(&manifest_dir).ok()?;
-    if !same_dir {
         return None;
     }
     let key = slash_path(relative);

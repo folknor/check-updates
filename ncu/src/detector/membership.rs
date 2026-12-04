@@ -9,9 +9,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::parsers::LockfileType;
-
 use super::files::DirFacts;
+use super::manager::Manager;
 
 /// Directory names that never contain a workspace member's own `package.json`,
 /// only installed or vendored third-party copies of one.
@@ -36,6 +35,10 @@ struct Rule {
     arms: Vec<Arm>,
     /// Why some part of this rule cannot be evaluated, if it cannot.
     unsupported: Option<String>,
+    /// An include no exclusion removes: bun keeps a directory listed by its
+    /// path. Judged on the pattern as written, before brace expansion, so
+    /// `packages/{a,b}` is a glob an exclusion can still narrow.
+    exempt: bool,
 }
 
 #[derive(Debug)]
@@ -94,6 +97,19 @@ impl Rule {
             text,
             arms,
             unsupported,
+            exempt: false,
+        }
+    }
+
+    /// A rule that names something no arm can evaluate, for `reason`.
+    fn unsupported(text: String, reason: &str) -> Self {
+        Self {
+            unsupported: Some(format!(
+                "workspace pattern {text:?} cannot be evaluated: {reason}"
+            )),
+            text,
+            arms: Vec::new(),
+            exempt: false,
         }
     }
 
@@ -130,29 +146,86 @@ pub(super) enum Claim {
     Unknown(String),
 }
 
-/// Workspace member patterns, as the governing package manager reads them,
-/// after the manager's own rule processing (npm's cancellation).
+/// One package manager's workspace member patterns, after the manager's own
+/// rule processing (npm's cancellation). Empty when that manager reads no
+/// declaration here, which claims nothing.
 #[derive(Debug, Default)]
-pub(super) struct Membership {
+pub(super) struct RuleSet {
     includes: Vec<Rule>,
     excludes: Vec<Rule>,
     /// One diagnostic per declared pattern that cannot be evaluated, taken
     /// before rule processing: a rule npm cancels stops deciding anything,
     /// but its syntax is still reported.
     problems: Vec<String>,
+    /// This manager's declaration could not be read: every answer it gives
+    /// is unknown, for this reason.
+    broken: Option<String>,
 }
 
-impl Membership {
+impl RuleSet {
     fn new(includes: Vec<Rule>, excludes: Vec<Rule>, problems: Vec<String>) -> Self {
         Self {
             includes,
             excludes,
             problems,
+            broken: None,
         }
     }
 
-    pub(super) fn problems(&self) -> &[String] {
-        &self.problems
+    /// The one rule. An exempt inclusion settles it; then a definite
+    /// exclusion; a definite inclusion stands unless an exclusion ncu cannot
+    /// evaluate might remove it; with no definite inclusion, an inclusion ncu
+    /// cannot evaluate might add it.
+    fn claim_relative(&self, relative: &str) -> Claim {
+        if let Some(reason) = &self.broken {
+            return Claim::Unknown(reason.clone());
+        }
+        if self
+            .includes
+            .iter()
+            .any(|rule| rule.exempt && rule.matches(relative))
+        {
+            return Claim::Member;
+        }
+        if self.excludes.iter().any(|rule| rule.matches(relative)) {
+            return Claim::NotMember;
+        }
+        let unsupported = |rules: &[Rule]| rules.iter().find_map(|rule| rule.unsupported.clone());
+        if self.includes.iter().any(|rule| rule.matches(relative)) {
+            return unsupported(&self.excludes).map_or(Claim::Member, Claim::Unknown);
+        }
+        unsupported(&self.includes).map_or(Claim::NotMember, Claim::Unknown)
+    }
+}
+
+/// Workspace membership declared at one directory: one rule set per package
+/// manager that may have installed from it. Usually one; several when the
+/// evidence leaves the manager open, and then only an answer every set
+/// gives is an answer.
+#[derive(Debug, Default)]
+pub(super) struct Membership {
+    sets: Vec<RuleSet>,
+    /// Why there are several sets.
+    ambiguity: Option<String>,
+}
+
+impl Membership {
+    #[cfg(test)]
+    fn single(set: RuleSet) -> Self {
+        Self {
+            sets: vec![set],
+            ambiguity: None,
+        }
+    }
+
+    pub(super) fn problems(&self) -> Vec<String> {
+        let mut problems: Vec<String> = Vec::new();
+        for problem in self.sets.iter().flat_map(|set| &set.problems) {
+            if !problems.contains(problem) {
+                problems.push(problem.clone());
+            }
+        }
+        problems
     }
 
     /// Whether this membership, declared at `root`, makes `project` a member.
@@ -166,18 +239,21 @@ impl Membership {
         self.claim_relative(&slash_path(relative))
     }
 
-    /// The one rule. A definite exclusion settles it; a definite inclusion
-    /// stands unless an exclusion ncu cannot evaluate might remove it; with
-    /// no definite inclusion, an inclusion ncu cannot evaluate might add it.
+    /// The answer every candidate manager gives, or unknown.
     fn claim_relative(&self, relative: &str) -> Claim {
-        if self.excludes.iter().any(|rule| rule.matches(relative)) {
+        let mut answers = self.sets.iter().map(|set| set.claim_relative(relative));
+        let Some(first) = answers.next() else {
             return Claim::NotMember;
+        };
+        if answers.all(|answer| answer == first) {
+            return first;
         }
-        let unsupported = |rules: &[Rule]| rules.iter().find_map(|rule| rule.unsupported.clone());
-        if self.includes.iter().any(|rule| rule.matches(relative)) {
-            return unsupported(&self.excludes).map_or(Claim::Member, Claim::Unknown);
-        }
-        unsupported(&self.includes).map_or(Claim::NotMember, Claim::Unknown)
+        Claim::Unknown(format!(
+            "{}, and the candidate managers' workspace rules disagree about {relative}",
+            self.ambiguity
+                .as_deref()
+                .unwrap_or("the package manager is unclear")
+        ))
     }
 
     /// The members below `root`, in discovery order: by the first include
@@ -192,7 +268,12 @@ impl Membership {
     /// bounded depth is finite and always proceeds; descent admitted only by a
     /// `**` arm refuses a symlink back into the current branch.
     pub(super) fn discover(&self, root: &Path, diagnostics: &mut Vec<String>) -> Vec<PathBuf> {
-        let arms: Vec<&Arm> = self.includes.iter().flat_map(|rule| &rule.arms).collect();
+        let arms: Vec<&Arm> = self
+            .sets
+            .iter()
+            .flat_map(|set| &set.includes)
+            .flat_map(|rule| &rule.arms)
+            .collect();
         let mut found: Vec<(usize, PathBuf)> = Vec::new();
         if !arms.is_empty() {
             let mut walk = Walk {
@@ -331,20 +412,23 @@ impl Walk<'_> {
             return;
         }
         let text = relative.join("/");
-        match self.membership.claim_relative(&text) {
-            Claim::Member => {
-                let order = self
-                    .arms
-                    .iter()
-                    .position(|arm| arm_matches(&arm.pattern, &text))
-                    .unwrap_or(usize::MAX);
-                self.found.push((order, relative.iter().collect()));
-            }
-            Claim::NotMember => {}
-            Claim::Unknown(reason) => self.diagnostics.push(format!(
-                "{} may or may not be a workspace member ({reason}); not checked",
+        let claim = self.membership.claim_relative(&text);
+        if let Claim::Unknown(reason) = &claim {
+            // Kept: the per-manifest ownership search answers it exactly as a
+            // run inside the directory would, which may find a nearer
+            // workspace that settles it, or make its lock state unknown.
+            self.diagnostics.push(format!(
+                "{} may or may not be a workspace member ({reason})",
                 dir.display()
-            )),
+            ));
+        }
+        if claim != Claim::NotMember {
+            let order = self
+                .arms
+                .iter()
+                .position(|arm| arm_matches(&arm.pattern, &text))
+                .unwrap_or(usize::MAX);
+            self.found.push((order, relative.iter().collect()));
         }
     }
 }
@@ -368,8 +452,8 @@ fn read_declaration(
     facts: &DirFacts,
     notes: &mut Vec<String>,
 ) -> Result<Option<Membership>, String> {
-    let lock = match facts.root_lock() {
-        Ok(lock) => lock,
+    match facts.root_lock() {
+        Ok(_) => {}
         Err(message) => {
             // A manifest that exists but cannot be read may declare a workspace.
             let declares = facts.pnpm().present
@@ -387,41 +471,84 @@ fn read_declaration(
         }
     };
 
-    if uses_pnpm(facts, lock.as_ref().map(|(_, kind)| *kind)) {
-        let config = facts.pnpm();
-        if let Some(error) = &config.error {
-            return Err(error.clone());
-        }
-        let Some(packages) = config.get("packages") else {
-            return Ok(None);
-        };
-        let path = facts.dir().join("pnpm-workspace.yaml");
-        let patterns = packages
-            .as_sequence()
-            .and_then(|list| {
-                list.iter()
-                    .map(serde_yaml::Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| format!("{}: `packages` is not a list of strings", path.display()))?;
-        let (mut includes, mut excludes) = (Vec::new(), Vec::new());
-        for pattern in patterns {
-            match pattern.strip_prefix('!') {
-                Some(negated) => excludes.push(Rule::new(normalize_pattern(negated), true)),
-                None => includes.push(Rule::new(normalize_pattern(pattern), true)),
-            }
-        }
-        let problems = problems_of(includes.iter().chain(&excludes));
-        return Ok(Some(Membership::new(includes, excludes, problems)));
+    let managers = facts.managers();
+    let mut reads = Vec::new();
+    for manager in &managers.candidates {
+        reads.push(match manager {
+            Manager::Pnpm => pnpm_rules(facts),
+            manager => workspaces_patterns(facts).map(|patterns| {
+                patterns.map(|patterns| match manager {
+                    Manager::Npm => npm_rules(patterns.iter().map(String::as_str)),
+                    Manager::YarnBerry => negating_rules(&patterns, Negation::Exclude, false),
+                    Manager::Bun => negating_rules(&patterns, Negation::Exclude, true),
+                    // pnpm is answered by its own arm above.
+                    Manager::YarnClassic | Manager::Pnpm => {
+                        negating_rules(&patterns, Negation::Unsupported, false)
+                    }
+                })
+            }),
+        });
     }
+    // One manager whose declaration cannot be read leaves membership
+    // unclear. Among several candidates, it is that candidate's answer
+    // everywhere, so the others' rules still drive discovery and the rows
+    // they find are judged, not dropped.
+    if !reads.iter().any(Result::is_ok) {
+        // There is always a candidate, so always an error here.
+        return Err(reads.into_iter().find_map(Result::err).unwrap_or_default());
+    }
+    let mut sets = Vec::new();
+    let mut declared = false;
+    for read in reads {
+        let set = match read {
+            Ok(set) => set,
+            Err(reason) => Some(RuleSet {
+                broken: Some(reason),
+                ..RuleSet::default()
+            }),
+        };
+        declared |= set.is_some();
+        sets.push(set.unwrap_or_default());
+    }
+    if !declared {
+        return Ok(None);
+    }
+    Ok(Some(Membership {
+        sets,
+        ambiguity: managers.ambiguity.clone(),
+    }))
+}
 
+/// pnpm's members: `pnpm-workspace.yaml` `packages`, never package.json.
+fn pnpm_rules(facts: &DirFacts) -> Result<Option<RuleSet>, String> {
+    let config = facts.pnpm();
+    if let Some(error) = &config.error {
+        return Err(error.clone());
+    }
+    let Some(packages) = config.get("packages") else {
+        return Ok(None);
+    };
+    let path = facts.dir().join("pnpm-workspace.yaml");
+    let patterns: Vec<String> = packages
+        .as_sequence()
+        .and_then(|list| {
+            list.iter()
+                .map(|value| value.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| format!("{}: `packages` is not a list of strings", path.display()))?;
+    Ok(Some(negating_rules(&patterns, Negation::Exclude, false)))
+}
+
+/// The package.json `workspaces` patterns: an array, or Yarn's and bun's
+/// `{ "packages": [...] }`.
+fn workspaces_patterns(facts: &DirFacts) -> Result<Option<Vec<String>>, String> {
     let Some(manifest) = facts.package_json().clone()? else {
         return Ok(None);
     };
     let Some(workspaces) = manifest.get("workspaces") else {
         return Ok(None);
     };
-    // npm/yarn: an array, or yarn's { "packages": [...] }.
     let malformed = || {
         format!(
             "{}: `workspaces` is not a list of strings",
@@ -436,39 +563,60 @@ fn read_declaration(
         },
         _ => return Err(malformed()),
     };
-    let patterns = list
-        .iter()
-        .map(serde_json::Value::as_str)
+    list.iter()
+        .map(|value| value.as_str().map(str::to_string))
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(malformed)?;
-    let membership = if lock
-        .as_ref()
-        .is_none_or(|(_, kind)| *kind == LockfileType::Npm)
-    {
-        npm_membership(patterns.into_iter())
-    } else {
-        let includes: Vec<_> = patterns
-            .into_iter()
-            .map(|pattern| Rule::new(normalize_pattern(pattern), false))
-            .collect();
-        let problems = problems_of(&includes);
-        Membership::new(includes, Vec::new(), problems)
-    };
-    Ok(Some(membership))
+        .map(Some)
+        .ok_or_else(malformed)
 }
 
-fn problems_of<'a>(rules: impl IntoIterator<Item = &'a Rule>) -> Vec<String> {
-    rules
-        .into_iter()
-        .filter_map(|rule| rule.unsupported.clone())
-        .collect()
+/// What a leading `!` does under one manager's rules.
+#[derive(Clone, Copy)]
+enum Negation {
+    /// Removes what it matches, wherever it stands in the list: pnpm, Yarn
+    /// Berry (fast-glob) and bun.
+    Exclude,
+    /// Yarn Classic applies it when finding the workspace root from a member
+    /// (micromatch) but not when discovering members from the root (each
+    /// pattern globbed alone), so the two entry points disagree on it.
+    Unsupported,
 }
 
-pub(super) fn uses_pnpm(facts: &DirFacts, lock: Option<LockfileType>) -> bool {
-    match lock {
-        Some(kind) => kind == LockfileType::Pnpm,
-        None => facts.pnpm().present,
+/// Braces expanded; `!` patterns per `negation`; with `bun_exemption`, an
+/// include written without wildcards is never excluded.
+fn negating_rules(patterns: &[String], negation: Negation, bun_exemption: bool) -> RuleSet {
+    let (mut includes, mut excludes) = (Vec::new(), Vec::new());
+    for pattern in patterns {
+        match pattern.strip_prefix('!') {
+            Some(negated) => excludes.push(match negation {
+                Negation::Exclude => Rule::new(normalize_pattern(negated), true),
+                Negation::Unsupported => Rule::unsupported(
+                    normalize_pattern(pattern),
+                    "Yarn Classic applies `!` patterns when finding the workspace root, \
+                     but not when discovering members",
+                ),
+            }),
+            None => {
+                let text = normalize_pattern(pattern);
+                let literal = !text.contains(['*', '?', '[', '{']);
+                let mut rule = Rule::new(text, true);
+                rule.exempt = bun_exemption && literal;
+                includes.push(rule);
+            }
+        }
     }
+    let problems = includes
+        .iter()
+        .chain(&excludes)
+        .filter_map(|rule| rule.unsupported.clone())
+        .collect();
+    RuleSet::new(includes, excludes, problems)
+}
+
+/// npm's rules as a whole membership, for callers that have only patterns.
+#[cfg(test)]
+pub(super) fn npm_membership<'a>(patterns: impl Iterator<Item = &'a str>) -> Membership {
+    Membership::single(npm_rules(patterns))
 }
 
 /// npm's rule processing, after `@npmcli/map-workspaces`: rules apply in
@@ -477,7 +625,7 @@ pub(super) fn uses_pnpm(facts: &DirFacts, lock: Option<LockfileType>) -> bool {
 /// arms do not match it stays, unsupported arms and all: nothing proves it
 /// inapplicable. Then any include whose text a surviving exclusion matches is
 /// dropped.
-pub(super) fn npm_membership<'a>(patterns: impl Iterator<Item = &'a str>) -> Membership {
+fn npm_rules<'a>(patterns: impl Iterator<Item = &'a str>) -> RuleSet {
     let (mut includes, mut excludes) = (Vec::new(), Vec::<Rule>::new());
     let mut problems = Vec::new();
     for raw in patterns {
@@ -502,7 +650,7 @@ pub(super) fn npm_membership<'a>(patterns: impl Iterator<Item = &'a str>) -> Mem
                 .any(|excluded| excluded.matches(&include.text))
         })
         .collect();
-    Membership::new(includes, excludes, problems)
+    RuleSet::new(includes, excludes, problems)
 }
 
 /// `./packages/*/` and `packages/*` are the same pattern.

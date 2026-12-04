@@ -6,16 +6,20 @@
 //! - **Membership** (`membership`): which directories are workspace members.
 //!   That is the package manager's rule, not a union of every file that could
 //!   declare members: pnpm reads `pnpm-workspace.yaml` and ignores
-//!   `package.json` `workspaces`; npm, yarn and bun read `package.json`
-//!   `workspaces`. The manager is identified by the lock file sitting next to
-//!   the declaration. One predicate answers it, whether the run starts at the
-//!   root or at the member.
-//! - **Ownership** (`governor`): which lock file governs a project. A project
-//!   claimed by an ancestor workspace is governed by that workspace's lock
-//!   file, never by a stray lock file of its own (npm and yarn ignore those),
-//!   except where pnpm is explicitly told to keep per-project lock files.
+//!   `package.json` `workspaces`; npm, Yarn and bun read `package.json`
+//!   `workspaces`, each with its own pattern rules. Which manager's rules
+//!   apply is decided once per directory (`manager`); when the evidence leaves
+//!   it open, every candidate's rules must agree. One predicate answers it,
+//!   whether the run starts at the root or at the member.
+//! - **Ownership** (the `governor` function): which workspace governs a
+//!   project. A project claimed by an ancestor workspace is governed by that
+//!   workspace, never by a stray lock file of its own (npm and yarn ignore
+//!   those), except where pnpm is explicitly told to keep per-project lock
+//!   files.
 //! - **Eligibility** (`lock`): whether the governing lock file may be read at
 //!   all (`lockfile: false` makes pnpm ignore one that is still on disk).
+//!   Decided together with ownership: a claiming ancestor's lock decision,
+//!   not the mere presence of a lock file, is what stops the search.
 //!
 //! Every directory's configuration is read once per run (`files`), so every
 //! member asking about the same ancestor gets the same answer.
@@ -25,19 +29,22 @@
 
 mod files;
 mod lock;
+mod manager;
 mod membership;
+mod npmrc;
 mod registry;
 #[cfg(test)]
 mod tests;
 
 use anyhow::Result;
 use check_updates_core::installed::UnknownReason;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::parsers::{LockContext, LockfileType};
 
 use files::{DirFacts, Dirs};
+use lock::LockDecision;
 use membership::Claim;
 
 pub use lock::importer_key;
@@ -90,20 +97,24 @@ pub struct ManifestContext {
 enum Governor {
     /// This directory is its own root.
     Itself,
-    /// A claiming ancestor workspace root.
-    Ancestor(PathBuf),
+    /// A claiming ancestor workspace root, with its lock decision for the
+    /// project.
+    Ancestor(PathBuf, LockDecision),
     /// Whether an ancestor claims the project - and so which lock file governs
     /// it - is unknown: its workspace configuration could not be read, or
     /// holds a pattern ncu cannot evaluate.
     Unknowable(String),
 }
 
-/// The nearest claiming ancestor that holds a lock file governs `project`;
-/// failing that, the nearest claiming ancestor at all. A rejection does not
-/// end the search, and neither does a lock-less nested workspace: an
+/// The nearest claiming ancestor whose lock decision for `project` is
+/// evidence - a lock file to read, an unresolvable lock situation, or
+/// configuration that says no lock records the project - governs it; failing
+/// that, the nearest claiming ancestor at all. A rejection does not end the
+/// search, and neither does a nested workspace without lock evidence: an
 /// intermediate declaration must not hide the workspace above it that
 /// actually installed this project.
 fn governor(dirs: &mut Dirs, project: &Path, diagnostics: &mut Vec<String>) -> Governor {
+    let project_facts = dirs.at(project);
     let mut nearest_claim = None;
     for ancestor in project.ancestors().skip(1) {
         let facts = dirs.at(ancestor);
@@ -117,17 +128,19 @@ fn governor(dirs: &mut Dirs, project: &Path, diagnostics: &mut Vec<String>) -> G
         match claim {
             Claim::Unknown(reason) => return Governor::Unknowable(reason),
             Claim::NotMember => {}
-            Claim::Member => {
-                if matches!(facts.root_lock(), Ok(Some(_))) {
-                    return Governor::Ancestor(ancestor.to_path_buf());
+            Claim::Member => match lock::decide(&facts, &project_facts, diagnostics) {
+                LockDecision::NoEvidence => {
+                    if nearest_claim.is_none() {
+                        nearest_claim = Some(ancestor.to_path_buf());
+                    }
                 }
-                if nearest_claim.is_none() {
-                    nearest_claim = Some(ancestor.to_path_buf());
-                }
-            }
+                decision => return Governor::Ancestor(ancestor.to_path_buf(), decision),
+            },
         }
     }
-    nearest_claim.map_or(Governor::Itself, Governor::Ancestor)
+    nearest_claim.map_or(Governor::Itself, |root| {
+        Governor::Ancestor(root, LockDecision::NoEvidence)
+    })
 }
 
 /// The full context for the manifest in `dir`, given who governs it.
@@ -138,9 +151,13 @@ fn manifest_context(
     governor: &Governor,
     diagnostics: &mut Vec<String>,
 ) -> ManifestContext {
-    let root = match governor {
-        Governor::Itself => dir.to_path_buf(),
-        Governor::Ancestor(root) => root.clone(),
+    let project = dirs.at(dir);
+    let (root, decision) = match governor {
+        Governor::Itself => {
+            let decision = lock::decide(&project, &project, diagnostics);
+            (std::rc::Rc::clone(&project), decision)
+        }
+        Governor::Ancestor(root, decision) => (dirs.at(root), decision.clone()),
         Governor::Unknowable(reason) => {
             return ManifestContext {
                 file,
@@ -150,8 +167,6 @@ fn manifest_context(
             };
         }
     };
-    let root = dirs.at(&root);
-    let project = dirs.at(dir);
     let root_manifest = root.package_json();
     let manifest = root_manifest.as_ref().ok().and_then(Option::as_ref);
     let lock_context = lock::lock_context(&root, manifest);
@@ -179,7 +194,11 @@ fn manifest_context(
             )))
         }))
     };
-    let lockfile = lock::select_lockfile(&root, &project, diagnostics, unlocked);
+    let lockfile = match decision {
+        LockDecision::Found { path, kind, dir } => LockfileState::Found { path, kind, dir },
+        LockDecision::Unknown(reason) => LockfileState::Unknown(reason),
+        LockDecision::Unlocked | LockDecision::NoEvidence => unlocked(),
+    };
     let lockfile = match (lockfile, root_manifest) {
         (
             LockfileState::Found {
@@ -190,7 +209,9 @@ fn manifest_context(
         ) => LockfileState::Unknown(error.clone()),
         (state, _) => state,
     };
-    let mut registries = RegistryConfig::read(&root, manifest, &lockfile);
+    // The manager is the root's one decision, not inferred from the lock
+    // state, which can be unknown for reasons that say nothing about it.
+    let mut registries = RegistryConfig::read(&root, root.managers().registry_manager());
     if matches!(lockfile, LockfileState::Unlocked(_)) && yarn_redirect.is_some() {
         registries.yarn_redirects_bare_ranges = true;
     }
@@ -223,34 +244,70 @@ impl ProjectDetector {
 
         let project_governor = governor(&mut dirs, &project, &mut diagnostics);
 
-        let files = match &project_governor {
+        let (files, spellings) = match &project_governor {
             // A member is checked on its own; its workspace's other members
             // were not asked about.
-            Governor::Ancestor(_) | Governor::Unknowable(_) => {
+            Governor::Ancestor(..) | Governor::Unknowable(_) => {
                 let manifest = self.project_path.join("package.json");
-                if manifest.exists() {
+                let files = if manifest.exists() {
                     vec![DetectedFile { path: manifest }]
                 } else {
                     Vec::new()
-                }
+                };
+                (files, HashMap::new())
             }
             Governor::Itself => self.manifests(&dirs.at(&project), &mut diagnostics),
         };
 
         let mut manifests = Vec::with_capacity(files.len());
-        for file in files {
+        let mut context_of = |file: DetectedFile, diagnostics: &mut Vec<String>| {
             let dir = file
                 .path
                 .parent()
                 .map(std::path::absolute)
                 .transpose()?
                 .unwrap_or_else(|| project.clone());
-            let context = if dir == project {
-                manifest_context(&mut dirs, file, &dir, &project_governor, &mut diagnostics)
+            anyhow::Ok(if dir == project {
+                manifest_context(&mut dirs, file, &dir, &project_governor, diagnostics)
             } else {
-                let member_governor = governor(&mut dirs, &dir, &mut diagnostics);
-                manifest_context(&mut dirs, file, &dir, &member_governor, &mut diagnostics)
-            };
+                let member_governor = governor(&mut dirs, &dir, diagnostics);
+                manifest_context(&mut dirs, file, &dir, &member_governor, diagnostics)
+            })
+        };
+        for file in files {
+            let several = spellings.get(&file.path).cloned();
+            let mut context = context_of(file, &mut diagnostics)?;
+            // Each spelling has its own ancestors, so its own governor. The
+            // declared floor stands only when every spelling permits it; a
+            // lock file read through any of them makes the spelling matter.
+            let floor = |state: &LockfileState| matches!(state, LockfileState::Unlocked(Ok(())));
+            let mut every_floor = floor(&context.lockfile);
+            for other in several.iter().flatten().skip(1) {
+                let other = context_of(
+                    DetectedFile {
+                        path: other.clone(),
+                    },
+                    &mut diagnostics,
+                )?;
+                every_floor &= floor(&other.lockfile);
+                context.registries.reconcile(&other.registries);
+            }
+            let already_unsure = matches!(
+                context.lockfile,
+                LockfileState::Unknown(_) | LockfileState::Unlocked(Err(_))
+            );
+            if let Some(paths) = several
+                && !every_floor
+                && !already_unsure
+            {
+                let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                context.lockfile = LockfileState::Unknown(format!(
+                    "this manifest is a workspace member under several paths ({}), which a \
+                     lock file records as separate workspaces or rejects as duplicates, so \
+                     which one this declaration resolved through is unclear",
+                    paths.join(", ")
+                ));
+            }
             manifests.push(context);
         }
 
@@ -263,19 +320,29 @@ impl ProjectDetector {
         })
     }
 
-    /// The root manifest, then the members its workspace declares.
-    fn manifests(&self, root: &DirFacts, diagnostics: &mut Vec<String>) -> Vec<DetectedFile> {
+    /// The root manifest, then the members its workspace declares, with the
+    /// manifests found under more than one path (each kept path, mapped to
+    /// every path it was found under).
+    fn manifests(
+        &self,
+        root: &DirFacts,
+        diagnostics: &mut Vec<String>,
+    ) -> (Vec<DetectedFile>, HashMap<PathBuf, Vec<PathBuf>>) {
         let mut detected = Vec::new();
 
         let package_json = self.project_path.join("package.json");
         if !package_json.exists() {
-            return detected;
+            return (detected, HashMap::new());
         }
 
         // Several patterns, or a symlinked alias, can discover the same
-        // manifest under several paths. Report each canonical file once.
-        let mut seen = HashSet::new();
-        seen.insert(normalize(&package_json));
+        // manifest under several paths. Report each canonical file once, under
+        // the first path discovery order gives. Every lock writer records a
+        // member under the path its glob produced, so distinct spellings are
+        // distinct importers (or an install-time duplicate-name error): no
+        // spelling is the right one, and the caller withholds the lock.
+        let mut seen: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        seen.insert(normalize(&package_json), vec![package_json.clone()]);
         detected.push(DetectedFile {
             path: package_json.clone(),
         });
@@ -284,19 +351,28 @@ impl ProjectDetector {
         diagnostics.extend(read.notes.iter().cloned());
         let membership = match &read.result {
             Ok(Some(membership)) => membership,
-            Ok(None) => return detected,
+            Ok(None) => return (detected, HashMap::new()),
             Err(reason) => {
                 diagnostics.push(format!("{reason}; its workspace members were not checked"));
-                return detected;
+                return (detected, HashMap::new());
             }
         };
         for relative in membership.discover(root.dir(), diagnostics) {
             let path = self.project_path.join(relative).join("package.json");
-            if seen.insert(normalize(&path)) {
-                detected.push(DetectedFile { path });
+            let paths = seen.entry(normalize(&path)).or_default();
+            if paths.is_empty() {
+                detected.push(DetectedFile { path: path.clone() });
+            }
+            if !paths.contains(&path) {
+                paths.push(path);
             }
         }
-        detected
+        let several = seen
+            .into_values()
+            .filter(|paths| paths.len() > 1)
+            .map(|paths| (paths[0].clone(), paths))
+            .collect();
+        (detected, several)
     }
 }
 

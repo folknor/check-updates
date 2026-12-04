@@ -15,7 +15,9 @@ use std::rc::Rc;
 
 use crate::parsers::LockfileType;
 
+use super::manager::{self, Managers, YarnFlavor};
 use super::membership::{self, MembershipRead};
+use super::npmrc::Npmrc;
 
 /// Per-run cache of [`DirFacts`], keyed by absolute directory.
 #[derive(Default)]
@@ -36,7 +38,9 @@ impl Dirs {
 /// The configuration one directory holds, each file read on first use.
 pub(super) struct DirFacts {
     dir: PathBuf,
-    locks: OnceCell<Vec<(PathBuf, LockfileType)>>,
+    locks: OnceCell<Result<Vec<(PathBuf, LockfileType)>, String>>,
+    yarn_flavor: OnceCell<Option<YarnFlavor>>,
+    managers: OnceCell<Managers>,
     package_json: OnceCell<Result<Option<serde_json::Value>, String>>,
     pnpm: OnceCell<PnpmConfig>,
     npmrc: OnceCell<Result<Npmrc, String>>,
@@ -52,6 +56,8 @@ impl DirFacts {
         Self {
             dir: dir.to_path_buf(),
             locks: OnceCell::new(),
+            yarn_flavor: OnceCell::new(),
+            managers: OnceCell::new(),
             package_json: OnceCell::new(),
             pnpm: OnceCell::new(),
             npmrc: OnceCell::new(),
@@ -68,23 +74,40 @@ impl DirFacts {
     }
 
     /// The lock files present. `bun.lock` and `bun.lockb` are one format; the
-    /// text file is preferred.
-    pub(super) fn locks(&self) -> &[(PathBuf, LockfileType)] {
-        self.locks.get_or_init(|| {
-            let mut found: Vec<(PathBuf, LockfileType)> = Vec::new();
-            for (name, kind) in LockfileType::FILES {
-                let path = self.dir.join(name);
-                if path.is_file() && !found.iter().any(|(_, k)| *k == kind) {
-                    found.push((path, kind));
+    /// text file is preferred. A lock path that cannot be inspected is an
+    /// error, never an absence: an absent lock lets ownership pass to an
+    /// outer workspace.
+    pub(super) fn locks(&self) -> Result<&[(PathBuf, LockfileType)], String> {
+        self.locks
+            .get_or_init(|| {
+                let mut found: Vec<(PathBuf, LockfileType)> = Vec::new();
+                for (name, kind) in LockfileType::FILES {
+                    let path = self.dir.join(name);
+                    match std::fs::metadata(&path) {
+                        Ok(metadata) => {
+                            if metadata.is_file() && !found.iter().any(|(_, k)| *k == kind) {
+                                found.push((path, kind));
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(format!(
+                                "{} could not be inspected: {error}",
+                                path.display()
+                            ));
+                        }
+                    }
                 }
-            }
-            found
-        })
+                Ok(found)
+            })
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(Clone::clone)
     }
 
     /// The lock candidates identify one manager, or leave ownership ambiguous.
     pub(super) fn root_lock(&self) -> Result<Option<(PathBuf, LockfileType)>, String> {
-        let locks = self.locks();
+        let locks = self.locks()?;
         if locks.len() <= 1 {
             return Ok(locks.first().cloned());
         }
@@ -100,11 +123,42 @@ impl DirFacts {
     }
 
     /// Whether this directory holds a lock file of `kind`, whatever else it holds.
-    pub(super) fn has_lock(&self, kind: LockfileType) -> Option<PathBuf> {
-        self.locks()
-            .iter()
-            .find(|(_, k)| *k == kind)
-            .map(|(path, _)| path.clone())
+    /// Only the paths of `kind` are probed, so a broken path of another
+    /// manager does not make this one's answer unknown.
+    pub(super) fn has_lock(&self, kind: LockfileType) -> Result<Option<PathBuf>, String> {
+        for (name, k) in LockfileType::FILES {
+            if k != kind {
+                continue;
+            }
+            let path = self.dir.join(name);
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => return Ok(Some(path)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "{} could not be inspected: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Which Yarn generation wrote the `yarn.lock` here, when its content
+    /// shows it. Unreadable or unrecognised content shows nothing.
+    pub(super) fn yarn_flavor(&self) -> Option<YarnFlavor> {
+        *self.yarn_flavor.get_or_init(|| {
+            let path = self.has_lock(LockfileType::Yarn).ok().flatten()?;
+            let content = std::fs::read_to_string(path).ok()?;
+            manager::yarn_flavor(&content)
+        })
+    }
+
+    /// The package managers whose rules this directory is read by.
+    pub(super) fn managers(&self) -> &Managers {
+        self.managers.get_or_init(|| manager::resolve(self))
     }
 
     pub(super) fn package_json(&self) -> &Result<Option<serde_json::Value>, String> {
@@ -124,7 +178,11 @@ impl DirFacts {
     }
 
     pub(super) fn npmrc(&self) -> &Result<Npmrc, String> {
-        self.npmrc.get_or_init(|| Npmrc::read(&self.dir))
+        self.npmrc.get_or_init(|| {
+            Ok(read_optional_config(&self.dir.join(".npmrc"))?
+                .map(|content| Npmrc::parse(&content))
+                .unwrap_or_default())
+        })
     }
 
     pub(super) fn yarnrc(&self) -> &Result<Option<String>, String> {
@@ -245,42 +303,6 @@ impl PnpmConfig {
 
     pub(super) fn flag(&self, key: &str) -> Option<bool> {
         self.get(key)?.as_bool()
-    }
-}
-
-/// A `.npmrc`, as `key=value` lines. Whole-line `#` and `;` comments are
-/// skipped; values are kept verbatim, and each consumer decides how much of a
-/// value it reads.
-pub(super) struct Npmrc {
-    pub(super) entries: Vec<(String, String)>,
-}
-
-impl Npmrc {
-    fn read(dir: &Path) -> Result<Self, String> {
-        let entries = read_optional_config(&dir.join(".npmrc"))?
-            .map(|content| {
-                content
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
-                    .filter_map(|l| l.split_once('='))
-                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Self { entries })
-    }
-
-    pub(super) fn get(&self, key: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-    }
-
-    pub(super) fn is_false(&self, key: &str) -> bool {
-        self.get(key) == Some("false")
     }
 }
 
