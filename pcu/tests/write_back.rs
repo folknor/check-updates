@@ -150,14 +150,7 @@ fn python_manifest_text_to_text() {
                         )
                     })
                     .collect();
-                write_requirements(checks.iter().filter_map(|check| {
-                    check
-                        .dependency
-                        .location
-                        .as_ref()
-                        .zip(check.writable_spec(mode))
-                }))
-                .unwrap()
+                write_requirements(checks.iter().filter_map(|check| check.edit(mode))).unwrap()
             };
             let written = apply();
             assert_eq!(

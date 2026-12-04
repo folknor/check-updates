@@ -1,8 +1,9 @@
 use super::pep508;
-use super::{Dependency, DependencyParser};
+use super::{Dependency, DependencyParser, ManifestFile};
+use crate::detector::uv_workspace;
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
-use check_updates_core::manifest::{ManifestSource, toml_string_span};
+use check_updates_core::manifest::toml_string_span;
 use check_updates_core::types::Source;
 use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
@@ -23,11 +24,10 @@ impl PyProjectParser {
 struct Manifest<'a> {
     path: &'a Path,
     text: &'a str,
-    source: Option<ManifestSource>,
+    source: ManifestFile,
     dependencies: Vec<Dependency>,
     unchecked: Vec<Unchecked>,
-    uv_sources: Option<&'a dyn TableLike>,
-    uv_indexes_configured: bool,
+    uv: UvContext,
     poetry_alternate_indexes: bool,
     poetry_dependencies: Option<&'a dyn TableLike>,
 }
@@ -74,6 +74,21 @@ impl Manifest<'_> {
             if package_source == Source::PyPi {
                 package_source = self.index_source(&name, section);
             }
+            if package_source == Source::PyPi
+                && let Some(reason) = &self.uv.indeterminate
+            {
+                let mut entry = Unchecked::new(
+                    self.path,
+                    section,
+                    &format!("{section}[{index}]"),
+                    requirement.unwrap_or_default(),
+                    UncheckedClass::AmbiguousRegistry,
+                    reason,
+                );
+                entry.package = Some(name);
+                self.unchecked.push(entry);
+                continue;
+            }
 
             let literal = value
                 .span()
@@ -84,12 +99,12 @@ impl Manifest<'_> {
                     if !self.text[literal.clone()].starts_with(requirement?.get(..span.end)?) {
                         return None;
                     }
-                    self.source.as_ref()?.locate(
+                    self.source.locate(
                         literal.start + span.start..literal.start + span.end,
                         RequirementSyntax::Python,
                     )
                 })
-                .or_else(|| self.source.as_ref()?.identify(value.span()?));
+                .or_else(|| self.source.identify(value.span()?));
             self.dependencies.push(Dependency {
                 name,
                 version_spec: req.version_spec(),
@@ -104,19 +119,27 @@ impl Manifest<'_> {
         }
     }
 
-    /// The parser's input is this file. User or system `uv.toml` and `UV_*`
-    /// variables in pcu's own environment are deliberately not read: they do
-    /// not say which configuration resolved the project, and seeding the
-    /// source from them would also skip a lock that records the registry each
-    /// pin came from.
+    /// The evidence is this file and the project-local uv settings that govern
+    /// it (see `UvContext`). User or system `uv.toml` and `UV_*` variables in
+    /// pcu's own environment are deliberately not read: they do not say which
+    /// configuration resolved the project, and seeding the source from them
+    /// would also skip a lock that records the registry each pin came from.
     fn index_source(&self, name: &str, section: &str) -> Source {
-        if let Some((_, value)) = self.uv_sources.and_then(|sources| {
-            sources
-                .iter()
-                .find(|(key, _)| pep508::normalize_name(key) == name)
-        }) {
-            if let Some(table) = value.as_table_like()
-                && table.get("marker").is_none()
+        // A member's entry shadows the workspace root's whole entry.
+        let entry = [&self.uv.member_sources, &self.uv.root_sources]
+            .into_iter()
+            .flatten()
+            .find_map(|sources| {
+                sources
+                    .iter()
+                    .find(|(key, _)| pep508::normalize_name(key) == name)
+                    .map(|(_, value)| value)
+            });
+        if let Some(value) = entry {
+            if let Some(table) = value.as_table()
+                && !["marker", "extra", "group"]
+                    .into_iter()
+                    .any(|key| table.contains_key(key))
             {
                 return if table.contains_key("index") {
                     Source::AlternateRegistry
@@ -124,12 +147,13 @@ impl Manifest<'_> {
                     Source::Direct
                 };
             }
-            // A source list or a marker can route this requirement differently
-            // across environments. A public query would be speculative.
+            // A source list, a marker, or an extra or group selector can
+            // route this requirement differently across environments and
+            // installs. A public query would be speculative.
             return Source::AmbiguousRegistry;
         }
 
-        if self.uv_indexes_configured {
+        if self.uv.off_pypi {
             return Source::AmbiguousRegistry;
         }
 
@@ -234,11 +258,7 @@ impl Manifest<'_> {
             let location = version
                 .and_then(Item::span)
                 .and_then(|span| toml_string_span(self.text, span))
-                .and_then(|span| {
-                    self.source
-                        .as_ref()?
-                        .locate(span, RequirementSyntax::Python)
-                })
+                .and_then(|span| self.source.locate(span, RequirementSyntax::Python))
                 .map(|location| {
                     if requirement.trim_start().starts_with("==") {
                         location
@@ -246,7 +266,7 @@ impl Manifest<'_> {
                         location.with_poetry_spelling()
                     }
                 })
-                .or_else(|| self.source.as_ref()?.identify(value.span()?));
+                .or_else(|| self.source.identify(value.span()?));
 
             self.dependencies.push(Dependency {
                 name: pep508::normalize_name(name),
@@ -278,36 +298,193 @@ fn item_at<'a>(mut item: &'a Item, path: &[&str]) -> Option<&'a Item> {
     Some(item)
 }
 
+/// The project-local uv configuration that decides where a plain requirement
+/// in this manifest resolves from.
+///
+/// uv reads `tool.uv.sources` from the declaring project and, for a workspace
+/// member, falls back to the root's entry for the same name. Index settings
+/// come from the project whose settings govern resolution: the workspace root
+/// for a member, the manifest itself otherwise. A `uv.toml` beside that
+/// project's `pyproject.toml` replaces its `tool.uv` settings. A member's own
+/// `[[tool.uv.index]]` matters only for its named `index` sources, which are
+/// already alternate registries. A manifest with a Poetry or PDM table keeps
+/// its own file's settings and joins no uv workspace.
+///
+/// The rules are conservative: a setting that might route off PyPI makes the
+/// requirement ambiguous. `no-sources` and the PyPI identity of a named index
+/// are not modelled, so those declarations stay unchecked rather than
+/// compared.
+#[derive(Default)]
+struct UvContext {
+    member_sources: Option<toml::Table>,
+    root_sources: Option<toml::Table>,
+    off_pypi: bool,
+    /// Why the governing configuration could not be read. Declarations whose
+    /// source depends on it are reported unchecked with this reason.
+    indeterminate: Option<String>,
+}
+
+impl UvContext {
+    fn new(path: &Path, text: &str) -> Self {
+        let mut context = Self::default();
+        if let Err(reason) = context.read(path, text) {
+            context.indeterminate = Some(reason);
+        }
+        context
+    }
+
+    /// A syntax error in the manifest itself is left to the document parse,
+    /// which fails the whole file with better context.
+    fn read(&mut self, path: &Path, text: &str) -> Result<(), String> {
+        let Ok(document) = toml::from_str::<toml::Table>(text) else {
+            return Ok(());
+        };
+        let (tool, own) = tool_uv(path, &document)?;
+        self.member_sources = sources_of(path, own)?;
+        if tool.is_some_and(|tool| tool.contains_key("poetry") || tool.contains_key("pdm")) {
+            self.off_pypi = own
+                .map(|uv| routes_off_pypi(path, uv))
+                .transpose()?
+                .unwrap_or(false);
+            return Ok(());
+        }
+        let dir = super::parent_dir(path);
+        self.off_pypi =
+            match uv_workspace(dir, tool).map_err(|reason| reason.message().to_string())? {
+                Some((root, document)) => {
+                    let manifest = root.join("pyproject.toml");
+                    let (_, uv) = tool_uv(&manifest, &document)?;
+                    self.root_sources = sources_of(&manifest, uv)?;
+                    governing_settings(&root, uv)?
+                }
+                None => governing_settings(dir, own)?,
+            };
+        Ok(())
+    }
+}
+
+/// The `tool` and `tool.uv` tables of a pyproject document.
+fn tool_uv<'a>(
+    path: &Path,
+    document: &'a toml::Table,
+) -> Result<(Option<&'a toml::Table>, Option<&'a toml::Table>), String> {
+    let table = |value: Option<&'a toml::Value>, key: &str| match value {
+        None => Ok(None),
+        Some(toml::Value::Table(table)) => Ok(Some(table)),
+        Some(_) => Err(malformed(path, key, "a table")),
+    };
+    let tool = table(document.get("tool"), "tool")?;
+    let uv = table(tool.and_then(|tool| tool.get("uv")), "tool.uv")?;
+    Ok((tool, uv))
+}
+
+fn malformed(path: &Path, key: &str, expected: &str) -> String {
+    format!(
+        "{} sets {key} to something other than {expected}",
+        path.display()
+    )
+}
+
+/// The `sources` table of a `tool.uv` table. A value of another type leaves
+/// the sources unknown, which is not the same as having none.
+fn sources_of(path: &Path, uv: Option<&toml::Table>) -> Result<Option<toml::Table>, String> {
+    match uv.and_then(|uv| uv.get("sources")) {
+        None => Ok(None),
+        Some(toml::Value::Table(sources)) => Ok(Some(sources.clone())),
+        Some(_) => Err(malformed(path, "tool.uv.sources", "a table")),
+    }
+}
+
+/// Whether the uv settings of the project in `dir` may route a plain
+/// requirement off PyPI. `pyproject_uv` is that project's `tool.uv` table.
+fn governing_settings(dir: &Path, pyproject_uv: Option<&toml::Table>) -> Result<bool, String> {
+    let path = dir.join("uv.toml");
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let settings = toml::from_str::<toml::Table>(&text)
+                .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
+            routes_off_pypi(&path, &settings)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => pyproject_uv
+            .map(|uv| routes_off_pypi(&dir.join("pyproject.toml"), uv))
+            .transpose()
+            .map(|routes| routes.unwrap_or(false)),
+        Err(error) => Err(format!("could not read {}: {error}", path.display())),
+    }
+}
+
+/// Whether valid uv settings may resolve a requirement without a pinned
+/// source somewhere other than PyPI. A setting of the wrong shape is an
+/// error naming it, so the affected rows say what could not be read.
+fn routes_off_pypi(path: &Path, uv: &toml::Table) -> Result<bool, String> {
+    let url = |value: &toml::Value, key: &str| {
+        value
+            .as_str()
+            .map(|url| !super::is_pypi_index(url))
+            .ok_or_else(|| malformed(path, key, "a URL string"))
+    };
+    let flag = |index: &toml::Table, key: &str| match index.get(key) {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| malformed(path, &format!("index.{key}"), "a boolean")),
+    };
+    let list = |key: &str| match uv.get(key) {
+        None => Ok(&[][..]),
+        Some(value) => value
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| malformed(path, key, "an array")),
+    };
+
+    let mut routes = false;
+    for index in list("index")? {
+        let index = index
+            .as_table()
+            .ok_or_else(|| malformed(path, "index", "an array of tables"))?;
+        // uv requires a URL on every index.
+        let off = url(
+            index
+                .get("url")
+                .ok_or_else(|| malformed(path, "index.url", "a URL string"))?,
+            "index.url",
+        )?;
+        let (explicit, default) = (flag(index, "explicit")?, flag(index, "default")?);
+        // An explicit index serves only pinned packages, but an explicit
+        // default still removes PyPI for the rest.
+        routes |= if explicit { default } else { off };
+    }
+    for key in ["index-url", "default-index"] {
+        if let Some(value) = uv.get(key) {
+            routes |= url(value, key)?;
+        }
+    }
+    for value in list("extra-index-url")? {
+        routes |= url(value, "extra-index-url")?;
+    }
+    routes |= !list("find-links")?.is_empty();
+    if let Some(value) = uv.get("no-index") {
+        routes |= value
+            .as_bool()
+            .ok_or_else(|| malformed(path, "no-index", "a boolean"))?;
+    }
+    Ok(routes)
+}
+
 impl PyProjectParser {
     pub fn parse_all(&self, path: &Path) -> Result<ParsedDeclarations<Dependency>> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read file: {}", path.display()))?;
-        let document = Document::parse(content)
+        let source = ManifestFile::read(path)?;
+        let document = Document::parse(source.text.clone())
             .with_context(|| format!("Failed to parse TOML: {}", path.display()))?;
         let root = document.as_item();
+        let uv = UvContext::new(path, document.raw());
         let mut manifest = Manifest {
             path,
             text: document.raw(),
-            source: ManifestSource::new(path, document.raw()),
+            source,
             dependencies: Vec::new(),
             unchecked: Vec::new(),
-            uv_sources: item_at(root, &["tool", "uv", "sources"]).and_then(Item::as_table_like),
-            uv_indexes_configured: item_at(root, &["tool", "uv", "index"]).is_some_and(|item| {
-                item.as_array_of_tables().is_none_or(|indexes| {
-                    indexes.iter().any(|index| {
-                        !index
-                            .get("explicit")
-                            .and_then(Item::as_bool)
-                            .unwrap_or(false)
-                            && !index
-                                .get("url")
-                                .and_then(Item::as_str)
-                                .is_some_and(super::is_pypi_index)
-                    })
-                })
-            }) || ["index-url", "extra-index-url", "find-links", "no-index"]
-                .into_iter()
-                .any(|key| item_at(root, &["tool", "uv", key]).is_some()),
+            uv,
             poetry_dependencies: item_at(root, &["tool", "poetry", "dependencies"])
                 .and_then(Item::as_table_like),
             poetry_alternate_indexes: item_at(root, &["tool", "poetry", "source"])
@@ -783,5 +960,181 @@ dependencies = [
         assert_eq!(deps[0].name, "mypkg");
         assert_eq!(deps[0].source, Source::Direct);
         assert_eq!(deps[1].name, "requests");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_outside_the_project_is_checked_but_not_writable() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            dir.path().join("shared.toml"),
+            "[project]\ndependencies = [\"requests>=2\"]\n",
+        )
+        .unwrap();
+        let link = project.join("pyproject.toml");
+        std::os::unix::fs::symlink("../shared.toml", &link).unwrap();
+
+        let (deps, unchecked) = PyProjectParser::new().parse_all(&link).unwrap();
+        assert!(unchecked.is_empty());
+        assert_eq!(deps.len(), 1);
+        let location = deps[0].location.as_ref().unwrap();
+        assert!(!location.is_writable());
+
+        // A link to a file inside the same directory stays writable.
+        fs::rename(dir.path().join("shared.toml"), project.join("real.toml")).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("real.toml", &link).unwrap();
+        let (deps, _) = PyProjectParser::new().parse_all(&link).unwrap();
+        assert!(deps[0].location.as_ref().unwrap().is_writable());
+    }
+
+    /// A workspace at `dir` with one member at `packages/a`.
+    fn workspace(dir: &Path, root_uv: &str, member: &str) -> PathBuf {
+        fs::write(
+            dir.join("pyproject.toml"),
+            format!("[project]\nname = \"root\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n{root_uv}"),
+        )
+        .unwrap();
+        let member_dir = dir.join("packages/a");
+        fs::create_dir_all(&member_dir).unwrap();
+        let path = member_dir.join("pyproject.toml");
+        fs::write(&path, member).unwrap();
+        path
+    }
+
+    fn sources(path: &Path) -> Vec<(String, Source)> {
+        let (deps, _) = PyProjectParser::new().parse_all(path).unwrap();
+        deps.into_iter().map(|dep| (dep.name, dep.source)).collect()
+    }
+
+    #[test]
+    fn a_workspace_member_inherits_the_roots_sources_unless_it_shadows_them() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let member = workspace(
+            dir.path(),
+            "[tool.uv.sources]\nfoo = { git = \"https://example.com/foo\" }\nbar = { index = \"private\" }\n",
+            "[project]\nname = \"a\"\ndependencies = [\"foo>=1\", \"bar>=1\", \"baz>=1\"]\n\n\
+             [tool.uv.sources]\nbar = { path = \"../bar\" }\n",
+        );
+        assert_eq!(
+            sources(&member),
+            [
+                ("foo".to_string(), Source::Direct),
+                ("bar".to_string(), Source::Direct),
+                ("baz".to_string(), Source::PyPi),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_workspace_roots_indexes_govern_a_members_plain_requirements() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let plain = "[project]\nname = \"a\"\ndependencies = [\"foo>=1\"]\n";
+        let private =
+            "[[tool.uv.index]]\nname = \"private\"\nurl = \"https://example.com/simple\"\n";
+
+        let member = workspace(dir.path(), private, plain);
+        assert_eq!(sources(&member)[0].1, Source::AmbiguousRegistry);
+
+        // A uv.toml beside the root replaces the root's tool.uv settings.
+        fs::write(
+            dir.path().join("uv.toml"),
+            "index-url = \"https://pypi.org/simple\"\n",
+        )
+        .unwrap();
+        assert_eq!(sources(&member)[0].1, Source::PyPi);
+        fs::remove_file(dir.path().join("uv.toml")).unwrap();
+
+        // A member's own index serves only its named sources.
+        let member = workspace(dir.path(), "", &format!("{plain}\n{private}"));
+        assert_eq!(sources(&member)[0].1, Source::PyPi);
+
+        // With a public root manifest, a private default index in uv.toml is
+        // the only evidence.
+        fs::write(
+            dir.path().join("uv.toml"),
+            "default-index = \"https://example.com/simple\"\n",
+        )
+        .unwrap();
+        assert_eq!(sources(&member)[0].1, Source::AmbiguousRegistry);
+    }
+
+    #[test]
+    fn an_unreadable_workspace_root_leaves_plain_requirements_unchecked() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let member = workspace(
+            dir.path(),
+            "",
+            "[project]\nname = \"a\"\ndependencies = [\"foo>=1\", \"bar @ https://example.com/bar.whl\"]\n",
+        );
+        fs::write(dir.path().join("pyproject.toml"), "[tool.uv.workspace\n").unwrap();
+        let (deps, unchecked) = PyProjectParser::new().parse_all(&member).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].source, Source::Direct);
+        assert_eq!(unchecked.len(), 1);
+        assert_eq!(unchecked[0].class, UncheckedClass::AmbiguousRegistry);
+        assert_eq!(unchecked[0].package.as_deref(), Some("foo"));
+        assert!(
+            unchecked[0].reason.contains("enclosing uv workspace"),
+            "{}",
+            unchecked[0].reason
+        );
+
+        // Sources of the wrong type are unknown, not absent.
+        workspace(dir.path(), "[tool.uv]\nsources = []\n", "");
+        fs::write(
+            &member,
+            "[project]\nname = \"a\"\ndependencies = [\"foo>=1\"]\n",
+        )
+        .unwrap();
+        let (deps, unchecked) = PyProjectParser::new().parse_all(&member).unwrap();
+        assert!(deps.is_empty());
+        assert!(
+            unchecked[0].reason.contains("tool.uv.sources"),
+            "{}",
+            unchecked[0].reason
+        );
+    }
+
+    #[test]
+    fn index_settings_count_by_their_effect() {
+        let check =
+            |text: &str| routes_off_pypi(Path::new("uv.toml"), &toml::from_str(text).unwrap());
+        let routes = |text: &str| check(text).unwrap();
+        assert!(!routes(
+            "no-index = false\nextra-index-url = []\nfind-links = []\n"
+        ));
+        assert!(!routes("index-url = \"https://pypi.org/simple\"\n"));
+        assert!(!routes(
+            "[[index]]\nname = \"p\"\nurl = \"https://example.com/simple\"\nexplicit = true\n"
+        ));
+        assert!(routes(
+            "[[index]]\nname = \"p\"\nurl = \"https://example.com/simple\"\nexplicit = true\ndefault = true\n"
+        ));
+        assert!(routes("no-index = true\n"));
+        assert!(routes("find-links = [\"./wheels\"]\n"));
+
+        // Malformed settings are errors that name the setting.
+        for (text, key) in [
+            (
+                "[[index]]\nname = \"p\"\nurl = \"https://example.com/simple\"\nexplicit = true\ndefault = \"true\"\n",
+                "index.default",
+            ),
+            (
+                "[[index]]\nname = \"p\"\nurl = 42\nexplicit = true\n",
+                "index.url",
+            ),
+            ("[[index]]\nname = \"p\"\nexplicit = true\n", "index.url"),
+            ("no-index = \"yes\"\n", "no-index"),
+            (
+                "extra-index-url = \"https://example.com\"\n",
+                "extra-index-url",
+            ),
+        ] {
+            let error = check(text).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
     }
 }

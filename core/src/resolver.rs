@@ -1,6 +1,7 @@
 use crate::fetch::PrereleasePolicy;
 use crate::types::{
-    Dependency, DependencyCheck, Installed, PackageInfo, UpdateMode, UpdateSeverity,
+    Candidate, Comparison, Dependency, DependencyCheck, Installed, Lookup, PackageInfo, UpdateMode,
+    UpdateSeverity,
 };
 use crate::version::{RequirementSyntax, Version, VersionSpec};
 
@@ -46,44 +47,49 @@ impl DependencyResolver {
             None => latest.cloned(),
         };
         let writable_current = current.filter(|_| dependency.declaration_blocker().is_none());
-        let target_spec = writable_current.and(target.as_ref()).and_then(|target| {
+        let lookup_date = |version: &Version| package_info.published_at(version).map(str::to_owned);
+        // A replacement counts only if this declaration's location accepts
+        // it, so a reported spec and a planned write cannot disagree.
+        let accepted = |spec: crate::version::WritableSpec| {
             dependency
-                .version_spec
-                .rewrite(target, UpdateMode::Patch, syntax)
-        });
-
-        let severity = Self::calculate_severity_with_syntax(current, target.as_ref(), syntax);
-        let force_spec = latest
-            .filter(|latest| writable_current.is_some_and(|current| is_newer(latest, current)))
-            .and_then(|latest| spec.rewrite(latest, UpdateMode::Latest, syntax));
-
-        let lookup_date = |version: Option<&Version>| {
-            version
-                .and_then(|version| package_info.published_at(version))
-                .map(str::to_owned)
+                .location
+                .as_ref()
+                .is_none_or(|location| location.replacement(&spec).is_ok())
+                .then_some(spec)
         };
-        let installed_released_at = lookup_date(installed.version());
-        let target_released_at = lookup_date(target.as_ref());
-        let latest_released_at = lookup_date(latest);
-        let installed_withdrawal = installed.version().and_then(|v| package_info.withdrawal(v));
+        let candidate = |version: &Version, mode: UpdateMode| Candidate {
+            severity: Self::calculate_severity_with_syntax(current, Some(version), syntax),
+            released_at: lookup_date(version),
+            spec: writable_current
+                .filter(|current| is_newer(version, current))
+                .and_then(|_| spec.rewrite(version, mode, syntax))
+                .filter(|rewritten| rewritten.targets(version))
+                .and_then(accepted),
+            version: version.clone(),
+        };
+
+        let preferred = target
+            .as_ref()
+            .map(|target| candidate(target, UpdateMode::Patch));
+        // `latest` is at least the preferred version whenever one exists, so
+        // forcing never displays or writes a downgrade.
+        let forced = preferred
+            .as_ref()
+            .and(latest)
+            .map(|latest| candidate(latest, UpdateMode::Latest));
 
         DependencyCheck {
             dependency: dependency.clone(),
             installed: installed.clone(),
-            in_range,
-            latest: latest.cloned(),
-            target,
-            target_spec,
-            severity,
-            force_spec,
-            installed_withdrawal,
-            installed_released_at,
-            target_released_at,
-            latest_released_at,
-            // The registry answered: this is a real comparison. The other
-            // case is `DependencyCheck::unchecked`, which the CLIs build
-            // when no `PackageInfo` ever arrived for a dependency.
-            check_failed: false,
+            lookup: Lookup::Answered(Box::new(Comparison {
+                in_range,
+                latest: latest.cloned(),
+                latest_released_at: latest.and_then(lookup_date),
+                installed_released_at: installed.version().and_then(lookup_date),
+                withdrawal: installed.version().and_then(|v| package_info.withdrawal(v)),
+                preferred,
+                forced,
+            })),
         }
     }
 
@@ -93,8 +99,8 @@ impl DependencyResolver {
     /// mean "this is an update we have no field to name it by": the three
     /// fields were compared independently, so `1.2.0-rc1` -> `1.2.0` had major,
     /// minor and patch all equal and fell through to `None`. That row had a
-    /// real target, printed a blank severity column, and `will_update` refused
-    /// to write it in every non-force mode - a real available update, displayed
+    /// real target, printed a blank severity column, and the write policy
+    /// refused to write it in every non-force mode - a real available update, displayed
     /// blank. The same hole swallowed `1.2.0` -> `1.2.0.post1`, `1.2.3` ->
     /// `1.2.3.4` and every local-segment move.
     ///
@@ -158,7 +164,7 @@ impl DependencyResolver {
     /// An unbounded spec is satisfied by every version ever published, so
     /// "the maximum satisfying version" degenerates to "the latest version" and
     /// the answer carries no information at all - `in_range` would simply
-    /// duplicate `latest`, and [`DependencyCheck::has_newer_available`] would be
+    /// duplicate `latest`, and [`crate::plan::Row::has_newer_available`] would be
     /// permanently false, suppressing the "(x.y.z available)" hint precisely
     /// when there is something to hint at.
     ///
@@ -213,8 +219,54 @@ impl Default for DependencyResolver {
 mod tests {
     use super::*;
     use crate::fetch::{Registry, Release, Withdrawal, package_info};
+    use crate::plan::View;
+    use crate::types::UpdateBlocker;
+    use crate::version::WritableSpec;
     use std::path::PathBuf;
     use std::str::FromStr;
+
+    /// Reads a resolved check the way the report and the writer do.
+    trait Probe {
+        fn in_range(&self) -> Option<Version>;
+        fn target(&self) -> Option<Version>;
+        fn severity(&self) -> Option<UpdateSeverity>;
+        fn target_spec(&self) -> Option<&WritableSpec>;
+        fn force_spec(&self) -> Option<&WritableSpec>;
+        fn will_update(&self, mode: UpdateMode) -> bool;
+        fn update_blocker(&self) -> Option<UpdateBlocker>;
+        fn has_newer_available(&self) -> bool;
+        fn has_update(&self) -> bool;
+    }
+
+    impl Probe for DependencyCheck {
+        fn in_range(&self) -> Option<Version> {
+            self.comparison()?.in_range().cloned()
+        }
+        fn target(&self) -> Option<Version> {
+            self.row(View::Report).target().cloned()
+        }
+        fn severity(&self) -> Option<UpdateSeverity> {
+            self.row(View::Report).severity()
+        }
+        fn target_spec(&self) -> Option<&WritableSpec> {
+            self.comparison()?.preferred()?.spec()
+        }
+        fn force_spec(&self) -> Option<&WritableSpec> {
+            self.comparison()?.forced()?.spec()
+        }
+        fn will_update(&self, mode: UpdateMode) -> bool {
+            self.selected(mode).is_some()
+        }
+        fn update_blocker(&self) -> Option<UpdateBlocker> {
+            self.row(View::Report).blocker()
+        }
+        fn has_newer_available(&self) -> bool {
+            self.row(View::Report).has_newer_available()
+        }
+        fn has_update(&self) -> bool {
+            self.row(View::Report).target().is_some()
+        }
+    }
 
     fn create_test_dependency(name: &str, spec_str: &str) -> Dependency {
         Dependency {
@@ -254,11 +306,11 @@ mod tests {
             DependencyResolver::new().resolve(&dep, &info, &installed, RequirementSyntax::Python);
 
         let allowed = Some("1.2.2".parse().unwrap());
-        assert_eq!(check.in_range, allowed);
-        assert_eq!(check.target, allowed);
-        assert_eq!(check.latest, Some("1!1.2.3".parse().unwrap()));
-        assert!(check.target_spec.is_none());
-        assert!(check.force_spec.is_none());
+        assert_eq!(check.in_range(), allowed);
+        assert_eq!(check.target(), allowed);
+        assert_eq!(check.latest().cloned(), Some("1!1.2.3".parse().unwrap()));
+        assert!(check.target_spec().is_none());
+        assert!(check.force_spec().is_none());
     }
 
     #[test]
@@ -283,10 +335,10 @@ mod tests {
             let check =
                 DependencyResolver::new().resolve(&dep, &info, &installed, RequirementSyntax::Npm);
             let expected = Some("2.0.0-rc.5".parse().unwrap());
-            assert_eq!(check.in_range, expected);
-            assert_eq!(check.target, expected);
-            assert_eq!(check.latest, expected);
-            assert_eq!(check.severity, Some(UpdateSeverity::Patch));
+            assert_eq!(check.in_range(), expected);
+            assert_eq!(check.target(), expected);
+            assert_eq!(check.latest().cloned(), expected);
+            assert_eq!(check.severity(), Some(UpdateSeverity::Patch));
         }
     }
 
@@ -307,14 +359,14 @@ mod tests {
         .unwrap();
         let check =
             DependencyResolver::new().resolve(&dep, &info, &installed, RequirementSyntax::Cargo);
-        assert!(!check.check_failed);
-        assert_eq!(check.installed_withdrawal, Some(Withdrawal::Yanked));
+        assert!(!check.is_failed());
+        assert_eq!(check.withdrawal(), Some(Withdrawal::Yanked));
         assert_eq!(
-            check.installed_released_at.as_deref(),
+            check.comparison().unwrap().installed_released_at(),
             Some("2026-01-01T00:00:00Z")
         );
-        assert!(check.latest.is_none());
-        assert!(check.target.is_none());
+        assert!(check.latest().cloned().is_none());
+        assert!(check.target().is_none());
         assert!(!check.will_update(UpdateMode::Latest));
     }
 
@@ -331,9 +383,9 @@ mod tests {
                 &installed,
                 RequirementSyntax::Cargo,
             );
-            assert!(check.target.is_none());
-            assert!(check.severity.is_none());
-            assert!(check.force_spec.is_none());
+            assert!(check.target().is_none());
+            assert!(check.severity().is_none());
+            assert!(check.force_spec().is_none());
         }
     }
 
@@ -368,11 +420,15 @@ mod tests {
             let installed = Installed::Locked(installed.parse().unwrap());
             let check = DependencyResolver::new().resolve(&dep, &info, &installed, syntax);
             assert_eq!(
-                check.in_range.as_ref().map(ToString::to_string).as_deref(),
+                check
+                    .in_range()
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .as_deref(),
                 Some(expected),
                 "{declared} under {syntax:?}"
             );
-            assert_eq!(check.target, Some(expected.parse().unwrap()));
+            assert_eq!(check.target(), Some(expected.parse().unwrap()));
         }
     }
 
@@ -393,16 +449,22 @@ mod tests {
         let installed = Installed::Locked("1.0+cpu".parse().unwrap());
         let resolver = DependencyResolver::new();
         let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
-        assert!(check.target.is_none());
+        assert!(check.target().is_none());
         assert_eq!(
-            check.installed_released_at.as_deref(),
+            check.comparison().unwrap().installed_released_at(),
             Some("2026-01-01T00:00:00Z")
         );
 
         let installed = Installed::Locked("1.0".parse().unwrap());
         let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
-        assert_eq!(check.target, Some("1.0+cpu".parse().unwrap()));
-        assert!(check.installed_released_at.is_none());
+        assert_eq!(check.target(), Some("1.0+cpu".parse().unwrap()));
+        assert!(
+            check
+                .comparison()
+                .unwrap()
+                .installed_released_at()
+                .is_none()
+        );
     }
 
     #[test]
@@ -413,8 +475,8 @@ mod tests {
         let installed = Installed::Locked("2.1.4".parse().unwrap());
         let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
 
-        assert_eq!(check.target, Some("2.3.0".parse().unwrap()));
-        assert_eq!(check.severity, Some(UpdateSeverity::Minor));
+        assert_eq!(check.target(), Some("2.3.0".parse().unwrap()));
+        assert_eq!(check.severity(), Some(UpdateSeverity::Minor));
         assert!(!check.will_update(UpdateMode::Minor));
         assert!(check.will_update(UpdateMode::Latest));
         assert_eq!(check.update_blocker(), None);
@@ -428,7 +490,7 @@ mod tests {
         let installed = Installed::Locked(Version::new(1, 4, 0));
         let check = resolver.resolve(&dep, &info, &installed, RequirementSyntax::Python);
 
-        assert_eq!(check.target, Some("1.5.0rc1".parse().unwrap()));
+        assert_eq!(check.target(), Some("1.5.0rc1".parse().unwrap()));
         assert!(!check.will_update(UpdateMode::Minor));
         assert!(!check.will_update(UpdateMode::Latest));
         assert_eq!(
@@ -452,9 +514,9 @@ mod tests {
         );
 
         // Target should be 2.32.3 (in-range update)
-        assert!(result.target.is_some());
-        assert_eq!(result.target.as_ref().unwrap().to_string(), "2.32.3");
-        assert_eq!(result.severity, Some(UpdateSeverity::Minor));
+        assert!(result.target().is_some());
+        assert_eq!(result.target().as_ref().unwrap().to_string(), "2.32.3");
+        assert_eq!(result.severity(), Some(UpdateSeverity::Minor));
 
         // Should have newer available (3.1.0)
         assert!(result.has_newer_available());
@@ -476,9 +538,9 @@ mod tests {
         );
 
         // Target should be 3.0.0 (no in-range update, so force)
-        assert!(result.target.is_some());
-        assert_eq!(result.target.as_ref().unwrap().to_string(), "3.0.0");
-        assert_eq!(result.severity, Some(UpdateSeverity::Major));
+        assert!(result.target().is_some());
+        assert_eq!(result.target().as_ref().unwrap().to_string(), "3.0.0");
+        assert_eq!(result.severity(), Some(UpdateSeverity::Major));
 
         // No newer available (target IS the latest)
         assert!(!result.has_newer_available());
@@ -500,10 +562,10 @@ mod tests {
             RequirementSyntax::Python,
         );
 
-        assert_eq!(result.in_range.as_ref().unwrap().to_string(), "1.24.4");
-        assert_eq!(result.target.as_ref().unwrap().to_string(), "1.24.4");
-        assert_eq!(result.severity, Some(UpdateSeverity::Patch));
-        assert_eq!(result.target_spec.as_ref().unwrap().to_string(), "==1.24.*");
+        assert_eq!(result.in_range().as_ref().unwrap().to_string(), "1.24.4");
+        assert_eq!(result.target().as_ref().unwrap().to_string(), "1.24.4");
+        assert_eq!(result.severity(), Some(UpdateSeverity::Patch));
+        assert_eq!(result.target_spec().unwrap().to_string(), "==1.24.*");
         assert!(result.will_update(UpdateMode::Patch));
     }
 
@@ -526,14 +588,14 @@ mod tests {
             RequirementSyntax::Python,
         );
 
-        assert_eq!(result.in_range.as_ref().unwrap().to_string(), "2.32.3");
-        assert_eq!(result.severity, Some(UpdateSeverity::Minor));
+        assert_eq!(result.in_range().as_ref().unwrap().to_string(), "2.32.3");
+        assert_eq!(result.severity(), Some(UpdateSeverity::Minor));
         assert!(result.will_update(UpdateMode::Minor));
 
         // The major release is still reachable, and still visible.
         assert!(result.has_newer_available());
-        assert_eq!(result.latest.as_ref().unwrap().to_string(), "3.1.0");
-        assert_eq!(result.force_spec.as_ref().unwrap().to_string(), ">=3.1.0");
+        assert_eq!(result.latest().unwrap().to_string(), "3.1.0");
+        assert_eq!(result.force_spec().unwrap().to_string(), ">=3.1.0");
     }
 
     // The floor rises with the lock file: a dependency declared `>=1.0.0` but
@@ -552,7 +614,7 @@ mod tests {
             RequirementSyntax::Python,
         );
 
-        assert_eq!(result.in_range.as_ref().unwrap().to_string(), "2.4.2");
+        assert_eq!(result.in_range().as_ref().unwrap().to_string(), "2.4.2");
     }
 
     // A move that leaves the triple untouched is still an update. Comparing
@@ -612,8 +674,8 @@ mod tests {
             RequirementSyntax::Python,
         );
 
-        assert_eq!(result.target.as_ref().unwrap().to_string(), "1.2.0");
-        assert_eq!(result.severity, Some(UpdateSeverity::Patch));
+        assert_eq!(result.target().as_ref().unwrap().to_string(), "1.2.0");
+        assert_eq!(result.severity(), Some(UpdateSeverity::Patch));
         assert!(result.will_update(UpdateMode::Patch));
     }
 
@@ -631,8 +693,8 @@ mod tests {
         ));
         let result = resolver.resolve(&dep, &pkg_info, &unknown, RequirementSyntax::Python);
 
-        assert_eq!(result.target.as_ref().unwrap().to_string(), "3.0.0");
-        assert_eq!(result.severity, None);
+        assert_eq!(result.target().as_ref().unwrap().to_string(), "3.0.0");
+        assert_eq!(result.severity(), None);
         assert!(!result.will_update(UpdateMode::Latest));
     }
 
@@ -651,7 +713,7 @@ mod tests {
         );
 
         // No update needed
-        assert!(result.target.is_none());
+        assert!(result.target().is_none());
         assert!(!result.has_update());
     }
 }

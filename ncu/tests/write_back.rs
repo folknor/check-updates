@@ -69,13 +69,11 @@ fn npm_manifest_text_to_text() {
                     )
                 })
                 .collect();
-            write_requirements_report(checks.iter().filter_map(|check| {
-                check
-                    .dependency
-                    .location
-                    .as_ref()
-                    .zip(check.writable_spec(UpdateMode::Patch))
-            }))
+            write_requirements_report(
+                checks
+                    .iter()
+                    .filter_map(|check| check.edit(UpdateMode::Patch)),
+            )
         };
         let report = apply();
         let json = serde_json::to_value(&report).unwrap();

@@ -1,6 +1,6 @@
 use super::pep508;
 use super::requirement_lines::{logical_lines, strip_comment, strip_hashes};
-use super::{Dependency, DependencyParser};
+use super::{Dependency, DependencyParser, parent_dir};
 use anyhow::{Context, Result};
 use check_updates_core::manifest::{ManifestSource, substring_span};
 use check_updates_core::types::Source;
@@ -273,12 +273,6 @@ impl RequirementsParser {
 
         Ok(())
     }
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 /// The target and mode of a requirements or constraints include.

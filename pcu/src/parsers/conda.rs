@@ -1,14 +1,13 @@
 use super::pep508;
 use super::requirements::IndexOptions;
-use super::{Dependency, DependencyParser};
+use super::{Dependency, DependencyParser, ManifestFile};
 use anyhow::{Context, Result};
 use check_updates_core::VersionSpec;
-use check_updates_core::manifest::{CondaPrefix, ManifestSource, substring_span};
+use check_updates_core::manifest::{CondaPrefix, substring_span};
 use check_updates_core::types::Source;
 use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use serde_yaml::Value;
-use std::fs;
 use std::path::Path;
 
 /// Parser for conda environment.yml files.
@@ -271,16 +270,15 @@ fn leftmost_operator(spec: &str) -> Option<(usize, &'static str)> {
 
 impl CondaParser {
     pub fn parse_all(&self, path: &Path) -> Result<ParsedDeclarations<Dependency>> {
-        let content =
-            fs::read_to_string(path).context(format!("Failed to read file: {}", path.display()))?;
+        let source = ManifestFile::read(path)?;
+        let content = source.text.as_str();
 
-        let yaml: Value = serde_yaml::from_str(&content)
+        let yaml: Value = serde_yaml::from_str(content)
             .context(format!("Failed to parse YAML: {}", path.display()))?;
 
         let mut dependencies = Vec::new();
         let mut unchecked = Vec::new();
-        let source = ManifestSource::new(path, &content);
-        let mut cursor = YamlCursor::new(&content);
+        let mut cursor = YamlCursor::new(content);
 
         if let Some(deps) = yaml.get("dependencies").and_then(|v| v.as_sequence()) {
             for (index, dep) in deps.iter().enumerate() {
@@ -291,9 +289,8 @@ impl CondaParser {
                             .and_then(|(offset, operator)| {
                                 let unqualified = body.rsplit("::").next()?;
                                 let spec = unqualified.get(offset..)?.trim_end();
-                                let span = substring_span(&content, spec)?;
-                                let location =
-                                    source.as_ref()?.locate(span, RequirementSyntax::Python)?;
+                                let span = substring_span(content, spec)?;
+                                let location = source.locate(span, RequirementSyntax::Python)?;
                                 if operator != "=" {
                                     return Some(location);
                                 }
@@ -353,9 +350,9 @@ impl CondaParser {
                                 Ok((req, package_source)) => {
                                     let location = req.specifier_span.clone().and_then(|span| {
                                         let base =
-                                            substring_span(&content, strip_yaml_comment(body))?
+                                            substring_span(content, strip_yaml_comment(body))?
                                                 .start;
-                                        source.as_ref()?.locate(
+                                        source.locate(
                                             base + span.start..base + span.end,
                                             RequirementSyntax::Python,
                                         )
@@ -432,6 +429,7 @@ impl DependencyParser for CondaParser {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
     use tempfile::NamedTempFile;
@@ -719,5 +717,27 @@ dependencies: []
         let dependencies = parser.parse(&path).unwrap();
 
         assert_eq!(dependencies.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_outside_the_project_is_checked_but_not_writable() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            dir.path().join("shared.yml"),
+            "dependencies:\n  - numpy>=1.0\n  - pip:\n    - requests>=2\n",
+        )
+        .unwrap();
+        let link = project.join("environment.yml");
+        std::os::unix::fs::symlink("../shared.yml", &link).unwrap();
+
+        let (dependencies, unchecked) = CondaParser::new().parse_all(&link).unwrap();
+        assert!(unchecked.is_empty());
+        assert_eq!(dependencies.len(), 2);
+        for dependency in &dependencies {
+            assert!(!dependency.location.as_ref().unwrap().is_writable());
+        }
     }
 }

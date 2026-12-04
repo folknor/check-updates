@@ -30,33 +30,6 @@ The hunters judged these differences correct, and they are not to be merged:
 - **Global mode.** Discovery and upgrade syntax per package manager. Git and path installs
   are measured in commits.
 
-## CON-001 - Will this run write this declaration, and at which version?
-
-| Site | Answer |
-|---|---|
-| `DependencyCheck::will_update` in core | severity policy plus `is_rewritable`; its comment says it "mirrors the filtering in each crate's `FileUpdater`" |
-| `apply_updates` in each updater | the same match, written out again |
-| `to_npm_string` in ncu | a further refusal |
-| pcu's updater | requires a line number and a text match |
-| `retarget_forced`, three copies in `main.rs` | which version `-uf` lands on |
-| `update_blocker`, `is_actionable` | whether any flag could write it |
-| the row filter and the skipped and blocked counts in each `main.rs` | which rows are shown |
-
-They disagree today. The counts are keyed by registry and name in ccu, and by name in the
-others.
-
-**Owner:** one planning function in `core` that returns a decision per declaration: write,
-already admitted, needs a wider reach, blocked, up to date, not checked. The table and counts
-render decisions, and the writer accepts only planned writes. `will_update`, `is_actionable`
-and `retarget_forced` go.
-
-The ecosystem-specific step is where the hunters differ. Orchestration has each ecosystem
-render the new spec text while the plan is built. Write-back would replace only the version
-literal and render no requirement. Version-model would mint a writable requirement that must
-admit its target.
-
-Reported by: version-model, write-back, orchestration.
-
 ## CON-010 - What happens when a manifest cannot be read?
 
 | Site | Policy |

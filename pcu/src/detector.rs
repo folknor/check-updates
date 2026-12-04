@@ -341,13 +341,12 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, G
     // Workspace membership is explicit uv configuration in an ancestor, so it
     // is decided before incidental lock discovery. uv itself ignores a lock
     // inside a member. Explicit Poetry and PDM tables still take precedence.
-    if !has_tool("poetry") && !has_tool("pdm") {
-        let uv = tool_table.as_ref().and_then(|table| table.get("uv"));
-        match uv_workspace_root(dir, uv) {
-            Ok(Some(root)) => return Ok((PackageManager::Uv, Governing::WorkspaceMember { root })),
-            Ok(None) => {}
-            Err(reason) => return Ok((PackageManager::Uv, Governing::Unknown(reason))),
+    match uv_workspace(dir, tool_table.as_ref()) {
+        Ok(Some((root, _))) => {
+            return Ok((PackageManager::Uv, Governing::WorkspaceMember { root }));
         }
+        Ok(None) => {}
+        Err(reason) => return Ok((PackageManager::Uv, Governing::Unknown(reason))),
     }
 
     let managers = [
@@ -386,6 +385,21 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, G
     Ok((PackageManager::Uv, Governing::Lock(None)))
 }
 
+/// The uv workspace whose root governs the pyproject in `dir`, given that
+/// manifest's `tool` table: the root directory and the root manifest's
+/// document. A manifest with a Poetry or PDM table belongs to that manager,
+/// never to an enclosing uv workspace. The detector and the pyproject parser
+/// both decide membership here, so locks and sources follow one rule.
+pub(crate) fn uv_workspace(
+    dir: &Path,
+    tool: Option<&toml::Table>,
+) -> Result<Option<(PathBuf, toml::Table)>, UnknownReason> {
+    if tool.is_some_and(|tool| tool.contains_key("poetry") || tool.contains_key("pdm")) {
+        return Ok(None);
+    }
+    uv_workspace_root(dir, tool.and_then(|tool| tool.get("uv")))
+}
+
 /// Find the root of the uv workspace that `dir` is a member of, the way uv
 /// does: the first ancestor directory holding a `pyproject.toml` decides. If
 /// that manifest declares `[tool.uv.workspace]` whose `members` include `dir`
@@ -395,7 +409,7 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, G
 fn uv_workspace_root(
     dir: &Path,
     uv: Option<&toml::Value>,
-) -> Result<Option<PathBuf>, UnknownReason> {
+) -> Result<Option<(PathBuf, toml::Table)>, UnknownReason> {
     if uv.is_some_and(|uv| {
         uv.get("workspace").is_some()
             || uv.get("managed").and_then(toml::Value::as_bool) == Some(false)
@@ -475,7 +489,7 @@ fn uv_workspace_root(
         let excluded = patterns("exclude")?
             .iter()
             .any(|pattern| pattern.matches_path(&member));
-        return Ok((included && !excluded).then(|| ancestor.to_path_buf()));
+        return Ok((included && !excluded).then(|| (ancestor.to_path_buf(), document.clone())));
     }
     Ok(None)
 }

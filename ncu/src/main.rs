@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use check_updates_core::installed::UnknownReason;
-use check_updates_core::manifest::{
-    DeclarationId, WriteOutcome, WriteReport, WriteStatus, write_requirements_report,
-};
+use check_updates_core::manifest::{WriteOutcome, WriteReport, write_requirements_report};
+use check_updates_core::output::print_tally;
+use check_updates_core::plan::{Tally, hint_policies, planned_edits, written_declarations};
 use check_updates_core::types::{PackageId, Source, UpdateMode};
 use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
-    Dependency, DependencyCheck, DependencyResolver, Installed, progress_bar,
+    Dependency, DependencyCheck, DependencyResolver, Installed, Row, View, progress_bar,
 };
 use clap::Parser;
 use colored::Colorize;
@@ -111,35 +111,6 @@ fn print_fetch_failures(failures: &[FetchError]) {
     }
 }
 
-/// Under `--update --force` the writer uses `force_spec`, which `resolve`
-/// computes from `latest` - not from `target`, which is capped by the declared
-/// range. The table printed `target` regardless, so `-uf` reported a smaller
-/// bump than it went on to write, and derived the severity column from that
-/// smaller bump too.
-///
-/// `-f` is documented as "force update all to absolute latest", so the write is
-/// right and the row was wrong. This retargets the row onto `latest` and
-/// recomputes the severity from the same pair, for display only: `force_spec`
-/// is untouched, so the forced policy selects the same replacement
-/// and write selection still uses the original checks.
-fn retarget_forced(check: &DependencyCheck) -> DependencyCheck {
-    // Only rows with an available update can be retargeted.
-    if !check.has_update() {
-        return check.clone();
-    }
-
-    let mut forced = check.clone();
-    forced.severity = DependencyResolver::calculate_severity_with_syntax(
-        check.current_version(),
-        check.reported_latest(),
-        RequirementSyntax::Npm,
-    );
-    forced.target = check.latest.clone();
-    forced.target_spec = check.force_spec.clone();
-    forced.target_released_at = check.latest_released_at.clone();
-    forced
-}
-
 /// One diagnostic about how the run was set up or what it could not resolve.
 /// Printed to stderr grouped by message, and carried in the JSON report so a
 /// consumer can tell an unknown installed version from a real one.
@@ -205,7 +176,7 @@ fn print_warnings(warnings: &[Warning]) {
 }
 
 fn emit_json_project(
-    checks: &[DependencyCheck],
+    checks: &[Row<'_>],
     errors: &[FetchError],
     warnings: &[Warning],
     unchecked: &[Unchecked],
@@ -504,46 +475,27 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         // about it reads as "up to date" in both the table and the JSON.
         let check = match package_infos.get(&dep.name) {
             Some(info) => resolver.resolve(dep, info, installed, RequirementSyntax::Npm),
-            None => DependencyCheck::unchecked(dep, installed.clone()),
+            None => DependencyCheck::lookup_failed(dep, installed.clone()),
         };
         checks.push(check);
     }
 
-    // In update mode only list what the severity filter will actually write,
-    // so -u/-um never claim to have applied a major bump they skipped.
-    //
-    // Dependencies are tracked per declaration site, so the same package declared in two
-    // workspace members produces two checks; `render_deduped` collapses the ones that
+    // Plan every declaration once for this run. Under `-uf` a row shows the
+    // forced version, because that is what the update writes. Dependencies
+    // are tracked per declaration site; `render_deduped` collapses rows that
     // would print identically.
-    //
-    // Under `-uf` the rows are retargeted onto `latest` first, because that is
-    // what the update will write. The retargeting is a display copy; the
-    // write below still goes through `checks`.
-    let forced_display: Option<Vec<DependencyCheck>> = (args.update
-        && update_mode == UpdateMode::Latest)
-        .then(|| checks.iter().map(retarget_forced).collect());
-    let display_checks: &[DependencyCheck] = forced_display.as_deref().unwrap_or(&checks);
+    let view = View::from_flags(args.update, update_mode);
+    let rows: Vec<Row> = checks.iter().map(|check| check.row(view)).collect();
     // Write before rendering so only declarations whose bytes changed are
     // listed. A failure is reported with every outcome, then returned.
-    let write_report = args.update.then(|| {
-        write_requirements_report(checks.iter().filter_map(|check| {
-            check
-                .dependency
-                .location
-                .as_ref()
-                .zip(check.writable_spec(update_mode))
-        }))
-    });
-    let written: HashSet<&DeclarationId> = write_report
-        .iter()
-        .flat_map(|report| &report.outcomes)
-        .filter(|outcome| matches!(outcome.status, WriteStatus::Written))
-        .map(|outcome| &outcome.declaration)
-        .collect();
+    let write_report = args
+        .update
+        .then(|| write_requirements_report(planned_edits(&rows)));
+    let written = written_declarations(write_report.as_ref());
 
     if args.json {
         emit_json_project(
-            display_checks,
+            &rows,
             &errors,
             &warnings,
             &unchecked,
@@ -556,39 +508,8 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     print_warnings(&warnings);
 
-    let to_render: Vec<&DependencyCheck> = display_checks
-        .iter()
-        // A package that could not be checked is listed outside update mode,
-        // where the table is a report of what the run found. Under `-u` the
-        // header says "Dependencies updated:", which such a row would
-        // contradict; it surfaces in the fetch-failure list instead.
-        .filter(|c| {
-            if c.check_failed {
-                return !args.update;
-            }
-            if args.update {
-                c.dependency
-                    .declaration_id()
-                    .is_some_and(|id| written.contains(id))
-            } else {
-                c.needs_attention()
-            }
-        })
-        .collect();
-
-    // Count policy skips and targets that have no writable replacement.
-    let skipped: HashSet<_> = display_checks
-        .iter()
-        .filter(|c| c.is_actionable() && c.has_update() && !c.will_update(update_mode))
-        .map(|c| c.dependency.package_id())
-        .collect();
-    let skipped = skipped.len();
-    let blocked: HashSet<_> = display_checks
-        .iter()
-        .filter(|c| !c.is_actionable())
-        .map(|c| c.dependency.package_id())
-        .collect();
-    let blocked = blocked.len();
+    let to_render: Vec<&Row> = rows.iter().filter(|row| row.in_table(&written)).collect();
+    let tally = Tally::count(&rows, |check| check.dependency().package_id());
 
     // Render output
     let renderer = TableRenderer::new(true);
@@ -603,7 +524,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         renderer.render_deduped(&to_render, header);
     }
     if args.update {
-        renderer.render_withdrawals_without_updates(&checks, update_mode);
+        renderer.render_withdrawals_without_updates(&rows, &written);
     }
 
     // Apply updates if requested
@@ -636,21 +557,9 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             }
         }
 
-        if skipped > 0 && update_mode != UpdateMode::Latest {
-            println!("{skipped} update(s) skipped under the selected policy.");
-        }
-        if blocked > 0 {
-            println!(
-                "{blocked} update(s) have no writable target under the selected policy. See --json for the reasons."
-            );
-        }
-    } else if to_render.iter().any(|c| c.has_update()) {
-        // Rows that could not be checked are not updates, so a table holding
-        // only those must not invite the user to run `-u` on them.
-        println!();
-        println!(
-            "Run -u to upgrade patch, -um to upgrade patch+minors, and -uf to force upgrade all."
-        );
+        print_tally(tally, update_mode);
+    } else {
+        renderer.print_update_hint(&hint_policies(&to_render));
     }
 
     // Show errors at the end
@@ -719,24 +628,22 @@ mod tests {
                 .collect();
             let peer = checks
                 .iter()
-                .find(|check| check.dependency.section.as_deref() == Some("peerDependencies"))
+                .find(|check| check.dependency().section.as_deref() == Some("peerDependencies"))
                 .expect("peer row parsed");
-            assert!(peer.writable_spec(mode).is_none(), "{mode:?}");
+            assert!(peer.edit(mode).is_none(), "{mode:?}");
             let dev = checks
                 .iter()
-                .find(|check| check.dependency.section.as_deref() == Some("devDependencies"))
+                .find(|check| check.dependency().section.as_deref() == Some("devDependencies"))
                 .expect("dev row parsed");
-            assert!(dev.writable_spec(mode).is_some(), "{mode:?}");
+            assert!(dev.edit(mode).is_some(), "{mode:?}");
 
-            write_requirements_report(checks.iter().filter_map(|check| {
-                check
-                    .dependency
-                    .location
-                    .as_ref()
-                    .zip(check.writable_spec(mode))
-            }))
-            .into_result()
-            .expect("write succeeds");
+            let rows: Vec<_> = checks
+                .iter()
+                .map(|check| check.row(View::Apply(mode)))
+                .collect();
+            write_requirements_report(planned_edits(&rows))
+                .into_result()
+                .expect("write succeeds");
             let written = std::fs::read_to_string(&path).expect("read package.json");
             assert!(
                 written.ends_with(r#""peerDependencies":{"react":"^18.0.0"}}"#),

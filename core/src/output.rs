@@ -1,6 +1,25 @@
+use crate::manifest::DeclarationId;
+use crate::plan::Row;
 use crate::types::{DependencyCheck, Installed, UpdateBlocker, UpdateMode, UpdateSeverity};
 use colored::Colorize;
 use std::collections::HashSet;
+
+/// Print the policy skips and blocked targets of an update run. Skips are
+/// not printed under the latest policy, which skips nothing by size.
+pub fn print_tally(tally: crate::plan::Tally, mode: UpdateMode) {
+    if tally.skipped > 0 && mode != UpdateMode::Latest {
+        println!(
+            "{} update(s) skipped under the selected policy.",
+            tally.skipped
+        );
+    }
+    if tally.blocked > 0 {
+        println!(
+            "{} update(s) have no writable target under the selected policy. See --json for the reasons.",
+            tally.blocked
+        );
+    }
+}
 
 /// Print already formatted unchecked declaration labels and reasons.
 pub fn print_unchecked_lines(lines: &[String]) {
@@ -24,61 +43,32 @@ impl TableRenderer {
         Self { show_colors }
     }
 
-    /// Render a list of checks, one row per distinct `(name, target)` pair.
+    /// Render planned rows, one line per distinct printed line.
     ///
     /// The deduplication lives here rather than in the callers. All three CLIs
-    /// report one `DependencyCheck` per *declaration*, so a crate declared by
-    /// five workspace members produces five checks that differ only in which
-    /// manifest they came from; the table has no column for the manifest, so
-    /// without this they print as five identical rows. Each CLI used to
-    /// hand-roll exactly this filter before calling in - the same key, the same
-    /// `HashSet`, three copies - and ncu's was added only after the per
-    /// declaration change made the duplicates visible. Doing it here is what
-    /// the name has always claimed, and it cannot be forgotten by a new caller.
+    /// plan one row per *declaration*, so a crate declared by five workspace
+    /// members produces five rows that differ only in which manifest they came
+    /// from; the table has no column for the manifest, so without this they
+    /// print as five identical lines.
     ///
-    /// The key is every fact the row displays: the name, the rendered "from"
-    /// and target cells, plus the blocker, withdrawal and lookup status. Two declarations that render
-    /// identically produce one row. Any difference keeps both - in particular
-    /// a declaration whose installed version is unknown must not collapse into
-    /// a known one with the same target, which would hide the unknown state.
+    /// The key is the line itself, so every fact the row displays - name and
+    /// registry, the "from" cell, target, severity, blocker marker, the newer
+    /// release hint, withdrawal and lookup status - keeps two rows apart when
+    /// it differs. In particular a declaration whose installed version is
+    /// unknown must not collapse into a known one with the same target, which
+    /// would hide the unknown state. Callers must not deduplicate first: any
+    /// coarser key hides exactly such a difference.
     ///
-    /// What deliberately stays in the callers is the *filtering* - `has_update`
-    /// and the `--update`/severity policy. That is a question about which
-    /// dependencies the run is about, decided from CLI flags this function does
-    /// not see, and it is not a display concern. Dedup is idempotent, so a
-    /// caller that still filters and dedups is correct too, just redundant.
-    pub fn render_deduped(&self, checks: &[&DependencyCheck], header: &str) {
-        #[allow(clippy::type_complexity)]
-        let mut seen: HashSet<(
-            &str,
-            &crate::types::Source,
-            String,
-            String,
-            Option<UpdateBlocker>,
-            Option<crate::fetch::Withdrawal>,
-            bool,
-        )> = HashSet::new();
-        let deduped: Vec<&DependencyCheck> = checks
+    /// Which rows reach this function is the plan's answer
+    /// ([`crate::plan::Row::in_table`]), not a display concern.
+    pub fn render_deduped(&self, rows: &[&Row<'_>], header: &str) {
+        let mut seen = HashSet::new();
+        let deduped: Vec<&Row<'_>> = rows
             .iter()
             .copied()
-            .filter(|c| {
-                let target = c
-                    .target
-                    .as_ref()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
-                seen.insert((
-                    c.dependency.name.as_str(),
-                    &c.dependency.source,
-                    from_cell(c),
-                    target,
-                    c.update_blocker(),
-                    c.installed_withdrawal,
-                    c.check_failed,
-                ))
-            })
+            .filter(|row| seen.insert(self.format_row(row, 0, 0, 0)))
             .collect();
-        let checks: &[&DependencyCheck] = &deduped;
+        let checks: &[&Row<'_>] = &deduped;
 
         if checks.is_empty() {
             println!("All dependencies are up to date!");
@@ -111,7 +101,7 @@ impl TableRenderer {
 
         let max_from = checks
             .iter()
-            .map(|c| from_cell(c).chars().count())
+            .map(|c| from_cell(c.check).chars().count())
             .max()
             .unwrap_or(0);
 
@@ -122,14 +112,7 @@ impl TableRenderer {
         // one that produces the cell is how a column silently stops lining up.
         let max_to = checks
             .iter()
-            .map(|c| {
-                c.target
-                    .as_ref()
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default()
-                    .chars()
-                    .count()
-            })
+            .map(|c| to_cell(c).chars().count())
             .max()
             .unwrap_or(0);
 
@@ -158,9 +141,9 @@ impl TableRenderer {
     ///
     /// `resolution-principles` rule 3: these rows stay in the table. The
     /// legend is what stops them reading as "an update `-u` will apply".
-    pub fn blocker_legend(&self, checks: &[&DependencyCheck]) -> Vec<String> {
+    pub fn blocker_legend(&self, rows: &[&Row<'_>]) -> Vec<String> {
         let mut seen: Vec<UpdateBlocker> = Vec::new();
-        for blocker in checks.iter().filter_map(|c| c.update_blocker()) {
+        for blocker in rows.iter().filter_map(|row| row.blocker()) {
             if !seen.contains(&blocker) {
                 seen.push(blocker);
             }
@@ -168,9 +151,9 @@ impl TableRenderer {
 
         seen.into_iter()
             .map(|blocker| {
-                let count = checks
+                let count = rows
                     .iter()
-                    .filter(|c| c.update_blocker() == Some(blocker))
+                    .filter(|row| row.blocker() == Some(blocker))
                     .count();
                 let marker = self.paint_marker(blocker.marker());
                 format!("  {marker}  {count} row(s): {}", blocker.explanation())
@@ -193,18 +176,14 @@ impl TableRenderer {
     /// be asserted in a test without capturing stdout.
     fn format_row(
         &self,
-        check: &DependencyCheck,
+        row: &Row<'_>,
         name_width: usize,
         from_width: usize,
         to_width: usize,
     ) -> String {
+        let check = row.check;
         let from = from_cell(check);
-
-        let to = check
-            .target
-            .as_ref()
-            .map(std::string::ToString::to_string)
-            .unwrap_or_default();
+        let to = to_cell(row);
 
         // The marker rides in the severity column rather than replacing it.
         // Both facts matter and they are independent: the severity says how big
@@ -214,7 +193,7 @@ impl TableRenderer {
         // A failed lookup owns the last column outright. It has no severity and
         // no blocker - nothing was resolved for it - and the wording matches
         // what the global tables already print for the same situation.
-        if check.check_failed {
+        if check.is_failed() {
             let status = if self.show_colors {
                 "could not check".dimmed().to_string()
             } else {
@@ -222,7 +201,7 @@ impl TableRenderer {
             };
             let row = format!(
                 "  {:<name_w$}  {:>from_w$} → {:<to_w$}  {status}",
-                name_cell(check),
+                name_cell(row),
                 from,
                 to,
                 name_w = name_width,
@@ -232,7 +211,7 @@ impl TableRenderer {
             return row.trim_end().to_string();
         }
 
-        let severity_str = match (self.format_severity(check.severity), check.update_blocker()) {
+        let severity_str = match (self.format_severity(row.severity()), row.blocker()) {
             (severity, None) => severity,
             (severity, Some(blocker)) if severity.is_empty() => self.paint_marker(blocker.marker()),
             (severity, Some(blocker)) => {
@@ -240,16 +219,14 @@ impl TableRenderer {
             }
         };
 
-        let withdrawal = check
-            .installed_withdrawal
-            .map_or("", |value| value.marker());
-        let no_candidate = if check.latest.is_none() {
+        let withdrawal = check.withdrawal().map_or("", |value| value.marker());
+        let no_candidate = if check.latest().is_none() {
             "  no eligible release"
         } else {
             ""
         };
-        let available_hint = match check.reported_latest() {
-            Some(latest) if check.has_newer_available() => format!("  ({latest} available)"),
+        let available_hint = match check.latest() {
+            Some(latest) if row.has_newer_available() => format!("  ({latest} available)"),
             _ => String::new(),
         };
 
@@ -261,9 +238,9 @@ impl TableRenderer {
         // edge cannot disturb the columns, which are all to the left of it.
         // When the severity is present and coloured the row ends in the reset
         // escape, not whitespace, so nothing is trimmed there.
-        let row = format!(
+        let line = format!(
             "  {:<name_w$}  {:>from_w$} → {:<to_w$}  {}{}{no_candidate}  {withdrawal}",
-            name_cell(check),
+            name_cell(row),
             from,
             to,
             severity_str,
@@ -272,17 +249,54 @@ impl TableRenderer {
             from_w = from_width,
             to_w = to_width,
         );
-        row.trim_end().to_string()
+        line.trim_end().to_string()
     }
 
-    pub fn render_withdrawals_without_updates(&self, checks: &[DependencyCheck], mode: UpdateMode) {
-        let withdrawals: Vec<_> = checks
+    /// After an update, list withdrawn installs the "Dependencies updated"
+    /// table did not show: rows that planned no edit, or whose edit the
+    /// writer did not apply. Rows are the same planned rows the table and
+    /// JSON use, so under `-uf` they name the forced version.
+    pub fn render_withdrawals_without_updates(
+        &self,
+        rows: &[Row<'_>],
+        written: &HashSet<&DeclarationId>,
+    ) {
+        let withdrawals: Vec<_> = rows
             .iter()
-            .filter(|check| check.installed_withdrawal.is_some() && !check.will_update(mode))
+            .filter(|row| row.check.withdrawal().is_some() && !row.in_table(written))
             .collect();
         if !withdrawals.is_empty() {
             self.render_deduped(&withdrawals, "Withdrawn installed releases:");
         }
+    }
+
+    /// Advertise the update flags that would write at least one listed row
+    /// (see [`crate::plan::hint_policies`]). Prints nothing when none would,
+    /// so a table of blocked or failed rows does not invite a no-op `-u`.
+    pub fn print_update_hint(&self, policies: &[UpdateMode]) {
+        let phrases: Vec<String> = policies
+            .iter()
+            .map(|mode| {
+                let (flag, effect) = match mode {
+                    UpdateMode::Patch => ("-u", "upgrade patch"),
+                    UpdateMode::Minor => ("-um", "upgrade patch+minors"),
+                    UpdateMode::Latest => ("-uf", "force upgrade all"),
+                };
+                let flag = if self.show_colors {
+                    flag.cyan().to_string()
+                } else {
+                    flag.to_string()
+                };
+                format!("{flag} to {effect}")
+            })
+            .collect();
+        let sentence = match phrases.as_slice() {
+            [] => return,
+            [only] => only.clone(),
+            [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        };
+        println!();
+        println!("Run {sentence}.");
     }
 
     /// Format severity with optional colors
@@ -316,11 +330,19 @@ impl TableRenderer {
 
 /// The name column. A dependency from a non-default registry carries the
 /// registry, so it never reads as the default registry's crate of that name.
-fn name_cell(check: &DependencyCheck) -> String {
-    match check.dependency.source.registry_label() {
-        Some(registry) => format!("{} ({registry})", check.dependency.name),
-        None => check.dependency.name.clone(),
+fn name_cell(row: &Row<'_>) -> String {
+    let dependency = &row.check.dependency;
+    match dependency.source.registry_label() {
+        Some(registry) => format!("{} ({registry})", dependency.name),
+        None => dependency.name.clone(),
     }
+}
+
+/// The target column: the planned row's displayed version.
+fn to_cell(row: &Row<'_>) -> String {
+    row.target()
+        .map(std::string::ToString::to_string)
+        .unwrap_or_default()
 }
 
 /// The "from" column. An unproven installed version prints `?` rather than an
@@ -398,42 +420,45 @@ pub fn render_global_versions<'a, P: 'a>(
 #[cfg(test)]
 mod tests {
     use super::TableRenderer;
-    use crate::types::{Dependency, DependencyCheck, Installed, UpdateMode, UpdateSeverity};
+    use crate::fetch::{Registry, Release, package_info};
+    use crate::plan::View;
+    use crate::types::{Dependency, DependencyCheck, Installed};
     use crate::version::{RequirementSyntax, Version, VersionSpec};
     use std::path::PathBuf;
 
-    fn check(spec: VersionSpec, rewritable: bool) -> DependencyCheck {
-        let target = Version::new(1, 9, 0);
-        let writable = if rewritable {
-            spec.rewrite(&target, UpdateMode::Latest, RequirementSyntax::Npm)
-        } else {
-            None
-        };
-        DependencyCheck {
-            dependency: Dependency {
-                name: "react".to_string(),
-                version_spec: spec,
-                source_file: PathBuf::from("package.json"),
-                line_number: Some(3),
-                location: crate::manifest::test_location(crate::version::RequirementSyntax::Cargo),
-                original_line: String::new(),
-                manifest_key: None,
-                source: crate::types::Source::CratesIo,
-                section: Some("dependencies".to_string()),
-            },
-            installed: Installed::Locked(Version::new(1, 2, 3)),
-            in_range: None,
-            latest: Some(target.clone()),
-            target: Some(target.clone()),
-            target_spec: writable.clone(),
-            severity: Some(UpdateSeverity::Minor),
-            force_spec: writable,
-            installed_withdrawal: None,
-            installed_released_at: None,
-            target_released_at: None,
-            latest_released_at: None,
-            check_failed: false,
+    fn dependency(spec: VersionSpec) -> Dependency {
+        Dependency {
+            name: "react".to_string(),
+            version_spec: spec,
+            source_file: PathBuf::from("package.json"),
+            line_number: Some(3),
+            location: crate::manifest::test_location(RequirementSyntax::Npm),
+            original_line: String::new(),
+            manifest_key: None,
+            source: crate::types::Source::Npm,
+            section: Some("dependencies".to_string()),
         }
+    }
+
+    /// Installed 1.2.3, with 1.9.0 published: a minor update.
+    fn check(spec: VersionSpec) -> DependencyCheck {
+        let info = package_info(
+            Registry::Npm,
+            "react",
+            ["1.2.3", "1.9.0"].into_iter().map(|version| Release {
+                version,
+                published_at: None,
+                withdrawal: None,
+            }),
+            false,
+        )
+        .expect("valid releases");
+        crate::DependencyResolver::new().resolve(
+            &dependency(spec),
+            &info,
+            &Installed::Locked(Version::new(1, 2, 3)),
+            RequirementSyntax::Npm,
+        )
     }
 
     /// The failure this exists to prevent: a row `-u` cannot write rendering
@@ -442,15 +467,15 @@ mod tests {
     fn blocked_row_is_marked_and_writable_row_is_not() {
         let renderer = TableRenderer::new(false);
 
-        let writable = check(VersionSpec::Caret(Version::new(1, 2, 3)), true);
-        let row = renderer.format_row(&writable, 8, 6, 6);
+        let writable = check(VersionSpec::Caret(Version::new(1, 2, 3)));
+        let row = renderer.format_row(&writable.row(View::Report), 8, 6, 6);
         assert!(
             row.ends_with("minor"),
             "an actionable row is unchanged: {row}"
         );
 
-        let blocked = check(VersionSpec::Complex("1.x".to_string()), false);
-        let row = renderer.format_row(&blocked, 8, 6, 6);
+        let blocked = check(VersionSpec::Complex("1.x".to_string()));
+        let row = renderer.format_row(&blocked.row(View::Report), 8, 6, 6);
         assert!(
             row.contains("1.9.0"),
             "the row keeps its target - shown, not dropped: {row}"
@@ -466,18 +491,19 @@ mod tests {
     #[test]
     fn legend_lists_each_reason_once_with_a_count() {
         let renderer = TableRenderer::new(false);
-        let a = check(VersionSpec::Complex("1.x".to_string()), false);
-        let b = check(VersionSpec::Complex("1.2.3 - 2.0.0".to_string()), false);
-        let c = check(VersionSpec::Any, false);
-        let ok = check(VersionSpec::Caret(Version::new(1, 2, 3)), true);
+        let a = check(VersionSpec::Complex("1.x".to_string()));
+        let b = check(VersionSpec::Complex("1.2.3 - 2.0.0".to_string()));
+        let c = check(VersionSpec::Any);
+        let ok = check(VersionSpec::Caret(Version::new(1, 2, 3)));
+        let rows = [&a, &b, &c, &ok].map(|check| check.row(View::Report));
 
-        let legend = renderer.blocker_legend(&[&a, &b, &c, &ok]);
+        let legend = renderer.blocker_legend(&rows.iter().collect::<Vec<_>>());
         assert_eq!(legend.len(), 2, "one line per distinct reason: {legend:?}");
         assert!(legend[0].contains("2 row(s)"), "{legend:?}");
         assert!(legend[1].contains("1 row(s)"), "{legend:?}");
 
         assert!(
-            renderer.blocker_legend(&[&ok]).is_empty(),
+            renderer.blocker_legend(&[&rows[3]]).is_empty(),
             "an ordinary table prints no legend"
         );
     }
@@ -488,11 +514,12 @@ mod tests {
     #[test]
     fn failed_lookup_row_says_it_could_not_be_checked() {
         let renderer = TableRenderer::new(false);
-        let dependency = check(VersionSpec::Caret(Version::new(1, 2, 3)), true).dependency;
-        let installed = Version::new(1, 2, 3);
-        let failed = DependencyCheck::unchecked(&dependency, Installed::Locked(installed));
+        let failed = DependencyCheck::lookup_failed(
+            &dependency(VersionSpec::Caret(Version::new(1, 2, 3))),
+            Installed::Locked(Version::new(1, 2, 3)),
+        );
 
-        let row = renderer.format_row(&failed, 8, 6, 6);
+        let row = renderer.format_row(&failed.row(View::Report), 8, 6, 6);
         assert!(
             row.contains("react"),
             "the dependency is still named: {row}"

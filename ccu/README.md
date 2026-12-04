@@ -51,7 +51,7 @@ $ ccu --json | jq '.checks[] | select(.severity != null) | {name: .dependency.na
 }
 ```
 
-Schema: `{ schema_version, tool, mode, checks[], errors[] }`. `checks[]` holds every declared dependency, including ones that could not be looked up: those carry `check_failed: true` and `latest: null`. `errors[]` carries one entry per failed registry lookup (`package`, `kind`, `message`), where `kind` separates `not_found` from failures like a rate limit.
+Schema: `{ schema_version, tool, mode, checks[], errors[], writes[] }`. `checks[]` holds every dependency that was looked up in a registry, including ones whose lookup failed: those carry `check_failed: true` and `latest: null`. `updatable` is true only when some update policy (`-u`, `-um` or `-uf`) selects an edit for the row's `target`. `writes[]` has one outcome per declaration submitted to the writer, and is empty without `-u`. `errors[]` carries one entry per failed registry lookup (`package`, `kind`, `message`), where `kind` separates `not_found` from failures like a rate limit, and one `registry_unsupported` entry per declaration whose registry cannot be queried at all.
 
 stdout carries only the JSON document; progress bars and warnings go to stderr. A hard failure (bad path, unparseable manifest) exits non-zero with nothing on stdout.
 

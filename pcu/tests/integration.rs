@@ -297,16 +297,12 @@ async fn resolves_stubbed_release_and_writes_requirements() {
     let check =
         DependencyResolver::new().resolve(dependency, &info, &installed, RequirementSyntax::Python);
 
-    assert_eq!(check.reported_latest().unwrap().original, "1.24.1");
-    assert_eq!(check.target.as_ref().unwrap().original, "1.24.1");
+    assert_eq!(check.latest().unwrap().original, "1.24.1");
+    let row = check.row(check_updates_core::View::Apply(UpdateMode::Patch));
+    assert_eq!(row.target().unwrap().original, "1.24.1");
     assert_eq!(fs::read_to_string(&requirements).unwrap(), original);
 
-    let planned = check
-        .dependency
-        .location
-        .as_ref()
-        .zip(check.writable_spec(UpdateMode::Patch));
-    let result = write_requirements(planned).unwrap();
+    let result = write_requirements(row.edit()).unwrap();
     assert!(result.contains_key(&requirements.canonicalize().unwrap()));
     assert_eq!(
         fs::read_to_string(&requirements).unwrap(),
