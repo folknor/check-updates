@@ -89,7 +89,10 @@ Cargo resolves aliases to an index identity before lookup, and the crates.io
 git and sparse indexes have one identity. Shared lookup failures are attributed
 to each affected alias. Known direct, alternate or ambiguous sources that
 cannot be queried are reported as not checked before version comparison and
-write planning.
+write planning. Index settings outside the project's files - `pip.conf`,
+user or system `uv.toml`, `PIP_*` and `UV_*` environment variables - are not
+historical installed-source evidence: the environment pcu runs in does not say which installer,
+or which configuration, produced a project's installed packages.
 
 Project JSON lists unchecked declarations in `errors`. These entries retain
 the historical `kind: "registry_unsupported"` tag and carry a kebab-case
@@ -138,7 +141,19 @@ readable pin for a dependency yields `edge_missing` even when the lock is empty.
 
 The Python CLI selects a lock for each detected manifest using its package
 manager. For `pyproject.toml`, an explicit Poetry, PDM, or uv tool table
-takes precedence over lock discovery. Requirements roots use
+takes precedence over lock discovery. A `pyproject.toml` without a Poetry or
+PDM table, that declares no workspace of its own and does not set
+`tool.uv.managed = false`, is first checked for uv workspace membership the
+way uv does it: the nearest ancestor directory with a `pyproject.toml`
+decides, and if it declares a `[tool.uv.workspace]` whose `members` include
+the directory and whose `exclude` does not, that root's `uv.lock` governs the
+member, and its own or a descendant lock does not. If discovery cannot read
+the configuration it needs, installed resolution is unknown. The lock entry
+must sit at the member's path and, when the member declares `[project].name`,
+carry that name. A multi-clause specifier set is checked against a pin clause
+by clause when every clause uses a PEP 440 comparison operator other than
+arbitrary equality (`===`); any other set leaves the pin unsupported.
+Requirements roots use
 `requirements.lock`, and Conda environment manifests use `conda-lock.yml`
 or `conda-lock.yaml`. Requirements reached through includes inherit their
 root's lock and sync advice. If a standalone `pylock.toml` is present and

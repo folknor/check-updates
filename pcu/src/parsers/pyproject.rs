@@ -104,6 +104,11 @@ impl Manifest<'_> {
         }
     }
 
+    /// The parser's input is this file. User or system `uv.toml` and `UV_*`
+    /// variables in pcu's own environment are deliberately not read: they do
+    /// not say which configuration resolved the project, and seeding the
+    /// source from them would also skip a lock that records the registry each
+    /// pin came from.
     fn index_source(&self, name: &str, section: &str) -> Source {
         if let Some((_, value)) = self.uv_sources.and_then(|sources| {
             sources

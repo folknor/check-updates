@@ -86,7 +86,9 @@ impl RequirementsParser {
 
     /// Read index options with their requirements and constraints includes.
     /// Process-wide pip configuration and flags from a previous install are
-    /// outside the source evidence supplied by this file tree.
+    /// outside the source evidence supplied by this file tree. `pip.conf` and
+    /// `PIP_*` variables in pcu's own environment are not read: a requirements
+    /// file may be installed by pip or by uv, each with its own settings.
     pub fn parse_with_includes(&self, path: &Path) -> Result<ParsedRequirements> {
         // Project discovery supplies top-level requirements files. Use the
         // directory of the supplied path, even when the file is a symlink.

@@ -59,11 +59,14 @@ impl LockedVersions {
         }
         match self.path.file_name().and_then(|name| name.to_str()) {
             Some("uv.lock") => {
-                // The detector supplies the governing lock. Searching upward
-                // here could pick a lock from an unrelated enclosing project.
-                let parent = dependency.source_file.parent().unwrap_or(Path::new(""));
-                let root = self.path.parent().unwrap_or(Path::new(""));
-                let relative = parent.strip_prefix(root).map_err(|_| missing_consumer())?;
+                // The detector supplies the governing lock, which for a uv
+                // workspace member sits in an ancestor directory. Compare
+                // canonical paths, since either side may be relative.
+                let canonical =
+                    |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let parent = canonical(dependency.source_file.parent().unwrap_or(Path::new(".")));
+                let root = canonical(self.path.parent().unwrap_or(Path::new(".")));
+                let relative = parent.strip_prefix(&root).map_err(|_| missing_consumer())?;
                 let mut members = self.uv.iter().filter(|package| {
                     package.member_path().is_some_and(|path| {
                         Path::new(path) == relative
@@ -74,6 +77,7 @@ impl LockedVersions {
                 if members.next().is_some() {
                     return Err(ambiguous_pin());
                 }
+                check_importer_name(&dependency.source_file, &member.name)?;
 
                 let edges = match section {
                     Some("project.dependencies") => member.dependencies.as_ref(),
@@ -123,6 +127,38 @@ impl LockedVersions {
     }
 }
 
+/// A uv lock entry at the importer's path belongs to it only if the names
+/// agree: a project replaced at the same path inherits a stale entry whose
+/// pins may still happen to satisfy the new ranges. A manifest without
+/// `[project].name` (a virtual workspace root) is matched by path alone.
+fn check_importer_name(manifest: &Path, locked_name: &str) -> Result<(), UnknownReason> {
+    let unclear = |error: String| {
+        UnknownReason::UnclearOwnership(format!(
+            "could not read {} to confirm its uv lock entry: {error}",
+            manifest.display()
+        ))
+    };
+    let content = fs::read_to_string(manifest).map_err(|error| unclear(error.to_string()))?;
+    let document =
+        toml::from_str::<toml::Table>(&content).map_err(|error| unclear(error.to_string()))?;
+    let name = document
+        .get("project")
+        .and_then(|project| project.get("name"));
+    match name {
+        None => Ok(()),
+        Some(name) => {
+            let name = name
+                .as_str()
+                .ok_or_else(|| unclear("project.name is not a string".to_string()))?;
+            if pep508::normalize_name(name) == pep508::normalize_name(locked_name) {
+                Ok(())
+            } else {
+                Err(missing_consumer())
+            }
+        }
+    }
+}
+
 fn missing_edge() -> UnknownReason {
     UnknownReason::EdgeMissing(
         "no readable pin in the selected lock file; regenerate the lock file".to_string(),
@@ -146,19 +182,108 @@ fn unreadable_entry() -> UnknownReason {
 }
 
 fn check_constraint(spec: &VersionSpec, version: &Version) -> Result<(), UnknownReason> {
-    // The shared version model does not evaluate arbitrary PEP 440 specifiers.
-    // A fork or stale lock must not be resolved using a guessed range.
-    if matches!(spec, VersionSpec::Complex(_)) {
-        return Err(UnknownReason::UnsupportedResolution(
-            "cannot evaluate this version constraint against the selected lock".to_string(),
-        ));
-    }
-    if !spec.satisfies_with_syntax(version, RequirementSyntax::Python) {
+    let satisfied = match spec {
+        // The shared version model keeps a multi-clause specifier set as raw
+        // text. Evaluate it here only when every clause is plain PEP 440; a
+        // fork or stale lock must not be resolved using a guessed range.
+        VersionSpec::Complex(raw) => specifier_set_contains(raw, version).ok_or_else(|| {
+            UnknownReason::UnsupportedResolution(
+                "cannot evaluate this version constraint against the selected lock".to_string(),
+            )
+        })?,
+        _ => spec.satisfies_with_syntax(version, RequirementSyntax::Python),
+    };
+    if !satisfied {
         return Err(UnknownReason::Stale(
             "no pin satisfies the version constraint; regenerate the lock file".to_string(),
         ));
     }
     Ok(())
+}
+
+/// Decide whether a lock pin satisfies a comma-joined PEP 440 specifier set.
+///
+/// Every clause must use a PEP 440 operator with a well-formed operand, so
+/// Poetry's caret, tilde, `||` and space-separated forms fall out as `None`.
+/// Arbitrary equality (`===`) compares strings rather than versions and is not
+/// evaluated. Single clauses reuse the shared Python matcher, except prefix
+/// matches (`==X.*`, `!=X.*`), which compare the epoch and the zero-padded
+/// release here because the shared wildcard matcher ignores the epoch.
+fn specifier_set_contains(raw: &str, version: &Version) -> Option<bool> {
+    // PEP 508 allows one trailing comma after the last clause.
+    let raw = raw.trim();
+    let raw = raw.strip_suffix(',').unwrap_or(raw);
+    let mut all = true;
+    for clause in raw.split(',') {
+        all &= clause_contains(clause.trim(), version)?;
+    }
+    Some(all)
+}
+
+/// Strip PEP 440's optional `v` prefix and reject operands the shared parser
+/// would accept but PEP 440 does not: a local label on an ordered comparison,
+/// or a local label that is empty or holds other than ASCII alphanumerics and
+/// separators.
+fn pep440_operand<'a>(operator: &str, operand: &'a str) -> Option<&'a str> {
+    let operand = operand
+        .strip_prefix(['v', 'V'])
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(operand);
+    if let Some((_, local)) = operand.split_once('+') {
+        let valid_label = !local.is_empty()
+            && local
+                .split(['.', '-', '_'])
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()));
+        if !matches!(operator, "==" | "!=") || !valid_label || operand.ends_with(".*") {
+            return None;
+        }
+    }
+    Some(operand)
+}
+
+fn clause_contains(clause: &str, version: &Version) -> Option<bool> {
+    if clause.starts_with("===") {
+        return None;
+    }
+    let (operator, operand) = ["~=", "==", "!=", "<=", ">=", "<", ">"]
+        .into_iter()
+        .find_map(|operator| {
+            clause
+                .strip_prefix(operator)
+                .map(|operand| (operator, operand.trim()))
+        })?;
+    if operand.is_empty() || operand.contains(char::is_whitespace) {
+        return None;
+    }
+    let operand = pep440_operand(operator, operand)?;
+    if let Some(prefix) = operand.strip_suffix(".*") {
+        if !matches!(operator, "==" | "!=") {
+            return None;
+        }
+        let prefix = Version::from_str(prefix).ok()?;
+        if prefix.pre_release.is_some()
+            || prefix.post.is_some()
+            || prefix.dev.is_some()
+            || prefix.local.is_some()
+        {
+            return None;
+        }
+        let matches = version.epoch == prefix.epoch
+            && prefix.release.iter().enumerate().all(|(index, segment)| {
+                version.release.get(index).copied().unwrap_or(0) == *segment
+            });
+        return Some(matches == (operator == "=="));
+    }
+    if operand.contains('*') {
+        return None;
+    }
+    let spec = VersionSpec::parse(&format!("{operator}{operand}")).ok()?;
+    match &spec {
+        VersionSpec::Complex(_) => None,
+        // PEP 440 requires at least two release segments for `~=`.
+        VersionSpec::Compatible(base) if base.release.len() < 2 => None,
+        _ => Some(spec.satisfies_with_syntax(version, RequirementSyntax::Python)),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -720,7 +845,12 @@ mod tests {
         path
     }
 
+    /// A declaration in `path`, creating a nameless manifest there if absent.
     fn dependency(path: PathBuf, section: &str, spec: &str) -> Dependency {
+        if !path.exists() {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+        }
         Dependency {
             name: "numpy".to_string(),
             version_spec: VersionSpec::parse(spec).unwrap(),
@@ -825,6 +955,116 @@ source = { registry = "https://pypi.org/simple" }
         assert!(matches!(
             locked.lookup_dependency(&dep),
             Err(UnknownReason::Ambiguous(_))
+        ));
+    }
+
+    #[test]
+    fn pep440_specifier_sets_are_evaluated_clause_by_clause() {
+        let version = |text: &str| Version::from_str(text).unwrap();
+        for (raw, pin, expected) in [
+            (">=1.20,<2,!=1.24", "1.26.4", Some(true)),
+            (">=1.20,<2,!=1.24", "1.24", Some(false)),
+            (">=1.20,<2,!=1.24.*", "1.24.3", Some(false)),
+            ("==1.2.*,>=1.2", "1.2.3", Some(true)),
+            // Prefix matching compares the epoch.
+            ("==1.2.*,>=1.2", "1!1.2.3", Some(false)),
+            ("~=1.4.2,!=1.4.5", "1.4.6", Some(true)),
+            ("~=1.4.2,!=1.4.5", "1.5.0", Some(false)),
+            // Not PEP 440, or not evaluated.
+            ("~=1,<3", "1.5", None),
+            ("^1.2,<1.5", "1.3", None),
+            (">=1.2 <2,!=1.3", "1.4", None),
+            ("===1.0,>=1", "1.0", None),
+            (">=1.*,<2", "1.5", None),
+            // PEP 508 permits one trailing comma, and PEP 440 a `v` prefix.
+            (">=1,", "1.5", Some(true)),
+            (">=v1,<2,!=1.5", "1.6", Some(true)),
+            (">=1,,<2", "1.5", None),
+            // Local labels only on equality, and only well-formed.
+            ("==1.2+cpu,>=1", "1.2+cpu", Some(true)),
+            (">=1+cpu,<2,!=1.5", "1.6", None),
+            ("==1.2+,>=1", "1.2", None),
+        ] {
+            assert_eq!(
+                specifier_set_contains(raw, &version(pin)),
+                expected,
+                "{raw} against {pin}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_multi_clause_range_checks_the_importers_edge() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = write_lock(
+            dir.path(),
+            "uv.lock",
+            r#"
+[[package]]
+name = "root"
+source = { virtual = "." }
+dependencies = [{ name = "numpy", version = "1.26.4" }]
+
+[[package]]
+name = "numpy"
+version = "1.26.4"
+source = { registry = "https://pypi.org/simple" }
+"#,
+        );
+        let locked = LockfileParser::new().read(&path).unwrap();
+        let manifest = dir.path().join("pyproject.toml");
+        let dep = dependency(
+            manifest.clone(),
+            "project.dependencies",
+            ">=1.20,<2,!=1.24.0",
+        );
+        assert!(matches!(dep.version_spec, VersionSpec::Complex(_)));
+        assert_eq!(
+            locked.lookup_dependency(&dep).unwrap().to_string(),
+            "1.26.4"
+        );
+        let dep = dependency(manifest, "project.dependencies", ">=1.20,<2,!=1.26.*");
+        assert!(matches!(
+            locked.lookup_dependency(&dep),
+            Err(UnknownReason::Stale(_))
+        ));
+    }
+
+    #[test]
+    fn a_uv_entry_under_another_project_name_is_not_the_importer() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = write_lock(
+            dir.path(),
+            "uv.lock",
+            r#"
+[[package]]
+name = "old-member"
+source = { editable = "packages/member" }
+dependencies = [{ name = "numpy", version = "2.1.0" }]
+
+[[package]]
+name = "numpy"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+"#,
+        );
+        let manifest = dir.path().join("packages/member/pyproject.toml");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, "[project]\nname = \"new-member\"\n").unwrap();
+        let locked = LockfileParser::new().read(&path).unwrap();
+        let dep = dependency(manifest.clone(), "project.dependencies", ">=1");
+        assert!(matches!(
+            locked.lookup_dependency(&dep),
+            Err(UnknownReason::ConsumerMissing(_))
+        ));
+
+        fs::write(&manifest, "[project]\nname = \"Old_Member\"\n").unwrap();
+        assert_eq!(locked.lookup_dependency(&dep).unwrap().to_string(), "2.1.0");
+
+        fs::write(&manifest, "[project\n").unwrap();
+        assert!(matches!(
+            locked.lookup_dependency(&dep),
+            Err(UnknownReason::UnclearOwnership(_))
         ));
     }
 

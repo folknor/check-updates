@@ -197,6 +197,7 @@ dependencies = [
  "indicatif",
  "reqwest",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]
@@ -1080,6 +1081,7 @@ dependencies = [
  "clap",
  "colored",
  "dirs",
+ "glob",
  "predicates",
  "reqwest",
  "serde",

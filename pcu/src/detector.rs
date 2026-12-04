@@ -148,7 +148,19 @@ impl ProjectDetector {
             Err(error) => Err(error.into()),
         };
         match pyproject.with_context(|| format!("could not read {}", pyproject_path.display())) {
-            Ok(Some((pm, lock))) => detected_files.push(self.manifest(pyproject_path, pm, lock)),
+            Ok(Some((pm, governing))) => detected_files.push(match governing {
+                Governing::Lock(lock) => self.manifest(pyproject_path, pm, lock),
+                Governing::WorkspaceMember { root } => DetectedFile {
+                    baseline: workspace_member_baseline(&self.project_path, &root),
+                    path: pyproject_path,
+                    package_manager: pm,
+                },
+                Governing::Unknown(reason) => DetectedFile {
+                    path: pyproject_path,
+                    package_manager: pm,
+                    baseline: ManifestBaseline::Unknown(reason),
+                },
+            }),
             Ok(None) => {}
             Err(error) => unreadable_pyproject = Some(error),
         }
@@ -299,7 +311,17 @@ pub fn classify_pyproject(pyproject_path: &Path) -> anyhow::Result<PackageManage
     pyproject_context(pyproject_path).map(|(manager, _)| manager)
 }
 
-fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, Option<PathBuf>)> {
+/// What governs a pyproject's installed versions.
+enum Governing {
+    /// The manifest's own lock, if one was found.
+    Lock(Option<PathBuf>),
+    /// A member of the uv workspace rooted at `root`, whose lock is the root's.
+    WorkspaceMember { root: PathBuf },
+    /// Workspace discovery could not be completed.
+    Unknown(UnknownReason),
+}
+
+fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, Governing)> {
     let contents = fs::read_to_string(pyproject_path)?;
     let dir = pyproject_path.parent().unwrap_or(Path::new("."));
 
@@ -310,6 +332,23 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, O
     let tool_table = toml::from_str::<toml::Table>(&contents)
         .ok()
         .and_then(|doc| doc.get("tool").and_then(toml::Value::as_table).cloned());
+    let has_tool = |tool: &str| {
+        tool_table
+            .as_ref()
+            .is_some_and(|table| table.contains_key(tool))
+    };
+
+    // Workspace membership is explicit uv configuration in an ancestor, so it
+    // is decided before incidental lock discovery. uv itself ignores a lock
+    // inside a member. Explicit Poetry and PDM tables still take precedence.
+    if !has_tool("poetry") && !has_tool("pdm") {
+        let uv = tool_table.as_ref().and_then(|table| table.get("uv"));
+        match uv_workspace_root(dir, uv) {
+            Ok(Some(root)) => return Ok((PackageManager::Uv, Governing::WorkspaceMember { root })),
+            Ok(None) => {}
+            Err(reason) => return Ok((PackageManager::Uv, Governing::Unknown(reason))),
+        }
+    }
 
     let managers = [
         ("poetry", PackageManager::Poetry),
@@ -318,18 +357,15 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, O
     ];
 
     for (tool, manager) in &managers {
-        if tool_table
-            .as_ref()
-            .is_some_and(|table| table.contains_key(*tool))
-        {
+        if has_tool(tool) {
             let lock = ProjectDetector::locate_lock(dir, manager.lock_names());
-            return Ok((manager.clone(), lock));
+            return Ok((manager.clone(), Governing::Lock(lock)));
         }
     }
 
     for (_, manager) in &managers {
         if let Some(lock) = ProjectDetector::lock_at(dir, manager.lock_names()) {
-            return Ok((manager.clone(), Some(lock)));
+            return Ok((manager.clone(), Governing::Lock(Some(lock))));
         }
     }
 
@@ -343,50 +379,186 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, O
             .into_iter()
             .find(|(_, manager)| manager.lock_names().iter().any(|name| lock.ends_with(name)))
     {
-        return Ok((manager, Some(lock)));
+        return Ok((manager, Governing::Lock(Some(lock))));
     }
 
     // Keep the uv sync suggestion for an unmarked pyproject without a manager lock.
-    Ok((PackageManager::Uv, None))
+    Ok((PackageManager::Uv, Governing::Lock(None)))
 }
+
+/// Find the root of the uv workspace that `dir` is a member of, the way uv
+/// does: the first ancestor directory holding a `pyproject.toml` decides. If
+/// that manifest declares `[tool.uv.workspace]` whose `members` include `dir`
+/// and whose `exclude` does not, it is the root; any other manifest ends the
+/// search with no workspace. A manifest that declares its own workspace or
+/// opts out with `tool.uv.managed = false` has no enclosing workspace.
+fn uv_workspace_root(
+    dir: &Path,
+    uv: Option<&toml::Value>,
+) -> Result<Option<PathBuf>, UnknownReason> {
+    if uv.is_some_and(|uv| {
+        uv.get("workspace").is_some()
+            || uv.get("managed").and_then(toml::Value::as_bool) == Some(false)
+    }) {
+        return Ok(None);
+    }
+    let unclear = |path: &Path, error: String| {
+        UnknownReason::UnclearOwnership(format!(
+            "could not read {} to check for an enclosing uv workspace: {error}",
+            path.display()
+        ))
+    };
+    // Canonical, so a relative project path such as `.` still has ancestors.
+    let member = dir
+        .canonicalize()
+        .map_err(|error| unclear(dir, error.to_string()))?;
+    for ancestor in member.ancestors().skip(1) {
+        let manifest = ancestor.join("pyproject.toml");
+        match fs::metadata(&manifest) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unclear(&manifest, error.to_string())),
+        }
+        let content =
+            fs::read_to_string(&manifest).map_err(|error| unclear(&manifest, error.to_string()))?;
+        let document = toml::from_str::<toml::Table>(&content)
+            .map_err(|error| unclear(&manifest, error.to_string()))?;
+        let Some(workspace) = document
+            .get("tool")
+            .and_then(|tool| tool.get("uv"))
+            .and_then(|uv| uv.get("workspace"))
+        else {
+            return Ok(None);
+        };
+        // uv joins each glob onto the workspace root and normalizes the
+        // result lexically, so `./packages/*` and absolute globs both work.
+        // Only the glob is pattern syntax; the root directory is data.
+        let patterns = |key: &str| -> Result<Vec<glob::Pattern>, UnknownReason> {
+            let Some(value) = workspace.get(key) else {
+                return Ok(Vec::new());
+            };
+            let invalid =
+                |detail: String| unclear(&manifest, format!("tool.uv.workspace.{key} {detail}"));
+            value
+                .as_array()
+                .ok_or_else(|| invalid("is not an array".to_string()))?
+                .iter()
+                .map(|entry| {
+                    let pattern = entry
+                        .as_str()
+                        .ok_or_else(|| invalid(format!("has a non-string entry {entry}")))?;
+                    let absolute = normalize_lexically(&ancestor.join(pattern));
+                    let root = normalize_lexically(ancestor);
+                    let text = match absolute.strip_prefix(&root) {
+                        Ok(rest) => format!(
+                            "{}/{}",
+                            glob::Pattern::escape(&root.to_string_lossy()),
+                            rest.to_string_lossy()
+                        ),
+                        Err(_) => absolute.to_string_lossy().into_owned(),
+                    };
+                    glob::Pattern::new(&text)
+                        .map_err(|error| invalid(format!("has an invalid glob {pattern}: {error}")))
+                })
+                .collect()
+        };
+        // uv matches members with literal separators, and exclusions with
+        // the default options.
+        let literal = glob::MatchOptions {
+            require_literal_separator: true,
+            ..glob::MatchOptions::new()
+        };
+        let included = patterns("members")?
+            .iter()
+            .any(|pattern| pattern.matches_path_with(&member, literal));
+        let excluded = patterns("exclude")?
+            .iter()
+            .any(|pattern| pattern.matches_path(&member));
+        return Ok((included && !excluded).then(|| ancestor.to_path_buf()));
+    }
+    Ok(None)
+}
+
+/// Remove `.` components and resolve `..` against the preceding component
+/// without touching the filesystem.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// A workspace member uses the root's lock. Without one, its declared floors
+/// stand unless uv settings redirect resolution: the member's own sources, or
+/// the root's sources, overrides and constraints. uv reads overrides and
+/// constraints only from the root, and reads no `uv.toml` inside a member.
+fn workspace_member_baseline(member: &Path, root: &Path) -> ManifestBaseline {
+    // Only an absent lock means unlocked. A lock that exists but cannot be
+    // read stays governing, so the reader reports it as unreadable.
+    let lock = root.join("uv.lock");
+    match fs::symlink_metadata(&lock) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return ManifestBaseline::Locked(lock),
+    }
+    ManifestBaseline::Unlocked(
+        uv_redirection(&member.join("pyproject.toml"), &["sources"])
+            .and_then(|()| uv_redirection(&root.join("pyproject.toml"), &REDIRECTING_UV_KEYS)),
+    )
+}
+
+const REDIRECTING_UV_KEYS: [&str; 3] = [
+    "sources",
+    "override-dependencies",
+    "constraint-dependencies",
+];
 
 /// Inspect project-local uv settings that can change the resolution of a
 /// plain requirement. The dependency parser only extracts declarations.
 pub fn check_unlocked_redirection(project: &Path) -> Result<(), UnknownReason> {
     for filename in ["pyproject.toml", "uv.toml"] {
-        let path = project.join(filename);
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(UnknownReason::UnclearOwnership(format!(
-                    "could not read {} to check for resolution settings: {error}",
-                    path.display()
-                )));
-            }
-        };
-        let config = toml::from_str::<toml::Value>(&content).map_err(|error| {
-            UnknownReason::UnclearOwnership(format!(
-                "could not parse {} to check for resolution settings: {error}",
+        uv_redirection(&project.join(filename), &REDIRECTING_UV_KEYS)?;
+    }
+    Ok(())
+}
+
+/// Report the first of `keys` set in the uv settings of `path`, which is
+/// either a `pyproject.toml` (read under `tool.uv`) or a `uv.toml`.
+fn uv_redirection(path: &Path, keys: &[&str]) -> Result<(), UnknownReason> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(UnknownReason::UnclearOwnership(format!(
+                "could not read {} to check for resolution settings: {error}",
                 path.display()
-            ))
-        })?;
-        let uv = if filename == "pyproject.toml" {
-            config.get("tool").and_then(|tool| tool.get("uv"))
-        } else {
-            Some(&config)
-        };
-        for key in [
-            "sources",
-            "override-dependencies",
-            "constraint-dependencies",
-        ] {
-            if uv.and_then(|uv| uv.get(key)).is_some() {
-                return Err(UnknownReason::Redirected(format!(
-                    "{} sets {key}, which may change unlocked dependency resolution",
-                    path.display()
-                )));
-            }
+            )));
+        }
+    };
+    let config = toml::from_str::<toml::Value>(&content).map_err(|error| {
+        UnknownReason::UnclearOwnership(format!(
+            "could not parse {} to check for resolution settings: {error}",
+            path.display()
+        ))
+    })?;
+    let uv = if path.ends_with("pyproject.toml") {
+        config.get("tool").and_then(|tool| tool.get("uv"))
+    } else {
+        Some(&config)
+    };
+    for key in keys {
+        if uv.and_then(|uv| uv.get(*key)).is_some() {
+            return Err(UnknownReason::Redirected(format!(
+                "{} sets {key}, which may change unlocked dependency resolution",
+                path.display()
+            )));
         }
     }
     Ok(())
@@ -757,5 +929,217 @@ mod tests {
             classify_pyproject(&pyproject_path).unwrap(),
             PackageManager::Uv
         );
+    }
+
+    /// A uv workspace root with `members` globs, and a member directory.
+    fn workspace(root_extra: &str, member: &str) -> (TempDir, PathBuf) {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("pyproject.toml"),
+            format!("[tool.uv.workspace]\nmembers = [\"packages/*\"]\n{root_extra}"),
+        )
+        .unwrap();
+        let member_dir = temp_dir.path().join(member);
+        fs::create_dir_all(&member_dir).unwrap();
+        fs::write(
+            member_dir.join("pyproject.toml"),
+            "[project]\nname = \"member\"\ndependencies = [\"requests>=2\"]\n",
+        )
+        .unwrap();
+        (temp_dir, member_dir)
+    }
+
+    fn baseline(dir: &Path) -> ManifestBaseline {
+        let files = ProjectDetector::new(dir.to_path_buf()).detect().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].package_manager, PackageManager::Uv);
+        files[0].baseline.clone()
+    }
+
+    #[test]
+    fn a_workspace_member_uses_the_root_lock_over_its_own() {
+        let (temp_dir, member) = workspace("", "packages/member");
+        fs::write(temp_dir.path().join("uv.lock"), "").unwrap();
+        fs::write(member.join("poetry.lock"), "").unwrap();
+        let ManifestBaseline::Locked(lock) = baseline(&member) else {
+            panic!("expected the workspace lock");
+        };
+        assert_eq!(
+            lock,
+            temp_dir.path().canonicalize().unwrap().join("uv.lock")
+        );
+    }
+
+    #[test]
+    fn a_relative_member_path_still_finds_its_workspace() {
+        let (temp_dir, member) = workspace("", "packages/member");
+        fs::write(temp_dir.path().join("uv.lock"), "").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let relative = pathdiff(&member, &cwd);
+        let ManifestBaseline::Locked(lock) = baseline(&relative) else {
+            panic!("expected the workspace lock");
+        };
+        assert_eq!(
+            lock,
+            temp_dir.path().canonicalize().unwrap().join("uv.lock")
+        );
+    }
+
+    #[test]
+    fn member_globs_are_normalized_and_validated() {
+        for members in ["./packages/*", "packages/../packages/*"] {
+            let temp_dir = TempDir::new().unwrap();
+            fs::write(
+                temp_dir.path().join("pyproject.toml"),
+                format!("[tool.uv.workspace]\nmembers = [\"{members}\"]\n"),
+            )
+            .unwrap();
+            fs::write(temp_dir.path().join("uv.lock"), "").unwrap();
+            let member = temp_dir.path().join("packages/member");
+            fs::create_dir_all(&member).unwrap();
+            fs::write(member.join("pyproject.toml"), "[project]\nname = \"m\"\n").unwrap();
+            assert!(
+                matches!(baseline(&member), ManifestBaseline::Locked(_)),
+                "{members}"
+            );
+        }
+
+        let (temp_dir, member) = workspace("", "packages/member");
+        fs::write(
+            temp_dir.path().join("pyproject.toml"),
+            "[tool.uv.workspace]\nmembers = \"packages/*\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            baseline(&member),
+            ManifestBaseline::Unknown(UnknownReason::UnclearOwnership(_))
+        ));
+    }
+
+    /// `to` expressed relative to `from`, through `..` components.
+    fn pathdiff(to: &Path, from: &Path) -> PathBuf {
+        let to = to.canonicalize().unwrap();
+        let from = from.canonicalize().unwrap();
+        let common = to
+            .components()
+            .zip(from.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut path = PathBuf::new();
+        for _ in from.components().skip(common) {
+            path.push("..");
+        }
+        for component in to.components().skip(common) {
+            path.push(component);
+        }
+        path
+    }
+
+    #[test]
+    fn excluded_and_unmatched_directories_are_not_members() {
+        let (temp_dir, excluded) = workspace("exclude = [\"packages/skip\"]\n", "packages/skip");
+        fs::write(temp_dir.path().join("uv.lock"), "").unwrap();
+        assert!(matches!(baseline(&excluded), ManifestBaseline::Unlocked(_)));
+
+        // Members match with literal separators: `packages/*` is one level.
+        let nested = temp_dir.path().join("packages/a/b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("pyproject.toml"), "[project]\nname = \"b\"\n").unwrap();
+        assert!(matches!(baseline(&nested), ManifestBaseline::Unlocked(_)));
+    }
+
+    #[test]
+    fn the_nearest_ancestor_manifest_ends_the_search() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("pyproject.toml"),
+            "[tool.uv.workspace]\nmembers = [\"inner/*\"]\n",
+        )
+        .unwrap();
+        fs::write(temp_dir.path().join("uv.lock"), "").unwrap();
+        let inner = temp_dir.path().join("inner");
+        fs::create_dir_all(inner.join("demo")).unwrap();
+        fs::write(
+            inner.join("pyproject.toml"),
+            "[project]\nname = \"inner\"\n",
+        )
+        .unwrap();
+        fs::write(
+            inner.join("demo/pyproject.toml"),
+            "[project]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            baseline(&inner.join("demo")),
+            ManifestBaseline::Unlocked(_)
+        ));
+
+        // A manifest with neither a project nor a workspace still ends it.
+        fs::write(inner.join("pyproject.toml"), "[tool.ruff]\n").unwrap();
+        assert!(matches!(
+            baseline(&inner.join("demo")),
+            ManifestBaseline::Unlocked(_)
+        ));
+
+        fs::write(inner.join("pyproject.toml"), "[project\n").unwrap();
+        assert!(matches!(
+            baseline(&inner.join("demo")),
+            ManifestBaseline::Unknown(UnknownReason::UnclearOwnership(_))
+        ));
+    }
+
+    #[test]
+    fn members_that_opt_out_keep_their_own_resolution() {
+        let (temp_dir, member) = workspace("", "packages/member");
+        fs::write(temp_dir.path().join("uv.lock"), "").unwrap();
+        fs::write(
+            member.join("pyproject.toml"),
+            "[project]\nname = \"member\"\n[tool.uv]\nmanaged = false\n",
+        )
+        .unwrap();
+        assert!(matches!(baseline(&member), ManifestBaseline::Unlocked(_)));
+
+        fs::write(
+            member.join("pyproject.toml"),
+            "[tool.poetry.dependencies]\nrequests = \"^2\"\n",
+        )
+        .unwrap();
+        let files = ProjectDetector::new(member.clone()).detect().unwrap();
+        assert_eq!(files[0].package_manager, PackageManager::Poetry);
+    }
+
+    #[test]
+    fn unlocked_members_read_redirection_at_its_scope() {
+        // Overrides are read only from the root, so a member's own are inert.
+        let (_temp_dir, member) = workspace("", "packages/member");
+        fs::write(
+            member.join("pyproject.toml"),
+            "[project]\nname = \"member\"\n[tool.uv]\noverride-dependencies = [\"x==1\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            baseline(&member),
+            ManifestBaseline::Unlocked(Ok(()))
+        ));
+
+        let (_temp_dir, member) = workspace(
+            "[tool.uv]\noverride-dependencies = [\"requests==2.0\"]\n",
+            "packages/member",
+        );
+        assert!(matches!(
+            baseline(&member),
+            ManifestBaseline::Unlocked(Err(UnknownReason::Redirected(_)))
+        ));
+
+        let (_temp_dir, member) = workspace("", "packages/member");
+        fs::write(
+            member.join("pyproject.toml"),
+            "[project]\nname = \"member\"\n[tool.uv.sources]\nrequests = { path = \"../r\" }\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            baseline(&member),
+            ManifestBaseline::Unlocked(Err(UnknownReason::Redirected(_)))
+        ));
     }
 }
