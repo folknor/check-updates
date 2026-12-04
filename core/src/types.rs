@@ -33,40 +33,47 @@ impl Source {
             _ => None,
         }
     }
-}
 
-fn serialize_registry<S: serde::Serializer>(
-    source: &Source,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    source.registry_label().serialize(serializer)
+    /// The requirement syntax of declarations resolved against this source.
+    ///
+    /// `None` for the variants pcu and ncu share (`Direct`, `AlternateRegistry`,
+    /// `AmbiguousRegistry`): they name provenance, not an ecosystem, and no
+    /// tool builds a check row for them.
+    pub fn syntax(&self) -> Option<RequirementSyntax> {
+        match self {
+            Self::CratesIo
+            | Self::CargoRegistry(_)
+            | Self::CargoRegistryIndex
+            | Self::InvalidCargoRegistry => Some(RequirementSyntax::Cargo),
+            Self::Npm => Some(RequirementSyntax::Npm),
+            Self::PyPi | Self::Conda => Some(RequirementSyntax::Python),
+            Self::Direct | Self::AlternateRegistry | Self::AmbiguousRegistry => None,
+        }
+    }
 }
 
 /// A dependency as parsed from a file (generic across ecosystems)
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Dependency {
     /// Upstream package name on the registry (crates.io / PyPI / npm).
     /// For renamed/aliased deps this is the real package, not the local key.
     pub name: String,
-    /// Version specification as parsed
-    #[serde(rename = "spec")]
+    /// Version specification as parsed. Reported as `spec`, rendered in the
+    /// source's requirement syntax.
     pub version_spec: VersionSpec,
     /// Source file this dependency was found in
     pub source_file: PathBuf,
     /// One-based display line, when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub line_number: Option<usize>,
-    /// Parser-proven source interval for write-back.
-    #[serde(skip_serializing)]
+    /// Parser-proven source interval for write-back. Not reported.
     pub location: Option<RequirementLocation>,
     /// Original declaration text. Requirements parsers can retain the joined
     /// logical line so options on continuations are available during resolution.
-    #[serde(skip_serializing)]
+    /// Its meaning is parser-private, so it is not reported.
     pub original_line: String,
     /// Local table key when it differs from `name` - i.e. a Cargo.toml
     /// `local_alias = { package = "real-name", ... }` rename. `None` when
     /// the manifest key already matches the upstream name.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_key: Option<String>,
     /// Manifest section this dependency was declared in, verbatim as it appears
     /// in the source file: `"dependencies"` / `"devDependencies"` /
@@ -74,19 +81,46 @@ pub struct Dependency {
     /// `"dependencies"` / `"dev-dependencies"` / `"build-dependencies"` (with a
     /// `target.<cfg>.` prefix where applicable) for Cargo.toml, and the
     /// requirements file or PEP 621 table for Python.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
-    /// The source the declaration selects.
-    #[serde(
-        rename = "registry",
-        serialize_with = "serialize_registry",
-        skip_serializing_if = "has_no_registry_label"
-    )]
+    /// The source the declaration selects. Reported as `registry`, only when
+    /// it names one.
     pub source: Source,
 }
 
-fn has_no_registry_label(source: &Source) -> bool {
-    source.registry_label().is_none()
+/// Hand-written because `spec` is rendered in the syntax of `source`, a
+/// sibling field a derive's `serialize_with` cannot see.
+impl Serialize for Dependency {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let registry = self.source.registry_label();
+        let optional = usize::from(self.line_number.is_some())
+            + usize::from(self.manifest_key.is_some())
+            + usize::from(self.section.is_some())
+            + usize::from(registry.is_some());
+        let spec = match self.source.syntax() {
+            Some(syntax) => self.version_spec.render(syntax),
+            None => self.version_spec.to_string(),
+        };
+
+        let mut state = serializer.serialize_struct("Dependency", 3 + optional)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("spec", &spec)?;
+        state.serialize_field("source_file", &self.source_file)?;
+        if let Some(line_number) = self.line_number {
+            state.serialize_field("line_number", &line_number)?;
+        }
+        if let Some(manifest_key) = &self.manifest_key {
+            state.serialize_field("manifest_key", manifest_key)?;
+        }
+        if let Some(section) = &self.section {
+            state.serialize_field("section", section)?;
+        }
+        if let Some(registry) = registry {
+            state.serialize_field("registry", registry)?;
+        }
+        state.end()
+    }
 }
 
 impl Dependency {
@@ -323,9 +357,9 @@ impl Serialize for DependencyCheck {
         state.serialize_field("in_range", &self.in_range)?;
         state.serialize_field("latest", &self.reported_latest())?;
         state.serialize_field("target", &self.target)?;
-        state.serialize_field("target_spec", &self.target_spec)?;
+        state.serialize_field("target_spec", &self.replacement(self.target_spec.as_ref()))?;
         state.serialize_field("severity", &self.severity)?;
-        state.serialize_field("force_spec", &self.force_spec)?;
+        state.serialize_field("force_spec", &self.replacement(self.force_spec.as_ref()))?;
         state.serialize_field("updatable", &blocker.is_none())?;
         state.serialize_field("check_failed", &self.check_failed)?;
         if let Some(blocker) = blocker {
@@ -364,6 +398,20 @@ impl DependencyCheck {
             target_released_at: None,
             latest_released_at: None,
             check_failed: true,
+        }
+    }
+
+    /// The replacement text a write of `spec` puts in the manifest, as reported.
+    ///
+    /// Located declarations report what the writer would write, spelling
+    /// included (Poetry drops `==`, conda keeps one `=`); a candidate the
+    /// writer would refuse reports nothing rather than text it never writes.
+    /// Whether the candidate is written at all is up to the update policy.
+    fn replacement<'a>(&self, spec: Option<&'a WritableSpec>) -> Option<&'a str> {
+        let spec = spec?;
+        match &self.dependency.location {
+            Some(location) => location.replacement(spec).ok(),
+            None => Some(spec.requirement_text()),
         }
     }
 
@@ -457,16 +505,13 @@ impl DependencyCheck {
         if self.check_failed {
             return false;
         }
-        let syntax = match self.dependency.source {
-            Source::CratesIo
-            | Source::CargoRegistry(_)
-            | Source::CargoRegistryIndex
-            | Source::InvalidCargoRegistry => RequirementSyntax::Cargo,
-            Source::Npm => RequirementSyntax::Npm,
-            // Only registry-resolved rows reach here; the shared non-registry
-            // sources are unchecked and returned above.
-            _ => RequirementSyntax::Python,
-        };
+        // Only registry-resolved rows reach here; the shared non-registry
+        // sources are unchecked and returned above.
+        let syntax = self
+            .dependency
+            .source
+            .syntax()
+            .unwrap_or(RequirementSyntax::Python);
         self.latest
             .as_ref()
             .zip(self.target.as_ref())
@@ -518,6 +563,49 @@ mod tests {
             latest_released_at: None,
             check_failed: false,
         }
+    }
+
+    #[test]
+    fn json_specs_use_the_declaration_syntax() {
+        let cases = [
+            (Source::Npm, RequirementSyntax::Npm, "4.18.2", "4.19.0"),
+            (
+                Source::CratesIo,
+                RequirementSyntax::Cargo,
+                "=4.18.2",
+                "=4.19.0",
+            ),
+            (
+                Source::PyPi,
+                RequirementSyntax::Python,
+                "==4.18.2",
+                "==4.19.0",
+            ),
+        ];
+        for (source, syntax, spec, target_spec) in cases {
+            let mut row = check(UpdateSeverity::Minor);
+            let target = Version::new(4, 19, 0);
+            let pinned = VersionSpec::Pinned(Version::new(4, 18, 2));
+            row.dependency.source = source;
+            row.dependency.location = crate::manifest::test_location(syntax);
+            row.target = Some(target.clone());
+            row.target_spec = pinned.rewrite(&target, UpdateMode::Patch, syntax);
+            row.force_spec = pinned.rewrite(&target, UpdateMode::Latest, syntax);
+            row.dependency.version_spec = pinned;
+
+            let json = serde_json::to_value(&row).expect("a check serializes");
+            assert_eq!(json["dependency"]["spec"], spec);
+            assert_eq!(json["target_spec"], target_spec);
+            assert_eq!(json["force_spec"], target_spec);
+        }
+
+        let range = VersionSpec::Range {
+            min: Version::new(1, 0, 0),
+            max: Version::new(2, 0, 0),
+        };
+        assert_eq!(range.render(RequirementSyntax::Npm), ">=1.0.0 <2.0.0");
+        assert_eq!(range.render(RequirementSyntax::Cargo), ">=1.0.0, <2.0.0");
+        assert_eq!(range.render(RequirementSyntax::Python), ">=1.0.0,<2.0.0");
     }
 
     #[test]

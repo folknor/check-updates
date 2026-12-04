@@ -482,6 +482,8 @@ pub enum VersionSpec {
     /// bounded variant; without it a wildcard dependency in a lock-less project
     /// had no `current` at all and could never be reported as updatable.
     Wildcard { prefix: String, base: Version },
+    /// `!=1.2.*` - a prefix exclusion with the same precision as a wildcard pin.
+    NotEqualWildcard { prefix: String, base: Version },
     /// !=1.2.3
     NotEqual(Version),
     /// Complex constraint we store as raw string
@@ -516,16 +518,21 @@ impl RequirementSyntax {
 }
 
 /// A replacement requirement validated against its target before rendering.
-#[derive(Debug, Clone, Serialize)]
-#[serde(transparent)]
+///
+/// Serializes as its requirement text in the writer's syntax, never as the
+/// Python-spelled `Display` of the inner spec.
+#[derive(Debug, Clone)]
 pub struct WritableSpec {
     spec: VersionSpec,
-    #[serde(skip)]
     target: String,
-    #[serde(skip)]
     requirement: String,
-    #[serde(skip)]
     syntax: RequirementSyntax,
+}
+
+impl Serialize for WritableSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.requirement)
+    }
 }
 
 impl WritableSpec {
@@ -537,6 +544,11 @@ impl WritableSpec {
     pub fn requirement(&self, syntax: RequirementSyntax) -> Option<&str> {
         (self.syntax == syntax).then_some(self.requirement.as_str())
     }
+
+    /// The validated text in the syntax this replacement was built for.
+    pub fn requirement_text(&self) -> &str {
+        &self.requirement
+    }
 }
 
 impl fmt::Display for WritableSpec {
@@ -545,13 +557,27 @@ impl fmt::Display for WritableSpec {
     }
 }
 
-/// Parse a `*`-bearing specifier into a [`VersionSpec::Wildcard`].
+/// Parse a wildcard pin or a Python wildcard exclusion.
 ///
 /// Returns `None` when the text left of the `*` is not a numeric prefix - a
 /// `~=1.2.*` or a `>=1.2.*` is a constraint this type does not model, and the
 /// caller keeps it as `Complex` rather than inventing a prefix out of the
 /// operator characters.
 fn parse_wildcard(s: &str) -> Option<VersionSpec> {
+    if let Some(operand) = s.strip_prefix("!=") {
+        let prefix = operand.trim().strip_suffix(".*")?;
+        let body = prefix.strip_prefix(['v', 'V']).unwrap_or(prefix);
+        let (_, release) = split_epoch(body)?;
+        let (release_core, suffix) = split_release(release);
+        if release_core.is_empty() || !suffix.is_empty() {
+            return None;
+        }
+        return Some(VersionSpec::NotEqualWildcard {
+            prefix: prefix.to_string(),
+            base: Version::from_str(body).ok()?,
+        });
+    }
+
     let body = s
         .strip_prefix("==")
         .or_else(|| s.strip_prefix('='))
@@ -705,6 +731,9 @@ impl VersionSpec {
         // Handle tilde notation
         if let Some(version_str) = s.strip_prefix("~=") {
             let version = Version::from_str(version_str)?;
+            if version.release.len() < 2 {
+                return Err(VersionError::InvalidVersion(s.to_string()));
+            }
             return Ok(VersionSpec::Compatible(version));
         }
         if let Some(version_str) = s.strip_prefix('~') {
@@ -837,25 +866,14 @@ impl VersionSpec {
             VersionSpec::Compatible(v) => {
                 // A compatible release combines a lower bound with a
                 // prefix that omits the final declared release segment.
-                let prefix_len = v.release.len().saturating_sub(1).max(1);
-                version >= v && matches_release_prefix(version, v, prefix_len)
+                let precision = v.release.len();
+                precision >= 2 && version >= v && matches_release_prefix(version, v, precision - 1)
             }
-            VersionSpec::Wildcard { prefix, base, .. } => {
-                // Compare parsed numeric fields, never the raw `original` text:
-                // a prefix match on strings makes `1.2.*` depend on the exact
-                // spelling the registry returned (`1.2` vs `1.02` vs `1.2.0`).
-                // The declared precision decides how many fields are compared,
-                // so `1.2.*` matches 1.2.x and never 1.20.x.
-                match prefix.split('.').count() {
-                    0 | 1 => version.major == base.major,
-                    2 => version.major == base.major && version.minor == base.minor,
-                    3 => {
-                        version.major == base.major
-                            && version.minor == base.minor
-                            && version.patch == base.patch
-                    }
-                    precision => matches_release_prefix(version, base, precision),
-                }
+            VersionSpec::Wildcard { prefix, base } => {
+                matches_release_prefix(version, base, prefix.split('.').count())
+            }
+            VersionSpec::NotEqualWildcard { prefix, base } => {
+                !matches_release_prefix(version, base, prefix.split('.').count())
             }
             VersionSpec::NotEqual(v) => !matches_specifier_version(version, v),
             VersionSpec::Complex(_) => false, // Can't evaluate complex constraints; don't claim in-range
@@ -876,8 +894,10 @@ impl VersionSpec {
                 Self::LessThan(base) => python_below(version, base),
                 Self::Range { min, max } => at_least(min) && python_below(version, max),
                 Self::Compatible(base) => {
-                    let prefix_len = base.release.len().saturating_sub(1).max(1);
-                    at_least(base) && matches_release_prefix(version, base, prefix_len)
+                    let precision = base.release.len();
+                    precision >= 2
+                        && at_least(base)
+                        && matches_release_prefix(version, base, precision - 1)
                 }
                 _ => self.satisfies(version),
             };
@@ -896,6 +916,7 @@ impl VersionSpec {
         match self {
             Self::Pinned(base) => compare_semver_comparator(version, base).is_eq(),
             Self::NotEqual(base) => !compare_semver_comparator(version, base).is_eq(),
+            Self::NotEqualWildcard { .. } => false,
             Self::Minimum(base) => !compare_semver_comparator(version, base).is_lt(),
             Self::Maximum(base) => !compare_semver_comparator(version, base).is_gt(),
             Self::GreaterThan(base) => compare_semver_comparator(version, base).is_gt(),
@@ -932,7 +953,10 @@ impl VersionSpec {
     /// release below it look like a downgrade, hiding real updates.
     pub fn floor_version(&self) -> Option<&Version> {
         match self {
-            VersionSpec::Maximum(_) | VersionSpec::LessThan(_) | VersionSpec::NotEqual(_) => None,
+            VersionSpec::Maximum(_)
+            | VersionSpec::LessThan(_)
+            | VersionSpec::NotEqual(_)
+            | VersionSpec::NotEqualWildcard { .. } => None,
             _ => self.base_version(),
         }
     }
@@ -948,7 +972,8 @@ impl VersionSpec {
             | VersionSpec::Caret(v)
             | VersionSpec::Tilde(v)
             | VersionSpec::Compatible(v)
-            | VersionSpec::NotEqual(v) => Some(v),
+            | VersionSpec::NotEqual(v)
+            | VersionSpec::NotEqualWildcard { base: v, .. } => Some(v),
             VersionSpec::Range { min, .. } => Some(min),
             // A wildcard's base is the zero-filled prefix. It used to return
             // `None`, which left `DependencyResolver::resolve` with no `current`
@@ -972,8 +997,8 @@ impl VersionSpec {
     ///
     /// Returns just `"1.0.0"` instead of `"==1.0.0"`. Variants that have no
     /// bare-version rendering return `None`: `Any`, and `Complex`, whose raw
-    /// string still carries its operators. `Wildcard` is the one
-    /// deliberate exception - it renders as `"1.2.*"`, since the wildcard is
+    /// string still carries its operators. `Wildcard`
+    /// and `NotEqualWildcard` render as `"1.2.*"`, since the wildcard is
     /// part of the version, not an operator prefix.
     pub fn version_string(&self) -> Option<String> {
         match self {
@@ -987,7 +1012,9 @@ impl VersionSpec {
             | VersionSpec::Compatible(v)
             | VersionSpec::NotEqual(v) => Some(v.to_string()),
             VersionSpec::Range { min, .. } => Some(min.to_string()),
-            VersionSpec::Wildcard { prefix, .. } => Some(format!("{prefix}.*")),
+            VersionSpec::Wildcard { prefix, .. } | VersionSpec::NotEqualWildcard { prefix, .. } => {
+                Some(format!("{prefix}.*"))
+            }
             VersionSpec::Complex(_) | VersionSpec::Any => None,
         }
     }
@@ -1005,6 +1032,26 @@ impl VersionSpec {
                 | Self::Compatible(_)
                 | Self::Wildcard { .. }
         )
+    }
+
+    /// Spell this constraint in one ecosystem's requirement syntax.
+    ///
+    /// `Display` is the Python spelling (`==1.2.3`, `>=1,<2`, `==1.2.*`), which
+    /// npm and Cargo reject or read differently. This is a rendering of the
+    /// parsed model, not the text the user wrote: equivalent spellings collapse
+    /// (npm `=1.2.3` renders `1.2.3`), and a declaration the parser misread
+    /// renders as what it was read as.
+    pub fn render(&self, syntax: RequirementSyntax) -> String {
+        match (self, syntax) {
+            (Self::Pinned(v), RequirementSyntax::Cargo) => format!("={v}"),
+            (Self::Pinned(v), RequirementSyntax::Npm) => v.to_string(),
+            (Self::Range { min, max }, RequirementSyntax::Cargo) => format!(">={min}, <{max}"),
+            (Self::Range { min, max }, RequirementSyntax::Npm) => format!(">={min} <{max}"),
+            (Self::Wildcard { prefix, .. }, RequirementSyntax::Cargo | RequirementSyntax::Npm) => {
+                format!("{prefix}.*")
+            }
+            _ => self.to_string(),
+        }
     }
 
     /// Construct a replacement that admits the requested target in the writer's syntax.
@@ -1048,15 +1095,9 @@ impl VersionSpec {
         }
 
         let requirement = match (&spec, syntax) {
+            // Cargo's bare requirement is a caret; the rewrite writes it bare.
             (Self::Caret(v), RequirementSyntax::Cargo) => v.to_string(),
-            (Self::Pinned(v), RequirementSyntax::Cargo) => format!("={v}"),
-            (Self::Pinned(v), RequirementSyntax::Npm) => v.to_string(),
-            (Self::Range { min, max }, RequirementSyntax::Cargo) => format!(">={min}, <{max}"),
-            (Self::Range { min, max }, RequirementSyntax::Npm) => format!(">={min} <{max}"),
-            (Self::Wildcard { prefix, .. }, RequirementSyntax::Cargo | RequirementSyntax::Npm) => {
-                format!("{prefix}.*")
-            }
-            _ => spec.to_string(),
+            _ => spec.render(syntax),
         };
         Some(WritableSpec {
             spec,
@@ -1303,14 +1344,9 @@ impl fmt::Display for VersionSpec {
             VersionSpec::Compatible(v) => write!(f, "~={v}"),
             VersionSpec::Wildcard { prefix, .. } => write!(f, "=={prefix}.*"),
             VersionSpec::NotEqual(v) => write!(f, "!={v}"),
+            VersionSpec::NotEqualWildcard { prefix, .. } => write!(f, "!={prefix}.*"),
             VersionSpec::Complex(s) => write!(f, "{s}"),
         }
-    }
-}
-
-impl Serialize for VersionSpec {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
     }
 }
 
@@ -1778,6 +1814,65 @@ mod tests {
         let spec = VersionSpec::parse("==1.*").unwrap();
         assert!(spec.satisfies(&Version::from_str("1.9.9").unwrap()));
         assert!(!spec.satisfies(&Version::from_str("2.0.0").unwrap()));
+    }
+
+    #[test]
+    fn python_wildcard_pins_and_exclusions_compare_epoch_and_release() {
+        for (prefix, candidate, matches) in [
+            ("1", "1!1.2.3", false),
+            ("1.2", "1!1.2.3", false),
+            ("1.2.3", "1!1.2.3", false),
+            ("1!1.2", "1.2.3", false),
+            ("1!1.02", "1!1.2.3", true),
+            ("1.2.0", "1.2", true),
+            ("1.2.3.4", "1.2.3.5", false),
+            ("1.2.3.4", "1.2.3.4.5", true),
+        ] {
+            let version = Version::from_str(candidate).unwrap();
+            let pin = VersionSpec::parse(&format!("=={prefix}.*")).unwrap();
+            let exclusion_text = format!("!={prefix}.*");
+            let exclusion = VersionSpec::parse(&exclusion_text).unwrap();
+            assert_eq!(
+                pin.satisfies_with_syntax(&version, RequirementSyntax::Python),
+                matches
+            );
+            assert_eq!(
+                exclusion.satisfies_with_syntax(&version, RequirementSyntax::Python),
+                !matches
+            );
+            assert_eq!(exclusion.to_string(), exclusion_text);
+            assert!(exclusion.floor_version().is_none());
+            assert!(!exclusion.is_rewritable());
+            assert!(
+                exclusion
+                    .rewrite(&version, UpdateMode::Latest, RequirementSyntax::Python)
+                    .is_none()
+            );
+        }
+
+        let exclusion = VersionSpec::parse("!=V1!1.2.*").unwrap();
+        assert!(!exclusion.satisfies(&Version::from_str("1!1.2.3").unwrap()));
+        for malformed in ["!=1*", "!=1.2rc1.*", "!=1.2+cpu.*", "!=1.2 .*"] {
+            assert!(matches!(
+                VersionSpec::parse(malformed).unwrap(),
+                VersionSpec::Complex(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn compatible_release_requires_two_release_segments() {
+        for invalid in ["~=1", "~=1!1", "~=1.post1", "~=1+local.label"] {
+            assert!(matches!(
+                VersionSpec::parse(invalid),
+                Err(VersionError::InvalidVersion(_))
+            ));
+        }
+
+        let invalid = VersionSpec::Compatible(Version::from_str("1").unwrap());
+        let candidate = Version::from_str("1.2").unwrap();
+        assert!(!invalid.satisfies(&candidate));
+        assert!(!invalid.satisfies_with_syntax(&candidate, RequirementSyntax::Python));
     }
 
     // A rewrite must not widen or narrow the precision the user declared.

@@ -123,6 +123,35 @@ impl RequirementLocation {
         self.spelling = Spelling::Conda(prefix);
         self
     }
+
+    /// The exact text a write of `spec` puts in this interval.
+    ///
+    /// The writer and the JSON report both call this, so a reported
+    /// `target_spec` is the text `-u` writes, spelling included.
+    pub fn replacement<'a>(&self, spec: &'a WritableSpec) -> Result<&'a str> {
+        let syntax = self
+            .syntax
+            .context("Planned write has no writable interval")?;
+        let replacement = spec
+            .requirement(syntax)
+            .context("Planned requirement syntax differs from its location")?;
+        Ok(match self.spelling {
+            Spelling::Conda(prefix) => {
+                let single = replacement
+                    .strip_prefix('=')
+                    .filter(|value| value.starts_with('='))
+                    .context("Conda prefix requires an equality specifier")?;
+                match prefix {
+                    CondaPrefix::Explicit => single,
+                    CondaPrefix::ImplicitWildcard => single
+                        .strip_suffix(".*")
+                        .context("Conda prefix requires a wildcard specifier")?,
+                }
+            }
+            Spelling::Poetry => replacement.strip_prefix("==").unwrap_or(replacement),
+            Spelling::Standard => replacement,
+        })
+    }
 }
 
 /// The contents of a TOML string token, excluding its delimiters and the
@@ -312,28 +341,7 @@ fn prepare_file(
             "{} changed since it was parsed",
             file.display()
         );
-        let syntax = location
-            .syntax
-            .context("Planned write has no writable interval")?;
-        let replacement = spec
-            .requirement(syntax)
-            .context("Planned requirement syntax differs from its location")?;
-        let replacement = match location.spelling {
-            Spelling::Conda(prefix) => {
-                let single = replacement
-                    .strip_prefix('=')
-                    .filter(|value| value.starts_with('='))
-                    .context("Conda prefix requires an equality specifier")?;
-                match prefix {
-                    CondaPrefix::Explicit => single,
-                    CondaPrefix::ImplicitWildcard => single
-                        .strip_suffix(".*")
-                        .context("Conda prefix requires a wildcard specifier")?,
-                }
-            }
-            Spelling::Poetry => replacement.strip_prefix("==").unwrap_or(replacement),
-            Spelling::Standard => replacement,
-        };
+        let replacement = location.replacement(spec)?;
         if let Some(previous) = edits.insert(&location.id, replacement) {
             ensure!(
                 previous == replacement,

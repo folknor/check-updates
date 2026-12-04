@@ -245,6 +245,23 @@ mod tests {
     }
 
     #[test]
+    fn python_wildcard_exclusion_guides_the_target_without_rewriting() {
+        let dep = create_test_dependency("demo", "!=1!1.2.*");
+        let installed = Installed::Locked("1.2.1".parse().unwrap());
+        let info = create_package_info("demo", &["1.2.1", "1.2.2", "1!1.2.3"]);
+
+        let check =
+            DependencyResolver::new().resolve(&dep, &info, &installed, RequirementSyntax::Python);
+
+        let allowed = Some("1.2.2".parse().unwrap());
+        assert_eq!(check.in_range, allowed);
+        assert_eq!(check.target, allowed);
+        assert_eq!(check.latest, Some("1!1.2.3".parse().unwrap()));
+        assert!(check.target_spec.is_none());
+        assert!(check.force_spec.is_none());
+    }
+
+    #[test]
     fn installed_prerelease_checks_its_own_release_series_without_the_flag() {
         let dep = create_test_dependency("demo", "^2.0.0-rc.1");
         let installed = Installed::Locked("2.0.0-rc.1".parse().unwrap());
