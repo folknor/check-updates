@@ -178,6 +178,12 @@ when `[[tool.uv.index]]` or the pip-style index keys are set in `pyproject.toml`
 whose `uv.toml` points at a private index keeps its declared floors and is compared with PyPI. This is project
 configuration, not the ambient settings deliberately left unread.
 
+Possibly stale: the pyproject parser's `UvContext` now reads the governing project's `uv.toml` (or, without one, its
+`tool.uv` table) through `governing_settings` and `routes_off_pypi`, so an index setting there makes the declarations
+ambiguous and unchecked rather than compared with PyPI. `check_unlocked_redirection` in `pcu/src/detector.rs` still
+reads only `sources`, `override-dependencies` and `constraint-dependencies`. Confirm the unlocked path ends unchecked
+and close, or narrow to what still reaches PyPI.
+
 Reported by: BUG-042 scout (accountant).
 
 ## BUG-054 - ncu cannot see registry choices made outside the project
