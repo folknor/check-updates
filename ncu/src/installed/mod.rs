@@ -556,7 +556,7 @@ fn judge(origin: Origin<'_>, upstream: &str) -> Resolution {
 /// `upstream` (`/<upstream>/-/<file>`), carrying the release the file name
 /// spells (`<basename>-<version>.tgz`), if it spells one.
 fn check_registry_tarball(resolved: &str, upstream: &str) -> Result<Option<String>, UnknownReason> {
-    if let Ok(url) = reqwest::Url::parse(resolved)
+    if let Ok(url) = url::Url::parse(resolved)
         && matches!(url.scheme(), "http" | "https")
     {
         let public = crate::npm::is_public_registry_host(&url);

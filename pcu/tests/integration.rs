@@ -281,11 +281,10 @@ async fn resolves_stubbed_release_and_writes_requirements() {
 
     let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
     let info = client
-        .get_package(check_updates_core::types::PackageId {
+        .get_package(&check_updates_core::types::PackageId {
             source: dependency.source.clone(),
             name: &dependency.name,
         })
-        .await
         .unwrap();
     project.create_file("uv.lock", common::sample_uv_lock());
     let versions = LockfileParser::new()

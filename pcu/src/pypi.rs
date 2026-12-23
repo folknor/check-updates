@@ -1,21 +1,19 @@
 use anyhow::Result;
 use check_updates_core::PackageInfo;
+use check_updates_core::concurrent::run_bounded;
 use check_updates_core::fetch::{
-    FetchClient, Registry, Release, Withdrawal, classify_status, classify_transport, package_info,
+    FetchClient, Registry, Release, StatusCode, Withdrawal, classify_status, package_info,
 };
 use check_updates_core::types::{PackageId, Source};
-use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Semaphore;
 
 pub use check_updates_core::fetch::{FetchError, FetchErrorKind};
 
 use crate::parsers::pep508::normalize_name;
 
 /// Client for querying PyPI API
+#[derive(Clone)]
 pub struct PyPiClient {
     client: FetchClient,
     base_url: String,
@@ -65,10 +63,10 @@ impl PyPiClient {
     /// the PyPI JSON API is the only endpoint that carries per-file upload
     /// times, which is what `published_at` needs, and conditional requests
     /// would need a cache store this workspace does not have. See the note on
-    /// `ccu/src/cratesio.rs::get_package`.
-    pub async fn get_package(
+    /// `ccu/src/registry/cratesio.rs::get_package`.
+    pub fn get_package(
         &self,
-        package: PackageId<Source, &str>,
+        package: &PackageId<Source, &str>,
     ) -> std::result::Result<PackageInfo, FetchError> {
         let name = package.name;
         if package.source != Source::PyPi {
@@ -80,11 +78,11 @@ impl PyPiClient {
         }
         let url = format!("{}/{}/json", self.base_url, name);
 
-        let response = self.client.get(name)?.get(&url).send().await.map_err(|e| {
+        let response = self.client.get(&url).map_err(|e| {
             FetchError::new(
                 name,
-                classify_transport(&e),
-                format!("Failed to fetch package '{name}': {}", e.without_url()),
+                e.kind,
+                format!("Failed to fetch package '{name}': {e}"),
             )
         })?;
 
@@ -101,14 +99,11 @@ impl PyPiClient {
             return Err(FetchError::new(name, kind, detail));
         }
 
-        let pypi_data: PyPiResponse = response.json().await.map_err(|e| {
+        let pypi_data: PyPiResponse = response.json().map_err(|e| {
             FetchError::new(
                 name,
-                classify_transport(&e),
-                format!(
-                    "Failed to read JSON response for '{name}': {}",
-                    e.without_url()
-                ),
+                e.kind,
+                format!("Failed to read JSON response for '{name}': {e}"),
             )
         })?;
 
@@ -147,67 +142,38 @@ impl PyPiClient {
         package_info(Registry::PyPi, name, releases, self.include_prerelease)
     }
 
-    /// Fetch multiple packages concurrently
-    pub async fn get_packages(
+    /// Fetch multiple packages concurrently. `tick` is called once per
+    /// package as its lookup completes.
+    pub fn get_packages(
         &self,
         requests: &[PackageId<Source, String>],
-        progress_callback: impl Fn(usize, usize) + Send + Sync + 'static,
+        tick: impl Fn(),
     ) -> Result<GetPackagesResult> {
-        let total = requests.len();
-        let progress_callback = Arc::new(progress_callback);
+        let outcomes = run_bounded(
+            requests,
+            Registry::PyPi.concurrency(),
+            |package| {
+                self.get_package(&PackageId {
+                    source: package.source.clone(),
+                    name: &package.name,
+                })
+            },
+            |_, _| tick(),
+        );
 
-        // Limit concurrent requests to avoid overwhelming the server
-        let semaphore = Arc::new(Semaphore::new(Registry::PyPi.concurrency()));
-        // Completions arrive out of order under the semaphore, so
-        // the spawn index is not a completion count. Count completions.
-        let completed = Arc::new(AtomicUsize::new(0));
-
-        let mut tasks = Vec::new();
-
-        for package in requests {
-            let client = self.clone();
-            let package = package.clone();
-            let callback = Arc::clone(&progress_callback);
-            let semaphore = Arc::clone(&semaphore);
-            let completed = Arc::clone(&completed);
-
-            let task = tokio::spawn(async move {
-                // Acquire semaphore permit
-                let _permit = semaphore.acquire().await.expect("semaphore closed");
-
-                let result = client
-                    .get_package(PackageId {
-                        source: package.source,
-                        name: &package.name,
-                    })
-                    .await;
-
-                // Call progress callback
-                callback(completed.fetch_add(1, Ordering::SeqCst) + 1, total);
-
-                (package.name, result)
-            });
-
-            tasks.push(task);
-        }
-
-        // Wait for all tasks to complete. Zipping with the requests keeps the
-        // package name available even when the task itself panicked
-        // (this used to be recorded as the literal "unknown").
         let mut packages = HashMap::new();
         let mut failures: Vec<FetchError> = Vec::new();
-
-        for (package, task) in requests.iter().zip(tasks) {
+        for (package, outcome) in requests.iter().zip(outcomes) {
             let name = &package.name;
-            match task.await {
-                Ok((name, Ok(package_info))) => {
-                    packages.insert(name, package_info);
+            match outcome {
+                Ok(Ok(package_info)) => {
+                    packages.insert(name.clone(), package_info);
                 }
-                Ok((_, Err(e))) => failures.push(e),
-                Err(e) => failures.push(FetchError::new(
+                Ok(Err(e)) => failures.push(e),
+                Err(panic) => failures.push(FetchError::new(
                     name.clone(),
                     FetchErrorKind::TaskFailed,
-                    format!("Task for '{name}' failed: {e}"),
+                    format!("Task for '{name}' {panic}"),
                 )),
             }
         }
@@ -231,17 +197,6 @@ pub struct GetPackagesResult {
     pub failures: Vec<FetchError>,
 }
 
-// Implement Clone for PyPiClient to support concurrent usage
-impl Clone for PyPiClient {
-    fn clone(&self) -> Self {
-        Self {
-            client: self.client.clone(),
-            base_url: self.base_url.clone(),
-            include_prerelease: self.include_prerelease,
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -263,11 +218,10 @@ mod tests {
         let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi/", server.uri()));
 
         let info = client
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::PyPi,
                 name: "demo",
             })
-            .await
             .unwrap();
         assert_eq!(
             info.latest(&PrereleasePolicy::default())
@@ -289,11 +243,10 @@ mod tests {
         let client = PyPiClient::new(false).with_index_url(&format!("{}/pypi", server.uri()));
 
         let error = client
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::PyPi,
                 name: "missing",
             })
-            .await
             .unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::NotFound);
         assert_eq!(error.package, "missing");
@@ -415,15 +368,10 @@ mod tests {
                 name,
             })
             .collect::<Vec<_>>();
-        let progress_calls = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::clone(&progress_calls);
+        let ticks = std::cell::Cell::new(0);
 
         let results = client
-            .get_packages(&packages, move |_, total| {
-                assert_eq!(total, 2);
-                calls.fetch_add(1, Ordering::SeqCst);
-            })
-            .await
+            .get_packages(&packages, || ticks.set(ticks.get() + 1))
             .unwrap();
 
         assert!(results.failures.is_empty());
@@ -437,7 +385,7 @@ mod tests {
                 "1.0.0"
             );
         }
-        assert_eq!(progress_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ticks.get(), 2);
     }
 
     #[tokio::test]
@@ -453,19 +401,17 @@ mod tests {
 
         let stable = PyPiClient::new(false)
             .with_index_url(&url)
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::PyPi,
                 name: "demo",
             })
-            .await
             .unwrap();
         let prerelease = PyPiClient::new(true)
             .with_index_url(&url)
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::PyPi,
                 name: "demo",
             })
-            .await
             .unwrap();
 
         assert_eq!(

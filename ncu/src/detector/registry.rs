@@ -243,7 +243,7 @@ fn bun_registry_is_public(registry: &toml::Value) -> bool {
 }
 
 fn is_public_registry(value: &str) -> bool {
-    reqwest::Url::parse(value).is_ok_and(|url| {
+    url::Url::parse(value).is_ok_and(|url| {
         crate::npm::is_public_registry_host(&url)
             && url.path() == "/"
             && url.username().is_empty()

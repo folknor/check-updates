@@ -1,17 +1,19 @@
 use crate::source::CargoSource;
 use anyhow::{Context, Result};
 use check_updates_core::Version;
+use check_updates_core::concurrent::{catch_panic, run_bounded};
 use check_updates_core::fetch::{
-    FetchClient, FetchError, FetchErrorKind, classify_status, classify_transport,
+    FetchClient, FetchError, FetchErrorKind, StatusCode, TransportError, classify_status,
 };
 use check_updates_core::global::{CommandLine, UpgradeCommand, Verdict};
-use reqwest::Url;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use url::Url;
 
 /// Source of a globally installed cargo crate
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -219,98 +221,76 @@ const GIT_CHECK_CONCURRENCY: usize = 5;
 
 /// Check git repositories for newer commits
 ///
-/// Requests run concurrently under a semaphore instead of in a sequential
-/// `for` loop of awaits. `progress` is invoked once per completed
-/// package with a monotonically increasing count.
-pub async fn check_git_updates<F>(
-    packages: &[GlobalPackage],
-    progress: F,
-) -> HashMap<String, Verdict>
+/// Requests run concurrently. `progress` is invoked once per completed
+/// package with a count of the packages completed so far.
+pub fn check_git_updates<F>(packages: &[GlobalPackage], progress: F) -> HashMap<String, Verdict>
 where
-    F: Fn(usize) + Send + Sync + 'static,
+    F: Fn(usize) + Sync,
 {
-    check_git_updates_with_failures(packages, progress).await.0
+    check_git_updates_with_failures(packages, progress).0
 }
 
 /// Check GitHub installs and retain classified failures for error reporting.
-pub async fn check_git_updates_with_failures<F>(
+pub fn check_git_updates_with_failures<F>(
     packages: &[GlobalPackage],
     progress: F,
 ) -> (HashMap<String, Verdict>, Vec<FetchError>)
 where
-    F: Fn(usize) + Send + Sync + 'static,
+    F: Fn(usize) + Sync,
 {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    let git_packages: Vec<_> = packages
+        .iter()
+        .filter_map(|pkg| match &pkg.origin {
+            Origin::Git {
+                git_url,
+                git_hash,
+                git_reference,
+            } => Some((&pkg.name, git_url, git_hash, git_reference)),
+            _ => None,
+        })
+        .collect();
+    if git_packages.is_empty() {
+        return (HashMap::new(), Vec::new());
+    }
 
     let client = FetchClient::github();
-
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(GIT_CHECK_CONCURRENCY));
-    let done = Arc::new(AtomicUsize::new(0));
-    let progress = Arc::new(progress);
-
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut task_names = HashMap::new();
-
-    for pkg in packages {
-        let Origin::Git {
-            git_url,
-            git_hash,
-            git_reference,
-        } = &pkg.origin
-        else {
-            continue;
-        };
-        let url = git_url.clone();
-        let installed_hash = git_hash.clone();
-        let reference = git_reference
-            .as_ref()
-            .map_or_else(|| "HEAD".to_string(), GitReference::comparison_ref);
-
-        let name = pkg.name.clone();
-        let task_name = name.clone();
-        let client = client.clone();
-        let semaphore = Arc::clone(&semaphore);
-        let done = Arc::clone(&done);
-        let progress = Arc::clone(&progress);
-
-        let task = tasks.spawn(async move {
-            let _permit = semaphore.acquire().await;
-
+    let done = AtomicUsize::new(0);
+    let outcomes = run_bounded(
+        &git_packages,
+        GIT_CHECK_CONCURRENCY,
+        |(name, url, installed_hash, reference)| {
             let status = match installed_hash {
                 None => Ok(Verdict::NotChecked {
                     reason: "installed commit unavailable",
                 }),
-                Some(hash) => match github_comparison_url(&url, &hash, &reference) {
-                    Some(url) => check_github_repo(&client, &name, url.as_str(), &hash).await,
-                    None => Ok(Verdict::NotChecked {
-                        reason: "unsupported git remote",
-                    }),
-                },
+                Some(hash) => {
+                    let reference = reference
+                        .as_ref()
+                        .map_or_else(|| "HEAD".to_string(), GitReference::comparison_ref);
+                    match github_comparison_url(url, hash, &reference) {
+                        Some(url) => check_github_repo(&client, name, url.as_str(), hash),
+                        None => Ok(Verdict::NotChecked {
+                            reason: "unsupported git remote",
+                        }),
+                    }
+                }
             };
-
-            (*progress)(done.fetch_add(1, Ordering::Relaxed) + 1);
+            progress(done.fetch_add(1, Ordering::Relaxed) + 1);
             status
-        });
-        task_names.insert(task.id(), task_name);
-    }
+        },
+        |_, _| {},
+    );
 
     let mut results = HashMap::new();
     let mut failures = Vec::new();
-    while let Some(joined) = tasks.join_next_with_id().await {
-        let id = match &joined {
-            Ok((id, _)) => *id,
-            Err(error) => error.id(),
-        };
-        let name = task_names.remove(&id).expect("GitHub task has a package");
-        let status = match joined {
-            Ok((_, status)) => status,
-            Err(error) => Err(FetchError::new(
-                &name,
+    for ((name, ..), outcome) in git_packages.into_iter().zip(outcomes) {
+        let status = outcome.unwrap_or_else(|panic| {
+            Err(FetchError::new(
+                name,
                 FetchErrorKind::TaskFailed,
-                format!("GitHub comparison task for '{name}' failed: {error}"),
-            )),
-        };
+                format!("GitHub comparison task for '{name}' {panic}"),
+            ))
+        });
         let verdict = match status {
             Ok(verdict) => verdict,
             Err(error) => {
@@ -319,7 +299,7 @@ where
                 verdict
             }
         };
-        results.insert(name, verdict);
+        results.insert(name.clone(), verdict);
     }
 
     (results, failures)
@@ -390,39 +370,26 @@ fn github_failure_verdict(kind: FetchErrorKind) -> Verdict {
     })
 }
 
-async fn check_github_repo(
+fn check_github_repo(
     client: &FetchClient,
     package: &str,
     url: &str,
     installed_hash: &str,
 ) -> Result<Verdict, FetchError> {
-    let transport_error = |error: reqwest::Error| {
-        FetchError::new(
-            package,
-            classify_transport(&error),
-            format!("GitHub comparison: {}", error.without_url()),
-        )
+    let transport_error = |error: TransportError| {
+        FetchError::new(package, error.kind, format!("GitHub comparison: {error}"))
     };
-    let response = client
-        .get(package)?
-        .get(url)
-        .send()
-        .await
-        .map_err(transport_error)?;
+    let response = client.get(url).map_err(transport_error)?;
 
     let status = response.status();
     if !status.is_success() {
-        let mut kind = classify_status(status, &[reqwest::StatusCode::NOT_FOUND]);
-        if status == reqwest::StatusCode::FORBIDDEN {
-            let headers = response.headers();
-            let limit_header = headers.contains_key(reqwest::header::RETRY_AFTER)
-                || headers
-                    .get("x-ratelimit-remaining")
-                    .is_some_and(|remaining| remaining.as_bytes() == b"0");
+        let mut kind = classify_status(status, &[StatusCode::NOT_FOUND]);
+        if status == StatusCode::FORBIDDEN {
+            let limit_header = response.header("retry-after").is_some()
+                || response.header("x-ratelimit-remaining") == Some(b"0");
             if limit_header
                 || response
                     .json::<serde_json::Value>()
-                    .await
                     .ok()
                     .and_then(|body| body.get("message")?.as_str().map(str::to_ascii_lowercase))
                     .is_some_and(|message| message.contains("rate limit"))
@@ -437,7 +404,7 @@ async fn check_github_repo(
         ));
     }
 
-    let json = response.json().await.map_err(transport_error)?;
+    let json = response.json().map_err(transport_error)?;
     github_comparison_verdict(&json, installed_hash).ok_or_else(|| {
         FetchError::new(
             package,
@@ -473,7 +440,7 @@ fn github_comparison_verdict(json: &serde_json::Value, installed_hash: &str) -> 
 }
 
 /// Check path installs once per Git worktree while keeping the member path for reinstalling.
-pub async fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, Verdict> {
+pub fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, Verdict> {
     let paths: Vec<_> = packages
         .iter()
         .filter_map(|pkg| match &pkg.origin {
@@ -481,38 +448,29 @@ pub async fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, V
             _ => None,
         })
         .collect();
-    let (worktrees, mut results) =
-        match tokio::task::spawn_blocking(move || group_worktrees(paths)).await {
-            Ok(grouped) => grouped,
-            Err(_) => {
-                return packages
-                    .iter()
-                    .filter(|pkg| matches!(pkg.origin, Origin::Path { .. }))
-                    .map(|pkg| {
-                        (
-                            pkg.name.clone(),
-                            Verdict::unknown("Git worktree discovery task failed"),
-                        )
-                    })
-                    .collect();
-            }
-        };
+    let Ok((worktrees, mut results)) = catch_panic(|| group_worktrees(paths)) else {
+        return packages
+            .iter()
+            .filter(|pkg| matches!(pkg.origin, Origin::Path { .. }))
+            .map(|pkg| {
+                (
+                    pkg.name.clone(),
+                    Verdict::unknown("Git worktree discovery task failed"),
+                )
+            })
+            .collect();
+    };
 
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut task_names = HashMap::new();
-    for (root, names) in worktrees {
-        let task = tasks.spawn_blocking(move || check_local_git_repo(&root));
-        task_names.insert(task.id(), names);
-    }
-    while let Some(joined) = tasks.join_next_with_id().await {
-        let (id, status) = match joined {
-            Ok(result) => result,
-            Err(error) => (
-                error.id(),
-                Verdict::unknown("Git worktree check task failed"),
-            ),
-        };
-        let names = task_names.remove(&id).expect("worktree task has packages");
+    // Every worktree is fetched at once: each waits on its own remote.
+    let worktrees: Vec<_> = worktrees.into_iter().collect();
+    let outcomes = run_bounded(
+        &worktrees,
+        worktrees.len(),
+        |(root, _)| check_local_git_repo(root),
+        |_, _| {},
+    );
+    for ((_, names), outcome) in worktrees.into_iter().zip(outcomes) {
+        let status = outcome.unwrap_or_else(|_| Verdict::unknown("Git worktree check task failed"));
         results.extend(names.into_iter().map(|name| (name, status.clone())));
     }
 
@@ -998,8 +956,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn panicked_github_worker_keeps_its_package() {
+    #[test]
+    fn panicked_github_worker_keeps_its_package() {
         let mut package = path_check(Verdict::unknown("unused")).package;
         package.origin = Origin::Git {
             git_url: "https://github.com/owner/repo".to_string(),
@@ -1009,8 +967,7 @@ mod tests {
         let name = package.name.clone();
         let (verdicts, failures) = check_git_updates_with_failures(&[package], |_| {
             panic!("progress callback failed");
-        })
-        .await;
+        });
 
         assert_eq!(
             verdicts[&name].reason(),
@@ -1079,9 +1036,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let url = format!("{}{endpoint}", server.uri());
-            let error = check_github_repo(&client, "example", &url, "installed")
-                .await
-                .unwrap_err();
+            let error = check_github_repo(&client, "example", &url, "installed").unwrap_err();
             assert_eq!(error.package, "example");
             assert_eq!(error.kind, kind);
 

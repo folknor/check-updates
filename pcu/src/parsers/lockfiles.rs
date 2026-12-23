@@ -808,7 +808,7 @@ impl LockfileParser {
                 } else if !package
                     .get("url")
                     .and_then(|value| value.as_str())
-                    .and_then(|value| reqwest::Url::parse(value).ok())
+                    .and_then(|value| url::Url::parse(value).ok())
                     .is_some_and(|url| {
                         url.scheme() == "https" && url.host_str() == Some("files.pythonhosted.org")
                     })

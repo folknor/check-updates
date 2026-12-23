@@ -45,7 +45,7 @@ impl CargoSource {
         if canonical_url(index).as_deref() == Some("https://github.com/rust-lang/crates.io-index") {
             return Self::CratesIo;
         }
-        match reqwest::Url::parse(index) {
+        match url::Url::parse(index) {
             Ok(url) if matches!(url.scheme(), "https" | "http" | "ssh" | "git" | "file") => {
                 Self::GitIndex
             }
@@ -93,7 +93,7 @@ impl std::hash::Hash for RegistryId {
 /// identity stand for several users, and a query or fragment would swallow
 /// every endpoint path appended to the base.
 fn canonical_url(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
+    let parsed = url::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()

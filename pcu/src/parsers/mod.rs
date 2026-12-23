@@ -86,7 +86,7 @@ pub trait DependencyParser {
 }
 
 fn is_pypi_index(value: &str) -> bool {
-    reqwest::Url::parse(value).is_ok_and(|url| {
+    url::Url::parse(value).is_ok_and(|url| {
         url.scheme() == "https"
             && url.host_str() == Some("pypi.org")
             && url.port().is_none()

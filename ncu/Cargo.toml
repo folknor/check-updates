@@ -24,8 +24,7 @@ path = "src/main.rs"
 check-updates-core.workspace = true
 clap.workspace = true
 colored.workspace = true
-tokio.workspace = true
-reqwest.workspace = true
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
@@ -38,3 +37,4 @@ regex.workspace = true
 [dev-dependencies]
 wiremock = "0.6"
 tempfile.workspace = true
+tokio.workspace = true

@@ -14,8 +14,9 @@ workspace = true
 anyhow.workspace = true
 colored = "3"
 indicatif.workspace = true
-reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }
+straumr-http.workspace = true
+straumr-proxy.workspace = true
 thiserror = "2"
 
 [dev-dependencies]

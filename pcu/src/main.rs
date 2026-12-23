@@ -1,4 +1,5 @@
 use anyhow::Result;
+use check_updates_core::concurrent::TaskPanic;
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{
     DeclarationId, WriteOutcome, WriteReport, write_requirements_report,
@@ -29,7 +30,7 @@ use pcu::python::interpreter::PythonContext;
 use pcu::python::{PythonReport, python_report};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::thread;
 
 const SCHEMA_VERSION: u32 = 1;
 const TOOL_NAME: &str = "pcu";
@@ -183,19 +184,18 @@ fn emit_json_global(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
     let update_mode = UpdateMode::from_flags(args.minor, args.force);
 
     if args.global {
-        run_global_mode(&args, update_mode).await
+        run_global_mode(&args, update_mode)
     } else {
-        run_project_mode(&args, update_mode).await
+        run_project_mode(&args, update_mode)
     }
 }
 
-async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
+fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // Warn if -u flag is used
     if args.update && !args.json {
         println!(
@@ -206,27 +206,21 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // 1. Discover global packages, describe the machine's Python, and check
     //    uv's Pythons concurrently.
     //
-    //    All three shell out to `uv`/`pipx`/`python` and block, so they go on
-    //    the blocking pool rather than occupying runtime workers. tokio here has
-    //    no `time`/`process` features, so there is no timeout to wrap any of it
-    //    in. The header is not part of the JSON envelope, so `--json` does not
-    //    look for it.
+    //    All three shell out to `uv`/`pipx`/`python` and block, so each gets a
+    //    thread, without a timeout. The header is not part of the JSON
+    //    envelope, so `--json` does not look for it.
     let discovery = GlobalPackageDiscovery::new(args.pre_release);
     let include_prerelease = args.pre_release;
 
-    let python_task = (!args.json).then(|| {
-        tokio::task::spawn_blocking(move || {
-            python_report(PythonContext::Global, include_prerelease)
-        })
-    });
-    let discovery_task = tokio::task::spawn_blocking(move || discovery.discover());
-    let uv_python_task =
-        tokio::task::spawn_blocking(move || check_installed_pythons(include_prerelease));
+    let python_task = (!args.json)
+        .then(|| thread::spawn(move || python_report(PythonContext::Global, include_prerelease)));
+    let discovery_task = thread::spawn(move || discovery.discover());
+    let uv_python_task = thread::spawn(move || check_installed_pythons(include_prerelease));
 
-    let python = join_python_report(python_task).await;
+    let python = join_python_report(python_task);
     let discovery_outcome = discovery_task
-        .await
-        .map_err(|e| anyhow::anyhow!("global package discovery panicked: {e}"))?;
+        .join()
+        .map_err(|e| anyhow::anyhow!("global package discovery {}", TaskPanic::from(e)))?;
 
     let packages = discovery_outcome.packages;
     // Errors that are not PyPI fetch failures: a discovery tool that is
@@ -234,7 +228,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // failing uv query. Without these the envelope asserts "no packages, no
     // errors" when it simply does not know.
     let mut tool_errors = discovery_outcome.errors;
-    let uv_checks = match uv_python_task.await {
+    let uv_checks = match uv_python_task.join() {
         Ok(Ok(InstalledPythons {
             checks,
             diagnostics,
@@ -248,7 +242,8 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         }
         Err(e) => {
             tool_errors.push(format!(
-                "uv Python installations unchecked: check panicked: {e}"
+                "uv Python installations unchecked: check {}",
+                TaskPanic::from(e)
             ));
             Vec::new()
         }
@@ -261,7 +256,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let (checks, fetch_failures) = if packages.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        check_global_packages(args, update_mode, packages).await?
+        check_global_packages(args, update_mode, packages)?
     };
 
     // 4. Display results (renderer shows "All packages up to date." per section if needed)
@@ -312,7 +307,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 }
 
 /// Look up globally installed packages on PyPI and give each a verdict.
-async fn check_global_packages(
+fn check_global_packages(
     args: &Args,
     update_mode: UpdateMode,
     packages: Vec<pcu::global::GlobalPackage>,
@@ -333,7 +328,6 @@ async fn check_global_packages(
 
     let progress_bar = progress_bar(package_names.len() as u64);
 
-    let pb_clone = Arc::new(Mutex::new(progress_bar.clone()));
     let package_names: Vec<_> = package_names
         .into_iter()
         .map(|name| PackageId {
@@ -341,12 +335,7 @@ async fn check_global_packages(
             name,
         })
         .collect();
-    let result = pypi_client
-        .get_packages(&package_names, move |current, _total| {
-            let pb = pb_clone.lock().expect("lock poisoned");
-            pb.set_position(current as u64);
-        })
-        .await?;
+    let result = pypi_client.get_packages(&package_names, || progress_bar.inc(1))?;
 
     progress_bar.finish_and_clear();
 
@@ -368,14 +357,12 @@ async fn check_global_packages(
 ///
 /// A lookup that panicked still says so: a missing header with no reason would
 /// read like a machine without Python.
-async fn join_python_report(
-    task: Option<tokio::task::JoinHandle<PythonReport>>,
-) -> Option<PythonReport> {
-    match task?.await {
+fn join_python_report(task: Option<thread::JoinHandle<PythonReport>>) -> Option<PythonReport> {
+    match task?.join() {
         Ok(report) => Some(report),
         Err(e) => Some(PythonReport {
             info: None,
-            diagnostics: vec![format!("Python lookup panicked: {e}")],
+            diagnostics: vec![format!("Python lookup {}", TaskPanic::from(e))],
         }),
     }
 }
@@ -411,7 +398,7 @@ fn print_tool_errors(errors: &[String]) {
     }
 }
 
-async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
+fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let project_path = args.project_path();
 
     // Validate project path exists
@@ -532,32 +519,21 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     let progress_bar = progress_bar(package_names.len() as u64);
 
-    let progress_bar_clone = Arc::new(Mutex::new(progress_bar.clone()));
-
-    // The Python header runs `python` and `uv` subprocesses. It starts on the
-    // blocking pool before the PyPI requests and is joined after them, so
+    // The Python header runs `python` and `uv` subprocesses. It starts on its
+    // own thread before the PyPI requests and is joined after them, so
     // neither waits for the other. It is not part of the JSON envelope, so
     // `--json` does not start it.
     let python_task = (!args.json).then(|| {
         let project = project_path.clone();
         let include_prerelease = args.pre_release;
-        tokio::task::spawn_blocking(move || {
-            python_report(PythonContext::Project(&project), include_prerelease)
-        })
+        thread::spawn(move || python_report(PythonContext::Project(&project), include_prerelease))
     });
-    let pypi_result = pypi_client
-        .get_packages(&package_names, move |current, _total| {
-            let pb = progress_bar_clone.lock().expect("lock poisoned");
-            pb.set_position(current as u64);
-        })
-        .await;
-
-    let pypi_result = pypi_result?;
+    let pypi_result = pypi_client.get_packages(&package_names, || progress_bar.inc(1))?;
     let package_infos = pypi_result.packages;
     let fetch_failures = pypi_result.failures;
     progress_bar.finish_and_clear();
 
-    print_python_header(join_python_report(python_task).await);
+    print_python_header(join_python_report(python_task));
 
     // Print fetch failures if any (suppressed in JSON mode; included in payload)
     if !args.json {

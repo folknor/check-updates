@@ -23,8 +23,7 @@ impl Origin {
         let Some(resolved) = resolved.filter(|value| !value.is_empty()) else {
             return Self::Npm;
         };
-        if reqwest::Url::parse(resolved).is_ok_and(|url| crate::npm::is_public_registry_host(&url))
-        {
+        if url::Url::parse(resolved).is_ok_and(|url| crate::npm::is_public_registry_host(&url)) {
             Self::Npm
         } else {
             Self::NonPublicRegistry

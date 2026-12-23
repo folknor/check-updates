@@ -246,7 +246,7 @@ impl PnpmLock {
         if let Some(registry) = field("registry") {
             let public = registry
                 .as_str()
-                .and_then(|r| reqwest::Url::parse(r).ok())
+                .and_then(|r| url::Url::parse(r).ok())
                 .is_some_and(|url| {
                     matches!(url.scheme(), "http" | "https")
                         && crate::npm::is_public_registry_host(&url)

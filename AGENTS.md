@@ -27,15 +27,16 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 ## Workspace Conventions
 
 - Shared dependencies are defined in root `Cargo.toml` under `[workspace.dependencies]` and referenced via `.workspace = true` in member crates
-- `[workspace.package]` sets shared version, edition (2024), rust-version (1.92), license, repository
+- `[workspace.package]` sets shared version, edition (2024), rust-version, license, repository
 - `[workspace.lints.clippy]` enforces strict lints across all members (unwrap_used = deny, etc.)
 
 ## Code Style
 
-- Edition 2024, MSRV 1.92
+- Edition 2024; the MSRV is `rust-version` in the root `Cargo.toml`
 - `#[deny(clippy::unwrap_used)]` - use `?`, `.expect()` with context, or handle errors explicitly
 - Uses `anyhow` for application errors, `thiserror` for library error types
-- Async runtime: `tokio` with full features
+- No async runtime: HTTP is blocking and concurrency is threads, through `run_bounded` in `core/src/concurrent.rs`. `tokio` is a dev-dependency only, for wiremock
+- HTTP goes through `FetchClient` in `core/src/fetch.rs`, the only code that names the HTTP library (`straumr-http`, `straumr-proxy`)
 - TOML parsing: `toml` crate for reading, `toml_edit` for preserving-format writes
 - No `.unwrap()` in non-test code
 

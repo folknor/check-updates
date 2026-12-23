@@ -3,8 +3,7 @@ use clap::Parser;
 use colored::Colorize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use ccu::cargo_config::CargoConfig;
 use ccu::cli::Args;
@@ -344,19 +343,30 @@ fn emit_json_global(checks: &[GlobalCheck], errors: &[FetchError]) -> Result<()>
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
     let update_mode = UpdateMode::from_flags(args.minor, args.force);
 
     if args.global {
-        run_global_mode(&args).await
+        run_global_mode(&args)
     } else {
-        run_project_mode(&args, update_mode).await
+        run_project_mode(&args, update_mode)
     }
 }
 
-async fn run_global_mode(args: &Args) -> Result<()> {
+/// Run both at the same time. A panic in either is the caller's panic.
+fn join<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    thread::scope(|scope| {
+        let a = scope.spawn(a);
+        let b = b();
+        match a.join() {
+            Ok(a) => (a, b),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+fn run_global_mode(args: &Args) -> Result<()> {
     if args.update && !args.json {
         println!(
             "Note: --update flag is ignored in global mode. Commands will be shown instead.\n"
@@ -399,19 +409,15 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     let progress_bar = progress_bar((registry_names.len() + git_count) as u64);
 
     // The bar spans both producers (registry lookups plus git remote checks).
-    // Each advances it by deltas, so neither can move it backwards. The git
-    // callback reports an absolute count, turned into a delta here.
-    let git_done = Arc::new(AtomicUsize::new(0));
-    let registry_bar = progress_bar.clone();
-    let git_bar = progress_bar.clone();
-
-    let (path_statuses, cratesio_result, (git_statuses, git_failures)) = tokio::join!(
-        check_path_updates(&packages),
-        cratesio_client.get_packages(&registry_names, move || registry_bar.inc(1)),
-        check_git_updates_with_failures(&packages, move |current| {
-            let previous = git_done.fetch_max(current, Ordering::Relaxed);
-            git_bar.inc(current.saturating_sub(previous) as u64);
-        })
+    // Each advances it by one per completion, so neither can move it backwards.
+    let (path_statuses, (cratesio_result, (git_statuses, git_failures))) = join(
+        || check_path_updates(&packages),
+        || {
+            join(
+                || cratesio_client.get_packages(&registry_names, || progress_bar.inc(1)),
+                || check_git_updates_with_failures(&packages, |_| progress_bar.inc(1)),
+            )
+        },
     );
 
     progress_bar.finish_and_clear();
@@ -477,7 +483,7 @@ async fn run_global_mode(args: &Args) -> Result<()> {
     Ok(())
 }
 
-async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
+fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let project_path = args.project_path();
 
     // Validate project path exists
@@ -586,13 +592,11 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // moving while config.json gates hold crate requests back.
     let progress_bar = progress_bar((package_names.len() + sparse_lookups) as u64);
     progress_bar.enable_steady_tick(std::time::Duration::from_millis(100));
-    let cratesio_bar = progress_bar.clone();
-    let sparse_bar = progress_bar.clone();
     let cratesio_client = CratesIoClient::new(args.pre_release);
     let sparse = SparseClient::new(args.pre_release);
-    let (cratesio_result, registry_answers) = tokio::join!(
-        cratesio_client.get_packages(&package_names, move || cratesio_bar.inc(1)),
-        sparse.check_all(indexes, move |n| sparse_bar.inc(n)),
+    let (cratesio_result, registry_answers) = join(
+        || cratesio_client.get_packages(&package_names, || progress_bar.inc(1)),
+        || sparse.check_all(indexes, |n| progress_bar.inc(n)),
     );
     progress_bar.finish_and_clear();
     let cratesio_result = cratesio_result?;

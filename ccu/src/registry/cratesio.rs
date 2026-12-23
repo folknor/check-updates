@@ -1,16 +1,13 @@
 use anyhow::Result;
 use check_updates_core::PackageInfo;
+use check_updates_core::concurrent::run_bounded;
 use check_updates_core::fetch::{
-    FetchClient, FetchError, FetchErrorKind, Registry, Release, Withdrawal, classify_status,
-    classify_transport, package_info,
+    FetchClient, FetchError, FetchErrorKind, Registry, Release, StatusCode, Withdrawal,
+    classify_status, package_info,
 };
 use check_updates_core::types::{PackageId, Source};
-use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 #[derive(Debug, Deserialize)]
 struct CrateVersion {
@@ -21,6 +18,7 @@ struct CrateVersion {
 }
 
 /// Client for querying crates.io API
+#[derive(Clone)]
 pub struct CratesIoClient {
     client: FetchClient,
     base_url: String,
@@ -68,9 +66,9 @@ impl CratesIoClient {
     /// not exist in this workspace - that is a new module plus a cache
     /// eviction policy, not a change to this file. Revisit together, not
     /// piecemeal.
-    pub async fn get_package(
+    pub fn get_package(
         &self,
-        package: PackageId<Source, &str>,
+        package: &PackageId<Source, &str>,
     ) -> std::result::Result<PackageInfo, FetchError> {
         let name = package.name;
         if package.source != Source::CratesIo {
@@ -82,12 +80,8 @@ impl CratesIoClient {
         }
         let url = format!("{}/{}", self.base_url, name);
 
-        let response = self.client.get(name)?.get(&url).send().await.map_err(|e| {
-            FetchError::new(
-                name,
-                classify_transport(&e),
-                format!("Failed to fetch crate '{name}': {}", e.without_url()),
-            )
+        let response = self.client.get(&url).map_err(|e| {
+            FetchError::new(name, e.kind, format!("Failed to fetch crate '{name}': {e}"))
         })?;
 
         let status = response.status();
@@ -105,14 +99,11 @@ impl CratesIoClient {
             return Err(FetchError::new(name, kind, detail));
         }
 
-        let crate_data: CrateResponse = response.json().await.map_err(|e| {
+        let crate_data: CrateResponse = response.json().map_err(|e| {
             FetchError::new(
                 name,
-                classify_transport(&e),
-                format!(
-                    "Failed to read JSON response for '{name}': {}",
-                    e.without_url()
-                ),
+                e.kind,
+                format!("Failed to read JSON response for '{name}': {e}"),
             )
         })?;
 
@@ -149,59 +140,39 @@ impl CratesIoClient {
 
     /// Fetch multiple packages concurrently. `tick` is called once per
     /// request as its outcome is recorded, in completion order, including a
-    /// task that panicked. `failures` follow the order of `requests`.
-    pub async fn get_packages(
+    /// lookup that panicked. `failures` follow the order of `requests`.
+    pub fn get_packages(
         &self,
         requests: &[PackageId<Source, String>],
         tick: impl Fn(),
     ) -> Result<GetPackagesResult> {
         // crates.io publishes a request rate limit, so stay conservative.
-        let semaphore = Arc::new(Semaphore::new(Registry::CratesIo.concurrency()));
-
-        let mut tasks = JoinSet::new();
-        for (position, package) in requests.iter().enumerate() {
-            let client = self.clone();
-            let package = package.clone();
-            let semaphore = Arc::clone(&semaphore);
-            tasks.spawn(async move {
-                let _permit = semaphore.acquire_owned().await;
-                let result = client
-                    .get_package(PackageId {
-                        source: package.source,
-                        name: &package.name,
-                    })
-                    .await;
-                (position, result)
-            });
-        }
-
-        let mut outcomes: Vec<Option<Result<PackageInfo, FetchError>>> =
-            requests.iter().map(|_| None).collect();
-        while let Some(joined) = tasks.join_next().await {
-            // A panicked task loses its position; it is settled below.
-            if let Ok((position, result)) = joined {
-                outcomes[position] = Some(result);
-                tick();
-            }
-        }
+        let outcomes = run_bounded(
+            requests,
+            Registry::CratesIo.concurrency(),
+            |package| {
+                self.get_package(&PackageId {
+                    source: package.source.clone(),
+                    name: &package.name,
+                })
+            },
+            |_, _| tick(),
+        );
 
         let mut packages = HashMap::new();
         let mut failures: Vec<FetchError> = Vec::new();
         for (package, outcome) in requests.iter().zip(outcomes) {
             let name = &package.name;
             match outcome {
-                Some(Ok(package_info)) => {
+                Ok(Ok(package_info)) => {
                     packages.insert(name.clone(), package_info);
                 }
-                Some(Err(e)) => failures.push(e),
-                None => {
-                    tick();
-                    failures.push(FetchError::new(
-                        name.clone(),
-                        FetchErrorKind::TaskFailed,
-                        format!("lookup for '{name}' did not complete"),
-                    ));
-                }
+                Ok(Err(e)) => failures.push(e),
+                Err(panic) => failures.push(FetchError::new(
+                    name.clone(),
+                    FetchErrorKind::TaskFailed,
+                    format!("lookup for '{name}' {panic}"),
+                )),
             }
         }
 
@@ -222,17 +193,6 @@ pub struct GetPackagesResult {
     pub packages: HashMap<String, PackageInfo>,
     /// Classified failures, one per package that could not be checked.
     pub failures: Vec<FetchError>,
-}
-
-// Implement Clone for CratesIoClient to support concurrent usage
-impl Clone for CratesIoClient {
-    fn clone(&self) -> Self {
-        Self {
-            client: self.client.clone(),
-            base_url: self.base_url.clone(),
-            include_prerelease: self.include_prerelease,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -257,11 +217,10 @@ mod tests {
             CratesIoClient::new(false).with_base_url(&format!("{}/api/v1/crates/", server.uri()));
 
         let info = client
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::CratesIo,
                 name: "demo",
             })
-            .await
             .unwrap();
         assert_eq!(
             info.latest(&PrereleasePolicy::default())
@@ -284,11 +243,10 @@ mod tests {
             CratesIoClient::new(false).with_base_url(&format!("{}/api/v1/crates", server.uri()));
 
         let error = client
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::CratesIo,
                 name: "missing",
             })
-            .await
             .unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::NotFound);
         assert_eq!(error.package, "missing");

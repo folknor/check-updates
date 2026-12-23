@@ -209,19 +209,18 @@ fn emit_json_global(checks: &[GlobalCheck], errors: &[FetchError]) -> Result<()>
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
     let update_mode = UpdateMode::from_flags(args.minor, args.force);
 
     if args.global {
-        run_global_mode(&args, update_mode).await
+        run_global_mode(&args, update_mode)
     } else {
-        run_project_mode(&args, update_mode).await
+        run_project_mode(&args, update_mode)
     }
 }
 
-async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
+fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     if args.update && !args.json {
         println!(
             "Note: --update flag is ignored in global mode. Commands will be shown instead.\n"
@@ -253,7 +252,6 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     let progress = progress_bar(package_names.len() as u64);
 
-    let pb = progress.clone();
     let package_names: Vec<_> = package_names
         .into_iter()
         .map(|name| PackageId {
@@ -261,11 +259,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             name,
         })
         .collect();
-    let results = client
-        .get_packages(&package_names, move |done, _total| {
-            pb.set_position(done as u64);
-        })
-        .await;
+    let results = client.get_packages(&package_names, || progress.inc(1));
     progress.finish_and_clear();
 
     let mut package_infos: HashMap<String, _> = HashMap::new();
@@ -316,7 +310,7 @@ async fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     Ok(())
 }
 
-async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
+fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let project_path = args.project_path();
 
     if !project_path.exists() {
@@ -437,12 +431,7 @@ async fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     packages.dedup();
 
     let progress = progress_bar(packages.len() as u64);
-    let pb = progress.clone();
-    let results = client
-        .get_packages(&packages, move |done, _total| {
-            pb.set_position(done as u64);
-        })
-        .await;
+    let results = client.get_packages(&packages, || progress.inc(1));
     progress.finish_and_clear();
 
     // Build package info map

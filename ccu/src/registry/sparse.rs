@@ -6,22 +6,14 @@
 
 use super::{RegistryCheck, RegistryUnavailable};
 use crate::source::RegistryId;
+use check_updates_core::concurrent::{TaskPanic, run_bounded};
 use check_updates_core::fetch::{
-    FetchClient, FetchError, FetchErrorKind, Registry, Release, Withdrawal, classify_status,
-    classify_transport, package_info,
+    FetchClient, FetchError, FetchErrorKind, Registry, Release, StatusCode, Withdrawal,
+    classify_status, package_info,
 };
 use check_updates_core::{PackageInfo, Version};
-use reqwest::StatusCode;
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
-
-/// A reqwest error with any URL stripped, safe to print.
-fn safe_error(error: reqwest::Error) -> String {
-    error.without_url().to_string()
-}
 
 /// The Cargo index path for a crate name: `1/a`, `2/ab`, `3/a/abc`,
 /// `ab/cd/abcd`. `None` for a name this reader will not place.
@@ -155,115 +147,81 @@ impl SparseClient {
     ///
     /// Every request in the call, configs and crates across all indexes,
     /// shares one budget of `Registry::Sparse.concurrency()` requests in
-    /// flight, each holding its permit until its body is read. Every planned
-    /// `(index, crate)` gets exactly one answer, and `tick` is called once per
-    /// answer as it is recorded, so a progress bar sized to the planned
-    /// crates finishes exactly.
-    pub async fn check_all(
+    /// flight, each counted until its body is read: all configs are settled
+    /// before the first crate is requested. Every planned `(index, crate)`
+    /// gets exactly one answer, and `tick` is called once per settled answer,
+    /// so a progress bar sized to the planned crates finishes exactly.
+    pub fn check_all(
         &self,
         indexes: HashMap<RegistryId, BTreeSet<String>>,
         tick: impl Fn(u64),
     ) -> SparseAnswers {
         // Keys are unique by type, so every planned lookup is answered once.
         let indexes: Vec<_> = indexes.into_iter().collect();
-        let budget = Arc::new(Semaphore::new(Registry::Sparse.concurrency()));
-        let mut answers: SparseAnswers = HashMap::new();
+        let limit = Registry::Sparse.concurrency();
+        let panicked = |name: &str, panic: &TaskPanic| {
+            RegistryCheck::Failed(FetchError::new(
+                name,
+                FetchErrorKind::TaskFailed,
+                format!("lookup for '{name}' {panic}"),
+            ))
+        };
 
-        let mut gates = JoinSet::new();
-        for (position, (registry, _)) in indexes.iter().enumerate() {
-            let client = self.clone();
-            let registry = registry.clone();
-            let budget = Arc::clone(&budget);
-            gates.spawn(async move {
-                let _permit = budget.acquire_owned().await;
-                (position, client.gate(&registry).await)
-            });
-        }
-        let mut open = Vec::new();
-        while let Some(joined) = gates.join_next().await {
-            // A task that panicked loses its position; the final sweep below
-            // settles every crate of its index as a failed lookup.
-            let Ok((position, gate)) = joined else {
-                continue;
-            };
-            let (registry, names) = &indexes[position];
+        let gates = run_bounded(
+            &indexes,
+            limit,
+            |(registry, _)| self.gate(registry),
+            |position, gate| {
+                // Any other gate settles every crate of its index.
+                if !matches!(gate, Ok(Gate::Open)) {
+                    tick(indexes[position].1.len() as u64);
+                }
+            },
+        );
+        let mut answers: SparseAnswers = HashMap::new();
+        let mut lookups = Vec::new();
+        for ((registry, names), gate) in indexes.iter().zip(&gates) {
             let settled = answers.entry(registry.clone()).or_default();
             for name in names {
-                let answer = match &gate {
-                    Gate::Open => break,
-                    Gate::Closed(reason) => RegistryCheck::NotChecked(reason.clone()),
-                    Gate::Failed(kind, detail) => {
+                let answer = match gate {
+                    Ok(Gate::Open) => {
+                        lookups.push((registry, name));
+                        continue;
+                    }
+                    Ok(Gate::Closed(reason)) => RegistryCheck::NotChecked(reason.clone()),
+                    Ok(Gate::Failed(kind, detail)) => {
                         RegistryCheck::Failed(FetchError::new(name.as_str(), *kind, detail))
                     }
+                    Err(panic) => panicked(name, panic),
                 };
                 settled.insert(name.clone(), answer);
             }
-            if matches!(gate, Gate::Open) {
-                open.push(position);
-                continue;
-            }
-            tick(names.len() as u64);
         }
 
-        let mut lookups = JoinSet::new();
-        open.sort_unstable();
-        for position in open {
-            let (registry, names) = &indexes[position];
-            for name in names {
-                let client = self.clone();
-                let registry = registry.clone();
-                let name = name.clone();
-                let budget = Arc::clone(&budget);
-                lookups.spawn(async move {
-                    let _permit = budget.acquire_owned().await;
-                    let check = client.check_one(&registry, &name).await;
-                    (registry, name, check)
-                });
-            }
-        }
-        while let Some(joined) = lookups.join_next().await {
-            let Ok((registry, name, check)) = joined else {
-                continue;
-            };
-            answers.entry(registry).or_default().insert(name, check);
-            tick(1);
-        }
-
-        // Settle anything a panicked or cancelled task left unanswered.
-        for (registry, names) in &indexes {
-            let settled = answers.entry(registry.clone()).or_default();
-            for name in names {
-                if !settled.contains_key(name) {
-                    settled.insert(
-                        name.clone(),
-                        RegistryCheck::Failed(FetchError::new(
-                            name.as_str(),
-                            FetchErrorKind::TaskFailed,
-                            format!("lookup for '{name}' did not complete"),
-                        )),
-                    );
-                    tick(1);
-                }
-            }
+        let checks = run_bounded(
+            &lookups,
+            limit,
+            |(registry, name)| self.check_one(registry, name),
+            |_, _| tick(1),
+        );
+        for ((registry, name), check) in lookups.into_iter().zip(checks) {
+            let check = check.unwrap_or_else(|panic| panicked(name, &panic));
+            answers
+                .entry(registry.clone())
+                .or_default()
+                .insert(name.clone(), check);
         }
         answers
     }
 
     /// Read the index's `config.json` and decide whether its crates may be
     /// requested.
-    async fn gate(&self, registry: &RegistryId) -> Gate {
-        let client = match self.client.get("config.json") {
-            Ok(client) => client,
-            Err(error) => return Gate::Failed(error.kind, error.detail),
-        };
+    fn gate(&self, registry: &RegistryId) -> Gate {
         let config_url = format!("{}/config.json", registry.base());
-        let response = match client.get(&config_url).send().await {
+        let response = match self.client.get(&config_url) {
             Ok(response) => response,
             Err(error) => {
-                return Gate::Failed(
-                    classify_transport(&error),
-                    format!("config.json request failed: {}", safe_error(error)),
-                );
+                return Gate::Failed(error.kind, format!("config.json request failed: {error}"));
             }
         };
         let status = response.status();
@@ -280,12 +238,12 @@ impl SparseClient {
             );
         }
 
-        let config = match response.json::<serde_json::Value>().await {
+        let config = match response.json::<serde_json::Value>() {
             Ok(config) => config,
             Err(error) => {
                 return Gate::Failed(
-                    classify_transport(&error),
-                    format!("config.json could not be read: {}", safe_error(error)),
+                    error.kind,
+                    format!("config.json could not be read: {error}"),
                 );
             }
         };
@@ -308,24 +266,20 @@ impl SparseClient {
         }
     }
 
-    async fn check_one(&self, registry: &RegistryId, name: &str) -> RegistryCheck {
+    fn check_one(&self, registry: &RegistryId, name: &str) -> RegistryCheck {
         let Some(path) = index_path(name) else {
             return RegistryCheck::NotChecked(RegistryUnavailable::InvalidCrateName(
                 name.to_string(),
             ));
         };
         let url = format!("{}/{path}", registry.base());
-        let client = match self.client.get(name) {
-            Ok(client) => client,
-            Err(error) => return RegistryCheck::Failed(error),
-        };
-        let response = match client.get(&url).send().await {
+        let response = match self.client.get(&url) {
             Ok(r) => r,
             Err(e) => {
                 return RegistryCheck::Failed(FetchError::new(
                     name,
-                    classify_transport(&e),
-                    format!("index request for '{name}' failed: {}", safe_error(e)),
+                    e.kind,
+                    format!("index request for '{name}' failed: {e}"),
                 ));
             }
         };
@@ -350,16 +304,14 @@ impl SparseClient {
                 format!("'{name}' request failed with status {status}"),
             ));
         }
-        match response.text().await {
+        match response.text() {
             Ok(body) => match parse_index_file(name, &body, self.include_prerelease) {
                 Ok(info) => RegistryCheck::Checked(Box::new(info)),
                 Err(e) => RegistryCheck::Failed(e),
             },
-            Err(e) => RegistryCheck::Failed(FetchError::new(
-                name,
-                classify_transport(&e),
-                format!("'{name}': {}", safe_error(e)),
-            )),
+            Err(e) => {
+                RegistryCheck::Failed(FetchError::new(name, e.kind, format!("'{name}': {e}")))
+            }
         }
     }
 }
@@ -425,11 +377,9 @@ mod tests {
         // All indexes in one call: answers stay keyed by index even though
         // their requests run concurrently.
         let ticks = AtomicU64::new(0);
-        let results = client
-            .check_all(indexes, |n| {
-                ticks.fetch_add(n, Ordering::Relaxed);
-            })
-            .await;
+        let results = client.check_all(indexes, |n| {
+            ticks.fetch_add(n, Ordering::Relaxed);
+        });
         assert_eq!(ticks.load(Ordering::Relaxed), expectations.len() as u64);
         for (registry, status, endpoint, expected) in expectations {
             assert!(
@@ -478,17 +428,15 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
         let ticks = AtomicU64::new(0);
-        let results = SparseClient::new(false)
-            .check_all(
-                HashMap::from([
-                    (open.clone(), names(&["aaaa", "bbbb", "cccc", "bad.name"])),
-                    (private.clone(), names(&["aaaa", "dddd"])),
-                ]),
-                |n| {
-                    ticks.fetch_add(n, Ordering::Relaxed);
-                },
-            )
-            .await;
+        let results = SparseClient::new(false).check_all(
+            HashMap::from([
+                (open.clone(), names(&["aaaa", "bbbb", "cccc", "bad.name"])),
+                (private.clone(), names(&["aaaa", "dddd"])),
+            ]),
+            |n| {
+                ticks.fetch_add(n, Ordering::Relaxed);
+            },
+        );
         assert_eq!(ticks.load(Ordering::Relaxed), 6);
         for name in ["aaaa", "bbbb", "cccc"] {
             assert!(matches!(results[&open][name], RegistryCheck::Checked(_)));

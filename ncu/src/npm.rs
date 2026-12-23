@@ -1,15 +1,13 @@
 use check_updates_core::PackageInfo;
+use check_updates_core::concurrent::run_bounded;
 use check_updates_core::fetch::{
-    FetchClient, Registry, Release, Withdrawal, classify_status, classify_transport, package_info,
+    FetchClient, Registry, Release, StatusCode, Withdrawal, classify_status, package_info,
 };
 use check_updates_core::types::{PackageId, Source};
-use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Semaphore;
+use url::Url;
 
 pub use check_updates_core::fetch::{FetchError, FetchErrorKind};
 
@@ -74,9 +72,9 @@ impl NpmClient {
     /// user-visible feature for bandwidth. Conditional requests need a cache
     /// store this workspace does not have; see
     /// `ccu/src/registry/cratesio.rs::get_package`.
-    pub async fn get_package(
+    pub fn get_package(
         &self,
-        package: PackageId<Source, &str>,
+        package: &PackageId<Source, &str>,
     ) -> std::result::Result<PackageInfo, FetchError> {
         let name = package.name;
         if package.source != Source::Npm {
@@ -88,20 +86,13 @@ impl NpmClient {
         }
         let url = format!("{}/{}", self.base_url, encode_package_name(name));
 
-        let response = self
-            .client
-            .get(name)?
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| {
-                FetchError::new(
-                    name,
-                    classify_transport(&e),
-                    format!("Failed to fetch package '{name}': {}", e.without_url()),
-                )
-            })?;
+        let response = self.client.get(&url).map_err(|e| {
+            FetchError::new(
+                name,
+                e.kind,
+                format!("Failed to fetch package '{name}': {e}"),
+            )
+        })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -118,14 +109,11 @@ impl NpmClient {
             return Err(FetchError::new(name, kind, detail));
         }
 
-        let data: NpmPackageResponse = response.json().await.map_err(|e| {
+        let data: NpmPackageResponse = response.json().map_err(|e| {
             FetchError::new(
                 name,
-                classify_transport(&e),
-                format!(
-                    "Failed to read npm response for '{name}': {}",
-                    e.without_url()
-                ),
+                e.kind,
+                format!("Failed to read npm response for '{name}': {e}"),
             )
         })?;
 
@@ -178,67 +166,44 @@ impl NpmClient {
         package_info(Registry::Npm, name, releases, self.include_prerelease)
     }
 
-    /// Get multiple packages concurrently with progress callback and rate limiting
-    pub async fn get_packages(
+    /// Get multiple packages concurrently, in the order requested. `tick` is
+    /// called once per package as its lookup completes.
+    pub fn get_packages(
         &self,
         packages: &[PackageId<Source, String>],
-        progress_callback: impl Fn(usize, usize) + Send + Sync + 'static,
+        tick: impl Fn(),
     ) -> Vec<(String, std::result::Result<PackageInfo, FetchError>)> {
-        let total = packages.len();
-        let progress_callback = Arc::new(progress_callback);
-        let semaphore = Arc::new(Semaphore::new(Registry::Npm.concurrency()));
-        // Completions arrive out of order under the semaphore, so
-        // report a real completion count, not a spawn index.
-        let completed = Arc::new(AtomicUsize::new(0));
-
-        let mut tasks = Vec::new();
-
-        for package in packages {
-            let client = self.clone();
-            let package = package.clone();
-            let semaphore = Arc::clone(&semaphore);
-            let callback = Arc::clone(&progress_callback);
-            let completed = Arc::clone(&completed);
-
-            let task = tokio::spawn(async move {
-                let _permit = semaphore.acquire().await.expect("semaphore closed");
-                let result = client
-                    .get_package(PackageId {
-                        source: package.source,
-                        name: &package.name,
-                    })
-                    .await;
-                callback(completed.fetch_add(1, Ordering::SeqCst) + 1, total);
-                (package.name, result)
-            });
-
-            tasks.push(task);
-        }
-
-        // Zipping with the requests keeps the package name available even when the
-        // task panicked (this used to be the literal "unknown").
-        let mut results = Vec::new();
-        for (package, task) in packages.iter().zip(tasks) {
-            let name = &package.name;
-            match task.await {
-                Ok(result) => results.push(result),
-                Err(e) => results.push((
-                    name.clone(),
+        let outcomes = run_bounded(
+            packages,
+            Registry::Npm.concurrency(),
+            |package| {
+                self.get_package(&PackageId {
+                    source: package.source.clone(),
+                    name: &package.name,
+                })
+            },
+            |_, _| tick(),
+        );
+        packages
+            .iter()
+            .zip(outcomes)
+            .map(|(package, outcome)| {
+                let name = &package.name;
+                let result = outcome.unwrap_or_else(|panic| {
                     Err(FetchError::new(
                         name.clone(),
                         FetchErrorKind::TaskFailed,
-                        format!("Task for '{name}' failed: {e}"),
-                    )),
-                )),
-            }
-        }
-
-        results
+                        format!("Task for '{name}' {panic}"),
+                    ))
+                });
+                (name.clone(), result)
+            })
+            .collect()
     }
 }
 
 /// The known public npm endpoints used by npm and Yarn.
-pub(crate) fn is_public_registry_host(url: &reqwest::Url) -> bool {
+pub(crate) fn is_public_registry_host(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && matches!(
             url.host_str(),
@@ -271,11 +236,10 @@ mod tests {
         let client = NpmClient::new(false).with_base_url(&format!("{}/packages/", server.uri()));
 
         let info = client
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::Npm,
                 name: "demo",
             })
-            .await
             .unwrap();
         assert_eq!(
             info.latest(&PrereleasePolicy::default())
@@ -297,11 +261,10 @@ mod tests {
         let client = NpmClient::new(false).with_base_url(&format!("{}/packages", server.uri()));
 
         let error = client
-            .get_package(PackageId {
+            .get_package(&PackageId {
                 source: Source::Npm,
                 name: "missing",
             })
-            .await
             .unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::NotFound);
         assert_eq!(error.package, "missing");

@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **JSON:** project reports from `ccu`, `ncu`, and `pcu` carry a top-level `writes` array with one entry per declaration submitted under `-u`: its `declaration` (`file`, `start`, `end`) and a `status` of `written`, `unchanged`, `failed` (with `reason`), or `skipped`. It is emitted even when a write fails, and the process still exits nonzero.
 
 ### Changed
+- HTTP and TLS use the pure-Rust `straumr` crates instead of `reqwest` and OpenSSL, so building and running the tools no longer needs an OpenSSL library. Certificates are still checked against the system's trusted roots, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` still apply. Responses are now requested compressed. A redirect from HTTPS to plain HTTP is no longer followed, a proxy variable that cannot be parsed fails the requests it covers instead of being ignored, and loopback addresses bypass the proxy.
+- Network failures say what went wrong (a refused connection, a certificate problem) instead of only that the request could not be sent.
+- The minimum supported Rust version is 1.95.
 - `ccu -g` GitHub requests use the shared HTTP client, current tool version, and 30-second timeout.
 - Registry requests from `ccu`, `pcu`, and `ncu` identify the tool and its current version in the user agent.
 - `ncu` uses the same progress bar as `ccu` and `pcu`, so it now shows elapsed time and ETA.

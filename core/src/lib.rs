@@ -1,3 +1,4 @@
+pub mod concurrent;
 pub mod fetch;
 pub mod fs;
 pub mod global;
