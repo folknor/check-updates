@@ -36,7 +36,23 @@ struct NpmPackageResponse {
 
 #[derive(Debug, Deserialize)]
 struct NpmRelease {
-    deprecated: Option<String>,
+    /// Usually a message, but the registry also serves booleans.
+    #[serde(default)]
+    deprecated: Value,
+}
+
+impl NpmRelease {
+    /// npm tests the field for truthiness: an empty message undoes a
+    /// deprecation, and `false` never was one.
+    fn is_deprecated(&self) -> bool {
+        match &self.deprecated {
+            Value::Null => false,
+            Value::Bool(deprecated) => *deprecated,
+            Value::String(message) => !message.is_empty(),
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            Value::Array(_) | Value::Object(_) => true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -152,15 +168,10 @@ impl NpmClient {
                 format!("npm response for '{name}' is missing the versions map"),
             )
         })?;
-        // npm uses an empty deprecation message to undo a deprecation.
         let releases = versions.iter().map(|(version, release)| Release {
             version,
             published_at: data.time.get(version).and_then(Value::as_str),
-            withdrawal: release
-                .deprecated
-                .as_deref()
-                .filter(|message| !message.is_empty())
-                .map(|_| Withdrawal::Deprecated),
+            withdrawal: release.is_deprecated().then_some(Withdrawal::Deprecated),
         });
         // Only eligible entries in the versions map can supply update targets.
         package_info(Registry::Npm, name, releases, self.include_prerelease)
@@ -426,6 +437,28 @@ mod tests {
             info.withdrawal(&"3.0.0".parse().expect("valid version")),
             Some(Withdrawal::Deprecated)
         );
+    }
+
+    #[test]
+    fn deprecated_can_be_a_boolean() {
+        let json = r#"{
+            "name": "demo",
+            "versions": {
+                "1.0.0": {"deprecated": null},
+                "1.1.0": {"deprecated": false},
+                "1.2.0": {"deprecated": true}
+            }
+        }"#;
+        let info = NpmClient::new(false)
+            .build_package_info("demo", fixture(json))
+            .expect("eligible releases");
+        assert_eq!(
+            info.latest(&PrereleasePolicy::default())
+                .expect("eligible release")
+                .original,
+            "1.1.0"
+        );
+        assert_eq!(info.candidates(&PrereleasePolicy::default()).count(), 2);
     }
 
     #[test]
