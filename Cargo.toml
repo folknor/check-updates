@@ -42,6 +42,12 @@ tokio = { version = "1.52.3", features = ["rt", "macros"] }
 brace-expansion = "0.1.1"
 regex = "1"
 
+# Tuned for build time, not runtime speed: these tools spend their time waiting
+# on registries, and they are rebuilt and installed often.
+[profile.release]
+opt-level = 1
+incremental = true
+
 [workspace.lints.clippy]
 # Style: modern idiomatic Rust
 uninlined_format_args = "deny"
