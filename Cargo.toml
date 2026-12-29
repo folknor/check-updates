@@ -19,8 +19,8 @@ thiserror = "2"
 anyhow = "1.0.102"
 
 # HTTP client: blocking, system certificate roots, proxies from the environment
-straumr-http = { version = "0.0.1", default-features = false, features = ["blocking", "high-level-client", "system-trust"] }
-straumr-proxy = { version = "0.0.1", default-features = false, features = ["http-connector", "system-trust"] }
+straumr-http = { version = "0.0.2", default-features = false, features = ["blocking", "high-level-client", "system-trust"] }
+straumr-proxy = { version = "0.0.2", default-features = false, features = ["http-connector", "system-trust"] }
 url = "2"
 
 # CLI

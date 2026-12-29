@@ -5,12 +5,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use straumr_http::http::HeaderValue;
-use straumr_http::straumr_tls::SystemTrust;
+use straumr_http::straumr_tls::{SystemTrust, tls::Trust};
 use straumr_http::{
-    BlockingClient, BlockingResponse, BufferedBytes, ClientLimits, Config, ErrorKind, Redirect,
-    Request, TlsPolicy,
+    BlockingClient, BlockingResponse, BufferedBytes, ClientLimits, Config, ErrorKind,
+    NonZeroDuration, Redirect, Request, TlsPolicy,
 };
-use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
+use straumr_proxy::{HttpConnector, ProxyConnector, Resolver, SettingsSource};
 
 pub use straumr_http::StatusCode;
 
@@ -234,18 +234,22 @@ fn system_trust() -> Result<SystemTrust, String> {
 }
 
 fn build_client(user_agent: &str) -> Result<BlockingClient, String> {
-    let trust = system_trust()?;
+    let tls = TlsPolicy::with_trust(Trust::system(&system_trust()?));
     // Only the proxy environment variables count, not desktop settings.
-    let proxies = ProxyConnector::new(Resolver::builder().system(false).build())
+    let resolver = Resolver::builder()
+        .settings(SettingsSource::Disabled)
+        .build();
+    let proxies = ProxyConnector::new(resolver)
         .with_timeout(REQUEST_TIMEOUT)
-        .with_proxy_tls(TlsPolicy::with_system_trust(trust.clone()))
-        .with_origin_tls(TlsPolicy::with_system_trust(trust));
+        .with_proxy_tls(tls.clone())
+        .with_origin_tls(tls);
     let config = Config {
         limits: ClientLimits {
             buffered_body: BufferedBytes(MAX_RESPONSE_BYTES),
             ..ClientLimits::default()
         },
-        connect_timeout: REQUEST_TIMEOUT,
+        connect_timeout: NonZeroDuration::new(REQUEST_TIMEOUT)
+            .expect("request timeout is positive"),
         total_timeout: REQUEST_TIMEOUT,
         connector: Arc::new(HttpConnector::new(proxies).forward_http()),
         redirects: Redirect::Follow(MAX_REDIRECTS),
