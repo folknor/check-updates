@@ -108,7 +108,11 @@ impl<'a> Row<'a> {
         let declaration_blocker = self.check.dependency.declaration_blocker();
         if matches!(
             declaration_blocker,
-            Some(UpdateBlocker::HashPinned | UpdateBlocker::Unlocatable)
+            Some(
+                UpdateBlocker::HashPinned
+                    | UpdateBlocker::Unlocatable
+                    | UpdateBlocker::OutsideProject
+            )
         ) {
             return declaration_blocker;
         }
@@ -117,6 +121,9 @@ impl<'a> Row<'a> {
         }
         if declaration_blocker.is_some() {
             return declaration_blocker;
+        }
+        if self.check.current_version().is_none() {
+            return Some(UpdateBlocker::MissingBaseline);
         }
         if candidate.spec().is_some() || self.writes_forced_target(candidate) {
             return None;

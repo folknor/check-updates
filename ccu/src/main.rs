@@ -196,6 +196,7 @@ fn installed_versions(
     lock_path: Option<&Path>,
     declarations: &[(&Declaration, &CargoSource, RegistryCheck)],
     redirection: &Redirection,
+    other_consumers: &[Declaration],
 ) -> Vec<Installed> {
     let lock = if let Some(path) = lock_path {
         match CargoLock::parse(path) {
@@ -217,56 +218,72 @@ fn installed_versions(
     };
     let patched = redirection.may_patch();
 
-    // Per consumer entry.
-    let per_entry: Vec<Option<Installed>> = declarations
+    // Only selected declarations get registry queries and report rows. A
+    // sibling that inherits the same line contributes lock evidence only.
+    let mut consumers: HashMap<CargoDeclaration<'_>, Vec<&str>> = HashMap::new();
+    for d in declarations
         .iter()
-        .map(|(d, expected, _)| {
-            let consumer = d.consumer.as_deref()?;
-            Some(Installed::from(lock.installed(&LockRequest {
-                consumer,
-                crate_name: &d.dep.name,
-                requirement: &d.requirement,
-                expected,
-                patched,
-            })))
-        })
-        .collect();
-
-    // Aggregate by write declaration.
-    let mut by_identity: HashMap<CargoDeclaration<'_>, Vec<&Installed>> = HashMap::new();
-    for ((d, _, _), installed) in declarations.iter().zip(&per_entry) {
-        if let Some(installed) = installed {
-            by_identity
+        .map(|(d, _, _)| *d)
+        .chain(other_consumers)
+    {
+        if let Some(consumer) = d.consumer.as_deref() {
+            consumers
                 .entry(dependency_identity(&d.dep))
                 .or_default()
-                .push(installed);
+                .push(consumer);
         }
     }
+
+    let mut resolved = HashMap::new();
     declarations
         .iter()
-        .map(|(d, _, _)| {
-            let Some(results) = by_identity.get(&dependency_identity(&d.dep)) else {
-                return Installed::Unknown(UnknownReason::ConsumerMissing(
-                    "no package in the workspace consumes this declaration".to_string(),
-                ));
-            };
-            let first = results[0];
-            if results.iter().all(|r| *r == first) {
-                return first.clone();
-            }
-            let reasons: Vec<String> = results
-                .iter()
-                .map(|r| match r {
-                    Installed::Locked(v) => format!("locked at {v}"),
-                    other => other.unknown_reason().unwrap_or("declared").to_string(),
+        .map(|(d, expected, _)| {
+            let identity = dependency_identity(&d.dep);
+            resolved
+                .entry(identity)
+                .or_insert_with_key(|key| {
+                    let Some(names) = consumers.get(key) else {
+                        return Installed::Unknown(UnknownReason::ConsumerMissing(
+                            "no package in the workspace consumes this declaration".to_string(),
+                        ));
+                    };
+                    let mut versions = BTreeSet::new();
+                    let mut unknown = Vec::new();
+                    for consumer in names {
+                        match lock.installed(&LockRequest {
+                            consumer,
+                            crate_name: &d.dep.name,
+                            requirement: &d.requirement,
+                            expected,
+                            patched,
+                        }) {
+                            Ok(version) => {
+                                versions.insert(version);
+                            }
+                            Err(reason) => unknown.push(reason),
+                        }
+                    }
+                    // Only distinct proven versions disagree. Missing evidence from
+                    // two consumers can have different text for the same cause.
+                    if versions.len() > 1 {
+                        let reasons = versions
+                            .iter()
+                            .map(|v| format!("locked at {v}"))
+                            .collect::<Vec<_>>();
+                        return Installed::Unknown(UnknownReason::MembersDisagree(format!(
+                            "workspace members disagree about this declaration: {}",
+                            reasons.join("; ")
+                        )));
+                    }
+                    if let Some(reason) = unknown
+                        .into_iter()
+                        .min_by(|a, b| a.message().cmp(b.message()))
+                    {
+                        return Installed::Unknown(reason);
+                    }
+                    Installed::Locked(versions.pop_first().expect("at least one consumer"))
                 })
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            Installed::Unknown(UnknownReason::MembersDisagree(format!(
-                "workspace members disagree about this declaration: {}",
-                reasons.join("; ")
-            )))
+                .clone()
         })
         .collect()
 }
@@ -348,7 +365,7 @@ fn main() -> Result<()> {
     let update_mode = UpdateMode::from_flags(args.minor, args.force);
 
     if args.global {
-        run_global_mode(&args)
+        run_global_mode(&args, update_mode)
     } else {
         run_project_mode(&args, update_mode)
     }
@@ -366,11 +383,9 @@ fn join<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, 
     })
 }
 
-fn run_global_mode(args: &Args) -> Result<()> {
-    if args.update && !args.json {
-        println!(
-            "Note: --update flag is ignored in global mode. Commands will be shown instead.\n"
-        );
+fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
+    if args.update {
+        eprintln!("warning: --update is ignored in global mode");
     }
 
     // 1. Discover installed crates from ~/.cargo/.crates.toml
@@ -427,7 +442,8 @@ fn run_global_mode(args: &Args) -> Result<()> {
 
     let checks: Vec<GlobalCheck> = packages
         .into_iter()
-        .map(|package| {
+        .enumerate()
+        .map(|(index, package)| {
             let verdict = match &package.origin {
                 Origin::Registry => match cratesio_result.get(&package.name) {
                     Some(RegistryCheck::NotChecked(RegistryUnavailable::Authentication)) => {
@@ -444,7 +460,7 @@ fn run_global_mode(args: &Args) -> Result<()> {
                             Some(RegistryCheck::Checked(info)) => Some(info.as_ref()),
                             _ => None,
                         },
-                        false,
+                        update_mode == UpdateMode::Minor,
                         RequirementSyntax::Cargo,
                     ),
                 },
@@ -452,11 +468,11 @@ fn run_global_mode(args: &Args) -> Result<()> {
                     reason: "installed from an alternate Cargo registry",
                 },
                 Origin::Git { .. } => git_statuses
-                    .get(&package.name)
+                    .get(&index)
                     .cloned()
                     .unwrap_or_else(|| Verdict::unknown("git check did not complete")),
                 Origin::Path { .. } => path_statuses
-                    .get(&package.name)
+                    .get(&index)
                     .cloned()
                     .unwrap_or_else(|| Verdict::unknown("path check did not complete")),
             };
@@ -638,19 +654,38 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     if !args.json {
         print_fetch_failures(&fetch_failures);
     }
-    let installed = installed_versions(workspace.lockfile.as_deref(), &checked, &redirection);
+    let mut other_consumers = Vec::new();
+    if checked
+        .iter()
+        .any(|(d, _, _)| d.dep.section.as_deref() == Some("workspace.dependencies"))
+    {
+        for manifest in &workspace.other_manifests {
+            let (parsed, _) = cargo_toml_parser.parse_snapshot(manifest);
+            other_consumers.extend(
+                parsed
+                    .into_iter()
+                    .filter(|d| d.dep.section.as_deref() == Some("workspace.dependencies")),
+            );
+        }
+    }
+    let installed = installed_versions(
+        workspace.lockfile.as_deref(),
+        &checked,
+        &redirection,
+        &other_consumers,
+    );
     let resolver = DependencyResolver::new();
     let mut checks = Vec::new();
     let mut warned = HashSet::new();
     for ((declaration, _, answer), installed) in checked.into_iter().zip(installed) {
         let dependency = &declaration.dep;
         if let Some(reason) = installed.unknown_reason()
-            && !args.json
             && warned.insert((dependency.package_id(), reason.to_string()))
         {
             eprintln!(
-                "warning: installed version unknown for {}: {reason}",
-                dependency.name
+                "warning: installed version unknown for {} ({}): {reason}",
+                dependency.name,
+                dependency.source.registry_label().unwrap_or("crates.io")
             );
         }
         // A crate its registry never answered for keeps a check of its own
@@ -710,16 +745,11 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     });
 
     let renderer = TableRenderer::new(true);
-    if args.update && table.is_empty() {
-        println!("No dependencies updated.");
-    } else {
-        let header = if args.update {
-            "Dependencies updated:"
-        } else {
-            "Outdated dependencies:"
-        };
-        renderer.render_deduped(&table, header);
-    }
+    renderer.render_project(
+        &table,
+        args.update,
+        !not_checked.is_empty() || !fetch_failures.is_empty(),
+    );
     if args.update {
         renderer.render_withdrawals_without_updates(&rows, &written);
     }

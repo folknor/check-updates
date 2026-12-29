@@ -738,6 +738,10 @@ dependencies: []
         assert_eq!(dependencies.len(), 2);
         for dependency in &dependencies {
             assert!(!dependency.location.as_ref().unwrap().is_writable());
+            assert_eq!(
+                dependency.declaration_blocker(),
+                Some(check_updates_core::types::UpdateBlocker::OutsideProject)
+            );
         }
     }
 }

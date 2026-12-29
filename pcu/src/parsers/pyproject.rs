@@ -96,6 +96,10 @@ impl Manifest<'_> {
             let location = literal
                 .and_then(|literal| {
                     let span = req.specifier_span.clone()?;
+                    // PEP 508 offsets refer to decoded text. An escape
+                    // before or inside the specifier can move either end.
+                    // Keep the declaration identity until both raw offsets
+                    // are proven. Escapes after the specifier are harmless.
                     if !self.text[literal.clone()].starts_with(requirement?.get(..span.end)?) {
                         return None;
                     }
@@ -124,6 +128,9 @@ impl Manifest<'_> {
     /// pcu's own environment are deliberately not read: they do not say which
     /// configuration resolved the project, and seeding the source from them
     /// would also skip a lock that records the registry each pin came from.
+    /// Without a lock we still report against the project's settings.
+    /// Predicting a future install would require an explicit installer
+    /// and the configuration effective for that invocation.
     fn index_source(&self, name: &str, section: &str) -> Source {
         // A member's entry shadows the workspace root's whole entry.
         let entry = [&self.uv.member_sources, &self.uv.root_sources]

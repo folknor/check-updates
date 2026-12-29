@@ -33,13 +33,17 @@ If `PATH` is omitted, the current directory is scanned.
 | Flag | Description |
 |------|-------------|
 | `-u` | Update dependency files (patch only by default) |
-| `-m` | Include minor updates (use with -u) |
+| `-m` | Include minor updates with `-um`. With `-g`, target the newest eligible registry release in the installed major series. |
 | `-f` | Force update to absolute latest |
 | `-p` | Include pre-release versions |
 | `-g` | Global mode |
 | `--json` | Emit machine-readable JSON on stdout (see each crate's README for the schema) |
 
-Combine flags: `-um` for patch+minor, `-uf` for everything.
+Project mode requires `-u` with `-m` or `-f`. Global mode takes no project path,
+ignores `-u` with a warning and lets `-f` override `-m`. For global registry
+checks, JSON reports the highest eligible release in `latest` and
+`latest_version`. Use `verdict.target` for the selected release under `-m`.
+An unavailable series has no target.
 
 ## Notes
 

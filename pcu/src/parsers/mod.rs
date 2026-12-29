@@ -35,26 +35,20 @@ pub(crate) fn parent_dir(path: &Path) -> &Path {
 pub(crate) struct ManifestFile {
     pub text: String,
     source: Option<ManifestSource>,
-    writable: bool,
 }
 
 impl ManifestFile {
     pub fn read(path: &Path) -> anyhow::Result<Self> {
         let canonical = path.canonicalize().ok();
-        let writable = match (&canonical, parent_dir(path).canonicalize()) {
-            (Some(file), Ok(project)) => file.starts_with(project),
-            _ => false,
-        };
+        let project = parent_dir(path).canonicalize().ok();
         // Read, identify and bound the same resolved file.
         let target = canonical.as_deref().unwrap_or(path);
         let text = std::fs::read_to_string(target)
             .with_context(|| format!("Failed to read file: {}", path.display()))?;
-        let source = canonical.and_then(|file| ManifestSource::new(&file, &text));
-        Ok(Self {
-            text,
-            source,
-            writable,
-        })
+        let source = canonical
+            .zip(project)
+            .map(|(file, root)| ManifestSource::from_resolved(file, &text).within(&root));
+        Ok(Self { text, source })
     }
 
     /// A writable location, or identity only for a file outside the project.
@@ -63,12 +57,7 @@ impl ManifestFile {
         span: Range<usize>,
         syntax: RequirementSyntax,
     ) -> Option<RequirementLocation> {
-        let source = self.source.as_ref()?;
-        if self.writable {
-            source.locate(span, syntax)
-        } else {
-            source.identify(span)
-        }
+        self.source.as_ref()?.locate(span, syntax)
     }
 
     pub fn identify(&self, span: Range<usize>) -> Option<RequirementLocation> {

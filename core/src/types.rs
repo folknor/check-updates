@@ -141,6 +141,13 @@ impl Dependency {
             return Some(UpdateBlocker::HashPinned);
         }
 
+        if self
+            .location
+            .as_ref()
+            .is_some_and(|loc| loc.outside_project)
+        {
+            return Some(UpdateBlocker::OutsideProject);
+        }
         match &self.version_spec {
             VersionSpec::Complex(_) => Some(UpdateBlocker::UnmodellableSpec),
             VersionSpec::Any => Some(UpdateBlocker::UnconstrainedSpec),
@@ -214,10 +221,15 @@ pub enum UpdateBlocker {
     NoWritableTarget,
     /// The installed version could not be proven (see [`Installed::Unknown`]),
     /// so there is no baseline to compute a safe rewrite from. The row still
-    /// names latest; reinstalling or fixing the lock file makes it writable.
+    /// names latest. Overrides or several plausible matches can leave even a
+    /// freshly generated lock ambiguous.
     UnknownInstalled,
+    /// No locked version and no declared floor.
+    MissingBaseline,
     /// The parser has no proven requirement span for writing.
     Unlocatable,
+    /// The manifest resolves outside the project directory.
+    OutsideProject,
     /// A pip requirement carries artifact hashes for its existing version.
     HashPinned,
 }
@@ -230,7 +242,9 @@ impl UpdateBlocker {
             UpdateBlocker::UnmodellableSpec => "[not updatable: spec]",
             UpdateBlocker::UnconstrainedSpec => "[not updatable: no constraint]",
             UpdateBlocker::NoWritableTarget => "[not updatable: no target]",
+            UpdateBlocker::MissingBaseline => "[not updatable: no baseline]",
             UpdateBlocker::UnknownInstalled => "[not updatable: installed unknown]",
+            UpdateBlocker::OutsideProject => "[not updatable: outside project]",
             UpdateBlocker::Unlocatable => "[not updatable: declaration unlocated]",
             UpdateBlocker::HashPinned => "[not updatable: hash pinned]",
         }
@@ -250,14 +264,18 @@ impl UpdateBlocker {
             UpdateBlocker::NoWritableTarget => {
                 "the target could not be expressed in this declaration's own syntax, so the update leaves it alone"
             }
+            UpdateBlocker::OutsideProject => "the manifest resolves outside the project directory",
             UpdateBlocker::Unlocatable => {
                 "the parser could not locate the declaration for write-back"
             }
             UpdateBlocker::HashPinned => {
                 "the requirement has artifact hashes; regenerate the requirement and its hashes together"
             }
+            UpdateBlocker::MissingBaseline => {
+                "there is no locked version or declared floor to update from"
+            }
             UpdateBlocker::UnknownInstalled => {
-                "the installed version could not be read from the lock file, so the row is compared against latest and -u leaves it alone; reinstall to refresh the lock file"
+                "the installed version could not be established, so -u leaves this declaration unchanged"
             }
         }
     }
@@ -680,7 +698,9 @@ mod tests {
             UpdateBlocker::UnconstrainedSpec,
             UpdateBlocker::NoWritableTarget,
             UpdateBlocker::UnknownInstalled,
+            UpdateBlocker::MissingBaseline,
             UpdateBlocker::Unlocatable,
+            UpdateBlocker::OutsideProject,
             UpdateBlocker::HashPinned,
         ];
 

@@ -50,6 +50,9 @@ fn detected_files(manifests: Vec<ManifestSnapshot>) -> Vec<DetectedFile> {
 pub struct WorkspaceContext {
     pub root: PathBuf,
     pub lockfile: Option<PathBuf>,
+    /// Other workspace packages can consume shared declarations even when
+    /// only the requested member belongs in the report.
+    pub other_manifests: Vec<ManifestSnapshot>,
 }
 
 impl WorkspaceContext {
@@ -57,6 +60,7 @@ impl WorkspaceContext {
         let path = cargo_lock_at(&root);
         Self {
             root,
+            other_manifests: Vec::new(),
             lockfile: path.exists().then_some(path),
         }
     }
@@ -110,13 +114,27 @@ impl ProjectDetector {
     )> {
         let cargo_toml = self.project_path.join("Cargo.toml");
         if !cargo_toml.exists() {
-            let (root, root_manifest) = self.resolve_workspace_root(None);
+            let (root, root_manifest, _) = self.resolve_workspace_root(None);
             return Ok((Vec::new(), WorkspaceContext::new(root), root_manifest));
         }
         let manifest = ManifestSnapshot::load(&cargo_toml)?;
         let detected = self.detect_from_manifest(&manifest, None)?;
-        let (root, root_manifest) = self.resolve_workspace_root(Some(&manifest));
-        Ok((detected, WorkspaceContext::new(root), root_manifest))
+        let (root, root_manifest, mut others) = self.resolve_workspace_root(Some(&manifest));
+        let mut workspace = WorkspaceContext::new(root);
+        if let Some(root_manifest) = &root_manifest
+            && root_manifest.path != manifest.path
+            && workspace.lockfile.is_some()
+        {
+            // An explicit package.workspace pointer bypasses the membership walk.
+            if others.is_empty() {
+                let local = fs::canonicalize(&self.project_path)?.join("Cargo.toml");
+                others = Self::new(workspace.root.clone())
+                    .detect_from_manifest(root_manifest, Some((&local, &manifest)))?;
+            }
+            others.retain(|other| !Arc::ptr_eq(&other.parsed, &manifest.parsed));
+            workspace.other_manifests = others;
+        }
+        Ok((detected, workspace, root_manifest))
     }
 
     fn detect_from_manifest(
@@ -130,6 +148,8 @@ impl ProjectDetector {
             return Ok(detected);
         };
 
+        // Glob results omit a leading "./". Compare exclusions and members
+        // in absolute coordinates, restoring the requested spelling below.
         let root = Self::normalize_path(&std::path::absolute(&self.project_path)?);
         let members = Self::workspace_paths(workspace.get("members"));
         let excludes = Self::workspace_paths(workspace.get("exclude"));
@@ -316,10 +336,10 @@ impl ProjectDetector {
     fn resolve_workspace_root(
         &self,
         local: Option<&ManifestSnapshot>,
-    ) -> (PathBuf, Option<ManifestSnapshot>) {
+    ) -> (PathBuf, Option<ManifestSnapshot>, Vec<ManifestSnapshot>) {
         let parsed = local.map(|manifest| manifest.parsed.as_ref());
         if parsed.is_some_and(Self::declares_workspace) {
-            return (self.project_path.clone(), local.cloned());
+            return (self.project_path.clone(), local.cloned(), Vec::new());
         }
 
         let start =
@@ -334,7 +354,7 @@ impl ProjectDetector {
                 && let Ok(manifest) = ManifestSnapshot::load(&candidate.join("Cargo.toml"))
                 && Self::declares_workspace(&manifest.parsed)
             {
-                return (candidate, Some(manifest));
+                return (candidate, Some(manifest), Vec::new());
             }
             Some(candidate)
         } else {
@@ -353,28 +373,18 @@ impl ProjectDetector {
                 continue;
             };
             if Self::declares_workspace(&manifest.parsed)
-                && Self::workspace_claims(ancestor, &local_manifest, &manifest, known_member)
+                && let Ok(detected) =
+                    Self::new(ancestor.to_path_buf()).detect_from_manifest(&manifest, known_member)
+                && detected.iter().any(|d| {
+                    d.path == local_manifest
+                        || fs::canonicalize(&d.path).is_ok_and(|path| path == local_manifest)
+                })
             {
-                return (ancestor.to_path_buf(), Some(manifest));
+                return (ancestor.to_path_buf(), Some(manifest), detected);
             }
         }
 
-        (self.project_path.clone(), local.cloned())
-    }
-
-    fn workspace_claims(
-        root: &Path,
-        target: &Path,
-        manifest: &ManifestSnapshot,
-        known_member: Option<(&Path, &ManifestSnapshot)>,
-    ) -> bool {
-        let root_detector = Self::new(root.to_path_buf());
-        let Ok(detected) = root_detector.detect_from_manifest(manifest, known_member) else {
-            return false;
-        };
-        detected
-            .iter()
-            .any(|d| d.path == target || fs::canonicalize(&d.path).is_ok_and(|path| path == target))
+        (self.project_path.clone(), local.cloned(), Vec::new())
     }
 
     /// Get path to Cargo.lock (at the workspace root, see `workspace_root`).

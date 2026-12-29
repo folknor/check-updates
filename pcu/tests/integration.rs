@@ -158,6 +158,59 @@ fn test_json_conda_channel_dependency() {
 }
 
 #[test]
+fn unlocked_uv_index_is_classified_before_fetch_or_write() {
+    let project = common::TempProject::new();
+    project.create_file(
+        "pyproject.toml",
+        "[project]\nname = 'sample'\ndependencies = ['example==1.0']\n",
+    );
+    project.create_file("uv.toml", "index-url = 'https://private.example/simple'\n");
+    let report = project_json(
+        Command::cargo_bin("pcu")
+            .unwrap()
+            .arg(project.path())
+            .arg("--update"),
+    );
+    assert_eq!(report["checks"], serde_json::json!([]));
+    assert_eq!(report["writes"], serde_json::json!([]));
+    assert_eq!(report["errors"][0]["package"], "example");
+    assert_eq!(report["errors"][0]["reason"], "ambiguous-registry");
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_uv_tool_directory_keeps_tools_unchecked_and_reports_the_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = common::TempProject::new();
+    project.create_file(
+        "uv",
+        r#"#!/bin/sh
+case "$1 $2" in
+  "tool list") echo 'sample v1.0.0' ;;
+  "tool dir") echo 'missing receipts' >&2; exit 1 ;;
+  *) echo '[]' ;;
+esac
+"#,
+    );
+    fs::set_permissions(project.file_path("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::cargo_bin("pcu")
+        .unwrap()
+        .env("PATH", project.path())
+        .env("HOME", project.path())
+        .args(["-g", "--json"])
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["checks"][0]["package"]["name"], "sample");
+    assert_eq!(report["checks"][0]["verdict"]["status"], "not_checked");
+    assert!(report["errors"].as_array().unwrap().iter().any(|error| {
+        error["message"].as_str().is_some_and(|message| {
+            message.contains("uv tool dir") && message.contains("missing receipts")
+        })
+    }));
+}
+
+#[test]
 fn skips_alternate_sources_before_fetch_or_write() {
     let project = common::TempProject::new();
     let requirements = "-r included.txt\n--extra-index-url https://private.example/simple\n";

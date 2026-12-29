@@ -57,15 +57,33 @@ fn replace_file(
         path: path.to_path_buf(),
         source,
     };
-    let (target, permissions) = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            let target = fs::canonicalize(path).map_err(resolve_error)?;
-            let permissions = fs::metadata(&target).map_err(resolve_error)?.permissions();
-            (target, Some(permissions))
+    // Manifest snapshots already name the canonical file. Following a new
+    // symlink here could redirect the edit even if the bytes still match.
+    let check_destination = || {
+        if fs::canonicalize(path).map_err(resolve_error)? != path {
+            return Err(resolve_error(io::Error::other(
+                "manifest destination changed",
+            )));
         }
-        Ok(meta) => (path.to_path_buf(), Some(meta.permissions())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
-        Err(err) => return Err(resolve_error(err)),
+        Ok(())
+    };
+    let (target, permissions) = if expected.is_some() {
+        check_destination()?;
+        (
+            path.to_path_buf(),
+            Some(fs::metadata(path).map_err(resolve_error)?.permissions()),
+        )
+    } else {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => {
+                let target = fs::canonicalize(path).map_err(resolve_error)?;
+                let permissions = fs::metadata(&target).map_err(resolve_error)?.permissions();
+                (target, Some(permissions))
+            }
+            Ok(meta) => (path.to_path_buf(), Some(meta.permissions())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
+            Err(err) => return Err(resolve_error(err)),
+        }
     };
     let (tmp_path, mut file) = create_temp_file(&target)?;
 
@@ -85,6 +103,7 @@ fn replace_file(
         })
         .and_then(|()| {
             if let Some(expected) = expected {
+                check_destination()?;
                 let current = fs::read(&target).map_err(resolve_error)?;
                 if current != expected {
                     return Err(resolve_error(io::Error::other(
@@ -175,7 +194,7 @@ mod tests {
         let path = dir.path().join("manifest.toml");
         fs::write(&path, "edited").unwrap();
 
-        let err = write_if_unchanged(&path, b"new", b"old").unwrap_err();
+        let err = write_if_unchanged(&path.canonicalize().unwrap(), b"new", b"old").unwrap_err();
 
         let AtomicWriteError::Rename { source, .. } = err else {
             panic!("expected replacement to be refused: {err}");

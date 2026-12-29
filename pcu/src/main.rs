@@ -1,5 +1,6 @@
 use anyhow::Result;
 use check_updates_core::concurrent::TaskPanic;
+use check_updates_core::global::CommandLine;
 use check_updates_core::installed::UnknownReason;
 use check_updates_core::manifest::{
     DeclarationId, WriteOutcome, WriteReport, write_requirements_report,
@@ -7,7 +8,7 @@ use check_updates_core::manifest::{
 use check_updates_core::output::{print_tally, print_unchecked_lines};
 use check_updates_core::plan::{Tally, hint_policies, planned_edits, written_declarations};
 use check_updates_core::types::{PackageId, Source, UpdateMode};
-use check_updates_core::unchecked::{ParsedDeclarations, Unchecked, UncheckedClass};
+use check_updates_core::unchecked::{Unchecked, UncheckedClass};
 use check_updates_core::version::RequirementSyntax;
 use check_updates_core::{
     Dependency, DependencyCheck, DependencyResolver, Installed, Row, View, progress_bar,
@@ -29,7 +30,7 @@ use pcu::python::installed::{
 use pcu::python::interpreter::PythonContext;
 use pcu::python::{PythonReport, python_report};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -166,6 +167,8 @@ fn emit_json_project(
     Ok(())
 }
 
+// Serialize the shared GlobalCheck rows directly. A failed lookup has
+// no target or severity, even when the installed version is known.
 fn emit_json_global(
     checks: &[GlobalCheck],
     python_versions: &[UvPythonCheck],
@@ -197,10 +200,8 @@ fn main() -> Result<()> {
 
 fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     // Warn if -u flag is used
-    if args.update && !args.json {
-        println!(
-            "Note: --update flag is ignored in global mode. Commands will be shown instead.\n"
-        );
+    if args.update {
+        eprintln!("warning: --update is ignored in global mode");
     }
 
     // 1. Discover global packages, describe the machine's Python, and check
@@ -320,7 +321,7 @@ fn check_global_packages(
         .iter()
         .filter(|package| package.should_query_pypi())
         .map(|p| p.name.clone())
-        .collect::<HashSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
 
@@ -434,7 +435,21 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         return Ok(());
     }
 
-    let (mut all_dependencies, mut unchecked) = parse_project_dependencies(&detected_files)?;
+    let ParsedProject {
+        dependencies: mut all_dependencies,
+        mut unchecked,
+        pip_roots,
+    } = parse_project_dependencies(&detected_files)?;
+    // A shared include is written once, but each requirements root that
+    // consumes it needs its own install command. Keep those before dedup.
+    let mut roots = HashMap::<DeclarationId, Vec<&DetectedFile>>::new();
+    if args.update && !args.json {
+        for (dep, manifest) in &all_dependencies {
+            if let Some(id) = dep.declaration_id() {
+                roots.entry(id.clone()).or_default().push(manifest);
+            }
+        }
+    }
     // A discovered include can also be parsed standalone. Its standalone
     // default cannot establish PyPI if another traversal found index options.
     let non_public: HashMap<_, _> = all_dependencies
@@ -454,6 +469,8 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     });
 
     let lockfile_parser = LockfileParser::new();
+    // A malformed lock affects only declarations using that lock. Keep
+    // its error as evidence so other manifests still get their own checks.
     let mut installed_versions = HashMap::new();
     for (dep, manifest) in &all_dependencies {
         if dep.source == Source::PyPi
@@ -470,27 +487,44 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         }
     }
 
-    for (dep, manifest) in &mut all_dependencies {
-        if dep.source == Source::PyPi
-            && let ManifestBaseline::Locked(path) = &manifest.baseline
-            && let Some(Ok(versions)) = installed_versions.get(path.as_path())
-            && let Some(source) = versions.source_exception(&dep.name)
-        {
-            dep.source = source.clone();
+    // Resolve each public declaration once, before deciding whether its
+    // package can be sent to PyPI. A uv edge determines both source and pin.
+    let mut public = Vec::new();
+    for (mut dep, manifest) in all_dependencies {
+        if dep.source != Source::PyPi {
+            unchecked.push(unchecked_dependency(&dep));
+            continue;
         }
+        let installed = match &manifest.baseline {
+            ManifestBaseline::Locked(path) => match &installed_versions[path.as_path()] {
+                Ok(versions) => {
+                    let (source, pin) = versions.resolve_dependency(&dep);
+                    if let Some(source) = source {
+                        dep.source = source;
+                        unchecked.push(unchecked_dependency(&dep));
+                        continue;
+                    }
+                    // Keep private-source evidence even when ownership is
+                    // ambiguous. A shared lock cannot prove a public pin for
+                    // any one of several independent inputs.
+                    if manifest.package_manager == PackageManager::Pip && pip_roots != 1 {
+                        Installed::Unknown(UnknownReason::UnclearOwnership(format!(
+                            "cannot establish which requirements root produced {}",
+                            path.display()
+                        )))
+                    } else {
+                        Installed::from(pin)
+                    }
+                }
+                Err(reason) => Installed::Unknown(reason.clone()),
+            },
+            ManifestBaseline::Unlocked(redirection) => Installed::without_lock(redirection.clone()),
+            ManifestBaseline::Unknown(reason) => Installed::Unknown(reason.clone()),
+        };
+        public.push((dep, installed));
     }
 
-    // Only declarations with public registry provenance reach the client.
-    all_dependencies.retain(|(dep, _)| {
-        if dep.source == Source::PyPi {
-            true
-        } else {
-            unchecked.push(unchecked_dependency(dep));
-            false
-        }
-    });
-
-    if all_dependencies.is_empty() {
+    if public.is_empty() {
         if args.json {
             emit_json_project(&[], &[], &unchecked, &detection_errors, &[])?;
         } else {
@@ -505,7 +539,7 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     }
 
     // 3. Query PyPI for latest versions (and describe the Python in parallel)
-    let package_names: Vec<_> = all_dependencies
+    let mut package_names: Vec<_> = public
         .iter()
         .map(|(dep, _)| PackageId {
             source: dep.source.clone(),
@@ -515,6 +549,7 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         .into_iter()
         .collect();
 
+    package_names.sort_by(|a, b| a.name.cmp(&b.name));
     let pypi_client = PyPiClient::new(args.pre_release);
 
     let progress_bar = progress_bar(package_names.len() as u64);
@@ -546,20 +581,12 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let mut checks: Vec<DependencyCheck> = Vec::new();
 
     let mut warned = HashSet::new();
-    for (dependency, manifest) in &all_dependencies {
+    for (dependency, installed) in &public {
         // A package PyPI never answered for keeps a check of its own rather
         // than being dropped: the run was asked about it, and silence about it
         // reads as "up to date" in both the table and the JSON. This is a
         // failed lookup, not the conda case - a conda-channel dependency is
         // never sent to PyPI at all and stays in `errors`.
-        let installed = match &manifest.baseline {
-            ManifestBaseline::Locked(path) => match &installed_versions[path.as_path()] {
-                Ok(versions) => Installed::from(versions.lookup_dependency(dependency)),
-                Err(reason) => Installed::Unknown(reason.clone()),
-            },
-            ManifestBaseline::Unlocked(redirection) => Installed::without_lock(redirection.clone()),
-            ManifestBaseline::Unknown(reason) => Installed::Unknown(reason.clone()),
-        };
         if !args.json
             && let Some(reason) = installed.unknown_reason()
             && warned.insert((dependency.package_id(), reason.to_string()))
@@ -573,10 +600,10 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             Some(package_info) => resolver.resolve(
                 dependency,
                 package_info,
-                &installed,
+                installed,
                 RequirementSyntax::Python,
             ),
-            None => DependencyCheck::lookup_failed(dependency, installed),
+            None => DependencyCheck::lookup_failed(dependency, installed.clone()),
         };
         checks.push(check);
     }
@@ -611,16 +638,11 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     let tally = Tally::count(&rows, |check| check.dependency().package_id());
 
     let renderer = TableRenderer::new(true);
-    if args.update && table.is_empty() {
-        println!("No dependencies updated.");
-    } else {
-        let header = if args.update {
-            "Dependencies updated:"
-        } else {
-            "Outdated dependencies:"
-        };
-        renderer.render_deduped(&table, header);
-    }
+    renderer.render_project(
+        &table,
+        args.update,
+        !unchecked.is_empty() || !detection_errors.is_empty() || !fetch_failures.is_empty(),
+    );
     if args.update {
         renderer.render_withdrawals_without_updates(&rows, &written);
     }
@@ -637,11 +659,7 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             }
         }
 
-        let managers = all_dependencies
-            .iter()
-            .map(|(dep, manifest)| (dep.source_file.as_path(), &manifest.package_manager))
-            .collect();
-        print_update_summary(&modified, &checks, &managers);
+        print_update_summary(&modified, &checks, &roots);
 
         print_tally(tally, update_mode);
         report.into_result()?;
@@ -652,9 +670,13 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
     Ok(())
 }
 
-fn parse_project_dependencies(
-    files: &[DetectedFile],
-) -> Result<ParsedDeclarations<(Dependency, &DetectedFile)>> {
+struct ParsedProject<'a> {
+    dependencies: Vec<(Dependency, &'a DetectedFile)>,
+    unchecked: Vec<Unchecked>,
+    pip_roots: usize,
+}
+
+fn parse_project_dependencies(files: &[DetectedFile]) -> Result<ParsedProject<'_>> {
     let requirements = RequirementsParser::new();
     let pyproject = PyProjectParser::new();
     let conda = CondaParser::new();
@@ -674,19 +696,36 @@ fn parse_project_dependencies(
         .flat_map(|parsed| parsed.includes.iter().cloned())
         .collect();
 
+    // Each traversal already includes its descendants. A discovered
+    // requirements*.txt reached from a root must inherit that root's
+    // evidence and sync command. Keep standalone traversals for isolated
+    // cycles so their declarations do not disappear.
+    let covered: HashSet<_> = files
+        .iter()
+        .zip(&parsed_requirements)
+        .filter_map(|(file, parsed)| {
+            let parsed = parsed.as_ref()?;
+            let path = file.path.canonicalize().ok()?;
+            (!includes.iter().any(|(included, _)| *included == path)).then_some(parsed)
+        })
+        .flat_map(|parsed| parsed.includes.iter().map(|(path, _)| path.clone()))
+        .collect();
     let mut dependencies = Vec::new();
     let mut unchecked = Vec::new();
+    let mut pip_roots = 0;
     for (file, parsed) in files.iter().zip(parsed_requirements) {
         let (declarations, skipped) = if let Some(parsed) = parsed {
             let path = file
                 .path
                 .canonicalize()
                 .unwrap_or_else(|_| file.path.clone());
-            if includes.contains(&(path.clone(), IncludeKind::Constraint))
-                && !includes.contains(&(path, IncludeKind::Requirement))
+            if covered.contains(&path)
+                || (includes.contains(&(path.clone(), IncludeKind::Constraint))
+                    && !includes.contains(&(path, IncludeKind::Requirement)))
             {
                 continue;
             }
+            pip_roots += 1;
             (parsed.dependencies, parsed.unchecked)
         } else if pyproject.can_parse(&file.path) {
             pyproject.parse_all(&file.path)?
@@ -713,15 +752,32 @@ fn parse_project_dependencies(
             entry.raw.clone(),
         ))
     });
-    Ok((dependencies, unchecked))
+    Ok(ParsedProject {
+        dependencies,
+        unchecked,
+        pip_roots,
+    })
+}
+
+fn sync_command(manifest: &DetectedFile) -> String {
+    let path = manifest.path.to_string_lossy();
+    match manifest.package_manager {
+        PackageManager::Pip => CommandLine::new("pip", ["install", "-r", &path]).to_string(),
+        PackageManager::Uv => "uv lock".to_string(),
+        PackageManager::Poetry => "poetry lock".to_string(),
+        PackageManager::Pdm => "pdm lock".to_string(),
+        PackageManager::Conda => {
+            CommandLine::new("conda", ["env", "update", "-f", &path]).to_string()
+        }
+    }
 }
 
 fn print_update_summary(
     modified: &BTreeMap<PathBuf, BTreeSet<DeclarationId>>,
     checks: &[DependencyCheck],
-    managers: &HashMap<&Path, &PackageManager>,
+    roots: &HashMap<DeclarationId, Vec<&DetectedFile>>,
 ) {
-    let mut package_managers = HashSet::new();
+    let mut commands = BTreeSet::new();
     let mut package_files = HashMap::<_, HashSet<_>>::new();
     let dependencies: HashMap<_, _> = checks
         .iter()
@@ -731,12 +787,21 @@ fn print_update_summary(
         })
         .collect();
     for (path, ids) in modified {
-        for dep in ids.iter().filter_map(|id| dependencies.get(id)) {
+        for id in ids {
+            commands.extend(
+                roots
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|file| sync_command(file)),
+            );
+            let Some(dep) = dependencies.get(id) else {
+                continue;
+            };
             package_files
                 .entry(dep.name.as_str())
                 .or_default()
                 .insert(path);
-            package_managers.extend(managers.get(dep.source_file.as_path()).copied());
         }
     }
     let mut multi_file_packages: Vec<_> = package_files
@@ -745,7 +810,7 @@ fn print_update_summary(
         .collect();
     multi_file_packages.sort_unstable();
 
-    if multi_file_packages.is_empty() && package_managers.is_empty() {
+    if multi_file_packages.is_empty() && commands.is_empty() {
         return;
     }
 
@@ -758,14 +823,7 @@ fn print_update_summary(
         );
     }
 
-    for pm in &package_managers {
-        let cmd = match pm {
-            PackageManager::Pip => "pip install -r requirements.txt",
-            PackageManager::Uv => "uv lock",
-            PackageManager::Poetry => "poetry lock",
-            PackageManager::Pdm => "pdm lock",
-            PackageManager::Conda => "conda env update",
-        };
+    for cmd in commands {
         println!("Run {cmd} to sync dependencies");
     }
 }
@@ -793,6 +851,41 @@ mod tests {
     }
 
     #[test]
+    fn sync_advice_uses_the_requirements_root_of_an_include() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let root = dir.path().join("requirements dev.txt");
+        std::fs::write(&root, "-r base.txt\n").unwrap();
+        std::fs::write(dir.path().join("base.txt"), "requests==1.0\n").unwrap();
+        let files = ProjectDetector::new(dir.path().to_path_buf())
+            .detect()
+            .unwrap();
+        let deps = parse_project_dependencies(&files).unwrap().dependencies;
+        assert!(deps[0].0.source_file.ends_with("base.txt"));
+        assert_eq!(
+            sync_command(deps[0].1),
+            format!("pip install -r '{}'", root.display())
+        );
+    }
+
+    #[test]
+    fn requirements_lock_ownership_counts_independent_inputs_only() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let root = dir.path().join("requirements.txt");
+        std::fs::write(&root, "-r requirements-base.txt\n").unwrap();
+        std::fs::write(dir.path().join("requirements-base.txt"), "requests>=1\n").unwrap();
+        std::fs::write(dir.path().join("requirements.lock"), "requests==1.0\n").unwrap();
+        let detector = ProjectDetector::new(dir.path().to_path_buf());
+        let files = detector.detect().unwrap();
+        let parsed = parse_project_dependencies(&files).unwrap();
+        assert_eq!(parsed.pip_roots, 1);
+        assert_eq!(parsed.dependencies.len(), 1);
+        assert_eq!(parsed.dependencies[0].1.path, root);
+        std::fs::write(dir.path().join("requirements-dev.txt"), "requests>=1\n").unwrap();
+        let files = detector.detect().unwrap();
+        assert_eq!(parse_project_dependencies(&files).unwrap().pip_roots, 2);
+    }
+
+    #[test]
     fn requirements_roots_respect_explicit_include_roles() {
         let dir = tempfile::tempdir_in(".").unwrap();
         for (name, content) in [
@@ -812,7 +905,7 @@ mod tests {
         assert_eq!(files.len(), 4);
         let names: BTreeSet<_> = parse_project_dependencies(&files)
             .unwrap()
-            .0
+            .dependencies
             .into_iter()
             .map(|(dep, _)| dep.name)
             .collect();
@@ -846,7 +939,7 @@ mod tests {
         let files = ProjectDetector::new(dir.path().to_path_buf())
             .detect()
             .unwrap();
-        let (declarations, _) = parse_project_dependencies(&files).unwrap();
+        let declarations = parse_project_dependencies(&files).unwrap().dependencies;
         assert_eq!(declarations.len(), 2);
 
         let parser = LockfileParser::new();

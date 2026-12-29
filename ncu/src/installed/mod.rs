@@ -555,7 +555,10 @@ fn judge(origin: Origin<'_>, upstream: &str) -> Resolution {
 /// Check a tarball URL. `Ok` only for a public registry tarball of exactly
 /// `upstream` (`/<upstream>/-/<file>`), carrying the release the file name
 /// spells (`<basename>-<version>.tgz`), if it spells one.
-fn check_registry_tarball(resolved: &str, upstream: &str) -> Result<Option<String>, UnknownReason> {
+pub(crate) fn check_registry_tarball(
+    resolved: &str,
+    upstream: &str,
+) -> Result<Option<String>, UnknownReason> {
     if let Ok(url) = url::Url::parse(resolved)
         && matches!(url.scheme(), "http" | "https")
     {

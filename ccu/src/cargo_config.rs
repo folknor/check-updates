@@ -119,6 +119,10 @@ impl CargoConfig {
     /// (which wins over `config.toml` in the same directory) for `context_dir`
     /// and each ancestor, then Cargo home.
     fn config_files(context_dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+        // "." has no parent components of its own. Begin the walk at
+        // the actual directory, including when reached through a symlink.
+        let context_dir = std::fs::canonicalize(context_dir)
+            .map_err(|_| ConfigError::Unreadable(context_dir.to_path_buf()))?;
         let mut dirs: Vec<PathBuf> = context_dir.ancestors().map(|d| d.join(".cargo")).collect();
         let cargo_home = std::env::var_os("CARGO_HOME")
             .map(PathBuf::from)

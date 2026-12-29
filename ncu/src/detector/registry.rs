@@ -52,6 +52,24 @@ impl RegistryConfig {
         Self::read(&DirFacts::new(root), None)
     }
 
+    /// A manager conflict leaves the lock unusable, but a selector on
+    /// which the candidates agree still identifies the registry.
+    pub(super) fn for_root(root: &DirFacts) -> Self {
+        let managers = root.managers();
+        if managers.conflict.is_none() {
+            return Self::read(root, managers.registry_manager());
+        }
+        let mut configs = managers
+            .candidates
+            .iter()
+            .map(|manager| Self::read(root, Some(super::manager::kind_name(manager.lock_kind()))));
+        let mut config = configs.next().unwrap_or_else(Self::uncertain);
+        for other in configs {
+            config.reconcile(&other);
+        }
+        config
+    }
+
     /// The selectors at `root` that `manager` reads; with no manager known,
     /// every manager's, a private one winning.
     pub(super) fn read(root: &DirFacts, manager: Option<&str>) -> Self {
@@ -65,6 +83,9 @@ impl RegistryConfig {
     fn read_selectors(&mut self, root: &DirFacts, manager: Option<&str>) -> Result<(), ()> {
         // These are project selectors. User/global config and installer flags
         // can differ from the historical invocation and are not reconstructed.
+        // An integrity hash identifies bytes, not their registry. With no
+        // origin in the lock we use the project selectors, so the result
+        // stays reproducible across machines checking the same checkout.
         let npmrc = root.npmrc().as_ref().map_err(|_| ())?;
         if npmrc.has_unresolved_key() {
             // Any key, `registry` included, may be hiding behind it.

@@ -1,10 +1,8 @@
 //! Which Python a report is about.
 //!
-//! Every label is an observation, not a claim about which environment the
-//! project's tooling uses: a `.venv` inside the project is a local environment,
-//! `VIRTUAL_ENV` is the shell's active environment, and anything else is the
-//! first interpreter on PATH. pcu does not resolve uv workspaces or
-//! `UV_PROJECT_ENVIRONMENT`, so it never says "the project's Python".
+//! The header identifies the interpreter it found. For uv projects the
+//! search starts at the workspace environment, then falls back to the
+//! shell's active environment and the first usable interpreter on PATH.
 
 use check_updates_core::Version;
 use std::path::{Path, PathBuf};
@@ -14,7 +12,7 @@ use std::str::FromStr;
 /// What a run is reporting on.
 #[derive(Debug, Clone, Copy)]
 pub enum PythonContext<'a> {
-    /// A project directory. Its own `.venv` is preferred, then the shell's.
+    /// A project directory. Prefer its environment over the shell's.
     Project(&'a Path),
     /// The machine. No virtual environment, active or local, describes it.
     Global,
@@ -23,7 +21,7 @@ pub enum PythonContext<'a> {
 /// Where the reported interpreter was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PythonSource {
-    /// `<project>/.venv`
+    /// The local .venv or the environment configured for a uv project.
     LocalEnvironment(PathBuf),
     /// The environment named by `VIRTUAL_ENV`
     ActiveEnvironment(PathBuf),
@@ -117,6 +115,7 @@ pub(crate) fn parse_probe(stdout: &str) -> Result<Probe, String> {
 
 /// The process environment detection reads, separated out for tests.
 pub(crate) struct Environment {
+    uv_project_environment: Option<PathBuf>,
     pub(crate) virtual_env: Option<PathBuf>,
     pub(crate) path: Vec<PathBuf>,
 }
@@ -124,6 +123,9 @@ pub(crate) struct Environment {
 impl Environment {
     fn current() -> Self {
         Self {
+            uv_project_environment: std::env::var_os("UV_PROJECT_ENVIRONMENT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             virtual_env: std::env::var_os("VIRTUAL_ENV")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
@@ -184,7 +186,8 @@ pub(crate) fn detect_with(
 
     let mut found = None;
     if let PythonContext::Project(project) = context {
-        let local = project.join(".venv");
+        let local =
+            crate::detector::project_environment(project, env.uv_project_environment.as_deref());
         if let Some(program) = environment_interpreter(&local, &exists) {
             found = accept(program, PythonSource::LocalEnvironment(local), Some(true));
         }
@@ -270,8 +273,48 @@ mod tests {
 
     fn env(virtual_env: Option<&str>, path: &[&str]) -> Environment {
         Environment {
+            uv_project_environment: None,
             virtual_env: virtual_env.map(PathBuf::from),
             path: path.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    #[test]
+    fn uv_member_probes_the_workspace_environment_even_with_a_stale_local_venv() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let member = root.join("member");
+        std::fs::create_dir(&member).unwrap();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[tool.uv.workspace]\nmembers = ['member']\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("pyproject.toml"),
+            "[project]\nname = 'member'\n",
+        )
+        .unwrap();
+        for (setting, expected) in [
+            (None, root.join(".venv")),
+            (Some(PathBuf::from("custom")), root.join("custom")),
+            (Some(root.join("absolute")), root.join("absolute")),
+        ] {
+            let mut environment = env(None, &[]);
+            environment.uv_project_environment = setting;
+            let detection = detect_with(
+                PythonContext::Project(&member),
+                &environment,
+                |_| true,
+                |path| {
+                    assert_eq!(path, expected.join("bin/python"));
+                    answer("3.12.1", true)
+                },
+            );
+            assert_eq!(
+                detection.interpreter.unwrap().source,
+                PythonSource::LocalEnvironment(expected)
+            );
         }
     }
 

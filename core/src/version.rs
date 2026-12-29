@@ -66,6 +66,11 @@ impl PartialEq for Version {
 impl Eq for Version {}
 
 impl Version {
+    /// Epoch changes start a new series even when the major number repeats.
+    pub(crate) fn major_series(&self) -> (u64, u64) {
+        (self.epoch, self.major)
+    }
+
     pub fn new(major: u64, minor: u64, patch: u64) -> Self {
         Self {
             epoch: 0,
@@ -370,27 +375,19 @@ fn compare_local(a: Option<&String>, b: Option<&String>) -> Ordering {
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
         (Some(x), Some(y)) => {
-            let seg = |s: &str| -> Vec<Result<u64, String>> {
-                s.split(['.', '-', '_'])
-                    .map(|p| match p.parse::<u64>() {
-                        Ok(n) => Ok(n),
-                        Err(_) => Err(p.to_ascii_lowercase()),
-                    })
-                    .collect()
-            };
-            let (lx, ly) = (seg(x), seg(y));
-            for (l, r) in lx.iter().zip(ly.iter()) {
-                let ord = match (l, r) {
-                    (Ok(p), Ok(q)) => p.cmp(q),
-                    (Ok(_), Err(_)) => Ordering::Greater,
-                    (Err(_), Ok(_)) => Ordering::Less,
-                    (Err(p), Err(q)) => p.cmp(q),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
+            // PEP 440 permits arbitrary-length decimal identifiers. Strip
+            // leading zeroes before comparing their length and digits.
+            fn key(part: &str) -> (bool, usize, String) {
+                if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                    let digits = part.trim_start_matches('0');
+                    (true, digits.len(), digits.to_owned())
+                } else {
+                    (false, 0, part.to_ascii_lowercase())
                 }
             }
-            lx.len().cmp(&ly.len())
+            x.split(['.', '-', '_'])
+                .map(key)
+                .cmp(y.split(['.', '-', '_']).map(key))
         }
     }
 }
@@ -868,7 +865,7 @@ impl VersionSpec {
                 // Caret: ^1.2.3 means >=1.2.3 <2.0.0
                 // But for 0.x: ^0.1.2 means >=0.1.2 <0.2.0
                 // And for 0.0.x: ^0.0.3 means =0.0.3
-                if version < v {
+                if version.epoch != v.epoch || version < v {
                     return false;
                 }
                 if v.major == 0 {
@@ -887,7 +884,7 @@ impl VersionSpec {
             VersionSpec::Tilde(v) => {
                 // Cargo: ~1 means >=1.0.0, <2.0.0 (lock major only)
                 //        ~1.2 and ~1.2.3 mean <1.3.0 (lock major+minor)
-                if version < v {
+                if version.epoch != v.epoch || version < v {
                     return false;
                 }
                 match declared_precision(v) {
@@ -1007,13 +1004,8 @@ impl VersionSpec {
             | VersionSpec::NotEqual(v)
             | VersionSpec::NotEqualWildcard { base: v, .. } => Some(v),
             VersionSpec::Range { min, .. } => Some(min),
-            // A wildcard's base is the zero-filled prefix. It used to return
-            // `None`, which left `DependencyResolver::resolve` with no `current`
-            // for any wildcard dependency lacking a lock entry: target became
-            // latest with no spec and no severity, and `will_update` was false
-            // in every mode, silently. Conda felt it hardest (pcu has no source
-            // of installed conda versions at all) but a lock-less `==1.24.*`
-            // had the same fate.
+            // With no lock, the zero-filled prefix gives the resolver a
+            // baseline for severity and candidate selection (including Conda).
             VersionSpec::Wildcard { base, .. } => Some(base),
             VersionSpec::Complex(_) | VersionSpec::Any => None,
         }
@@ -1086,6 +1078,45 @@ impl VersionSpec {
         }
     }
 
+    // The shared parser also accepts spellings from other ecosystems.
+    // Check both ends of a range before a rewrite can discard either one.
+    fn writable_operands(&self, syntax: RequirementSyntax) -> bool {
+        let Some(base) = self.base_version() else {
+            return false;
+        };
+        let valid = |v: &Version| match syntax {
+            RequirementSyntax::Python => {
+                let public = v.original.split('+').next().unwrap_or_default();
+                let Some((_, body)) = split_epoch(public) else {
+                    return false;
+                };
+                let (_, suffix) = split_release(body);
+                parse_python_suffix(suffix).is_some()
+                    && v.local.as_ref().is_none_or(|local| {
+                        matches!(self, Self::Pinned(_))
+                            && local.split(['.', '-', '_']).all(|part| {
+                                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())
+                            })
+                    })
+            }
+            RequirementSyntax::Cargo | RequirementSyntax::Npm => is_semver_literal(v),
+        };
+        valid(base)
+            && match self {
+                Self::Range { max, .. } => valid(max),
+                Self::Compatible(_) => {
+                    syntax == RequirementSyntax::Python && base.release.len() >= 2
+                }
+                Self::Wildcard { .. } => {
+                    (syntax == RequirementSyntax::Python || base.release.len() <= 2)
+                        && !base.is_prerelease()
+                        && base.post.is_none()
+                        && base.local.is_none()
+                }
+                _ => true,
+            }
+    }
+
     /// Construct a replacement that admits the requested target in the writer's syntax.
     pub fn rewrite(
         &self,
@@ -1093,6 +1124,9 @@ impl VersionSpec {
         mode: UpdateMode,
         syntax: RequirementSyntax,
     ) -> Option<WritableSpec> {
+        if !self.writable_operands(syntax) {
+            return None;
+        }
         let cargo = syntax == RequirementSyntax::Cargo;
         let normalized_target;
         let candidate_target = if cargo {
@@ -1106,22 +1140,10 @@ impl VersionSpec {
             return None;
         }
 
-        let base = spec.base_version()?;
-        if syntax != RequirementSyntax::Python {
-            if matches!(spec, Self::Compatible(_))
-                || !is_semver_literal(base)
-                || matches!(spec, Self::Wildcard { .. } if base.release.len() > 2)
-                || matches!(&spec, Self::Range { max, .. } if !is_semver_literal(max))
-            {
-                return None;
-            }
-        } else if (matches!(spec, Self::Wildcard { .. }) && target.is_prerelease())
-            || (matches!(
-                spec,
-                Self::Minimum(_) | Self::Compatible(_) | Self::Range { .. }
-            ) && (base.local.is_some()
-                || matches!(&spec, Self::Range { max, .. } if max.local.is_some())))
-            || matches!(&spec, Self::Compatible(v) if v.release.len() < 2)
+        if !spec.writable_operands(syntax)
+            || (syntax == RequirementSyntax::Python
+                && matches!(spec, Self::Wildcard { .. })
+                && target.is_prerelease())
         {
             return None;
         }
@@ -1386,6 +1408,25 @@ impl fmt::Display for VersionSpec {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_original_and_replacement_operands_in_the_manifest_syntax() {
+        for (declared, target, syntax) in [
+            (">=1.2.3-alpha..", "1.3.0", RequirementSyntax::Npm),
+            ("==1.0+foo__bar", "1.1", RequirementSyntax::Python),
+            ("==1.0+_", "1.1", RequirementSyntax::Python),
+            ("==1.0", "1.1+_", RequirementSyntax::Python),
+            ("==1.0-devx", "1.1", RequirementSyntax::Python),
+            (">=1.0,<2.0+cpu", "3.0", RequirementSyntax::Python),
+        ] {
+            let spec = VersionSpec::parse(declared).unwrap();
+            assert!(
+                spec.rewrite(&target.parse().unwrap(), UpdateMode::Latest, syntax)
+                    .is_none(),
+                "{declared}"
+            );
+        }
+    }
 
     #[test]
     fn rewrites_leave_one_sided_ceilings_exclusions_and_strict_floors_alone() {
@@ -2221,6 +2262,13 @@ mod tests {
     // PEP 440 orders local versions, so two builds of the same release are two
     // different releases. Semver excludes build metadata from precedence; the
     // deviation is deliberate and documented on `Version`.
+    #[test]
+    fn local_numbers_have_no_machine_word_limit() {
+        let big = Version::from_str("1+18446744073709551616").unwrap();
+        assert!(big > Version::from_str("1+18446744073709551615").unwrap());
+        assert_eq!(big, Version::from_str("1+018446744073709551616").unwrap());
+    }
+
     #[test]
     fn local_segments_are_ordered_not_ignored() {
         let cpu = Version::from_str("1.0.0+cpu").unwrap();

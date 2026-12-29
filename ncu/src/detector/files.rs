@@ -111,6 +111,28 @@ impl DirFacts {
         if locks.len() <= 1 {
             return Ok(locks.first().cloned());
         }
+        // Bun can export a Yarn v1 lock alongside its own in one install.
+        // Require both the configured export and its expected format.
+        if locks.len() == 2
+            && let Some(bun) = locks.iter().find(|(_, kind)| *kind == LockfileType::Bun)
+            && locks.iter().any(|(_, kind)| *kind == LockfileType::Yarn)
+            && self.yarn_flavor() == Some(YarnFlavor::Classic)
+            && self
+                .bunfig()
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .and_then(|config| {
+                    config
+                        .get("install")?
+                        .get("lockfile")?
+                        .get("print")?
+                        .as_str()
+                })
+                == Some("yarn")
+        {
+            return Ok(Some(bun.clone()));
+        }
         let names: Vec<_> = locks
             .iter()
             .filter_map(|(path, _)| path.file_name().map(|name| name.to_string_lossy()))

@@ -37,11 +37,12 @@ pub struct YarnLock {
     workspaces: HashMap<String, Option<HashMap<String, String>>>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct YarnEntry {
     /// The `resolution:` locator, e.g. `foo@npm:1.2.3`.
     resolution: Option<String>,
     /// The entry's own `dependencies:` map.
+    #[serde(default)]
     dependencies: HashMap<String, String>,
 }
 
@@ -68,52 +69,25 @@ impl YarnLock {
             ));
         }
 
-        let mut entries: HashMap<String, YarnEntry> = HashMap::new();
-        let mut current: Vec<String> = Vec::new();
-        let mut entry = YarnEntry::default();
-        // Inside the entry's `dependencies:` map.
-        let mut in_dependencies = false;
-
-        let mut flush = |current: &mut Vec<String>, entry: &mut YarnEntry| {
-            for descriptor in current.drain(..) {
-                entries.insert(descriptor, entry.clone());
-            }
-            *entry = YarnEntry::default();
-        };
-        let unquote = |s: &str| s.trim().trim_matches('"').to_string();
-
-        for line in content.lines() {
-            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+        // Berry SYML uses YAML escaping and explicit mapping keys for
+        // long descriptor lists. Split descriptors only after decoding the
+        // whole key, with Yarn's optional spaces on either side of a comma.
+        let records: HashMap<String, YarnEntry> = serde_yaml::from_str(content)
+            .map_err(|error| UnknownReason::UnreadableLock(format!("yarn.lock: {error}")))?;
+        let mut entries = HashMap::new();
+        for (header, entry) in records {
+            if header == "__metadata" {
                 continue;
             }
-            let depth = line.len() - line.trim_start().len();
-            if depth == 0 {
-                flush(&mut current, &mut entry);
-                in_dependencies = false;
-                let header = line.trim_end().trim_end_matches(':');
-                if header == "__metadata" {
-                    continue;
+            for descriptor in header.split(',') {
+                let key = descriptor.trim_matches(' ').to_string();
+                if entries.insert(key.clone(), entry.clone()).is_some() {
+                    return Err(UnknownReason::Ambiguous(format!(
+                        "yarn.lock repeats descriptor {key:?}"
+                    )));
                 }
-                current = header.split(", ").map(unquote).collect();
-                continue;
-            }
-            let Some((key, value)) = line.trim().split_once(':') else {
-                continue;
-            };
-            match depth {
-                2 => {
-                    in_dependencies = key == "dependencies" && value.trim().is_empty();
-                    if key == "resolution" {
-                        entry.resolution = Some(unquote(value));
-                    }
-                }
-                4 if in_dependencies => {
-                    entry.dependencies.insert(unquote(key), unquote(value));
-                }
-                _ => {}
             }
         }
-        flush(&mut current, &mut entry);
 
         if !entries.is_empty() && !entries.keys().any(|d| d.contains("@npm:")) {
             return Err(UnknownReason::UnsupportedResolution(
@@ -183,7 +157,21 @@ impl YarnLock {
             return stale();
         }
 
-        let descriptor = format!("{}@{recorded}", request.local_key);
+        let key = request.local_key;
+        let descriptor = format!("{key}@{recorded}");
+        // Berry's plugin-compat reduces these dependencies before resolving
+        // them. Its plain entry may point at a different release from the
+        // persisted patch. Reproduce structUtils.makeRange's source escaping
+        // and require the effective descriptor for this exact workspace edge.
+        let descriptor = if matches!(key, "typescript" | "resolve" | "fsevents") {
+            let source = descriptor
+                .replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('#', "%23");
+            format!("{key}@patch:{source}#optional!builtin<compat/{key}>")
+        } else {
+            descriptor
+        };
         let Some(entry) = self.entries.get(&descriptor) else {
             return Err(UnknownReason::UnreadableEntry(format!(
                 "the lock file records the edge {descriptor:?} but no entry for it"
@@ -221,6 +209,57 @@ mod tests {
 \"foo@npm:^2.0.0\":\n  version: 2.1.0\n  resolution: \"foo@npm:2.1.0\"\n\n\
 \"old@npm:bar@^1\":\n  version: 1.0.0\n  resolution: \"bar@npm:1.0.0\"\n\n\
 \"g@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"g@https://example.com/g.tgz\"\n";
+
+    #[test]
+    fn yarn_berry_decodes_explicit_keys_combined_descriptors_and_escapes() {
+        let content = format!(
+            r#"__metadata:
+  version: 8
+? "app@workspace:."
+:
+  resolution: "app@workspace:."
+  dependencies:
+    foo: "npm:\u005e1"
+? "foo@npm:{},foo@npm:^1  ,   foo@npm:~1.4"
+:
+  resolution: "foo@npm:1.4.0"
+"#,
+            "1".repeat(1024)
+        );
+        let lock = load(".lock", LockfileType::Yarn, &content);
+        assert_eq!(lock.lookup(&req(".", "foo", "^1")), resolved("1.4.0"));
+    }
+
+    #[test]
+    fn yarn_berry_uses_the_compat_patch_for_the_exact_range() {
+        for key in ["typescript", "resolve", "fsevents"] {
+            let content = format!(
+                r#"__metadata:
+  version: 8
+"app@workspace:.":
+  resolution: "app@workspace:."
+  dependencies:
+    {key}: "npm:^1"
+"{key}@npm:^1":
+  resolution: "{key}@npm:1.9.0"
+"{key}@patch:{key}@npm%3A^2#optional!builtin<compat/{key}>":
+  resolution: "{key}@patch:{key}@npm%3A2.0.0#optional!builtin<compat/{key}>::version=2.0.0"
+"#
+            );
+            let request = req(".", key, "^1");
+            let lock = load(".lock", LockfileType::Yarn, &content);
+            assert!(matches!(
+                lock.lookup(&request),
+                Err(UnknownReason::UnreadableEntry(_))
+            ));
+            let content = content.replace("^2", "^1").replace("2.0.0", "1.0.0");
+            let lock = load(".lock", LockfileType::Yarn, &content);
+            assert!(matches!(
+                lock.lookup(&request),
+                Err(UnknownReason::OtherSource(_))
+            ));
+        }
+    }
 
     #[test]
     fn yarn_berry_proves_the_workspace_edge_and_checks_the_locator() {

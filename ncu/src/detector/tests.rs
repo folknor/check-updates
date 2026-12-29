@@ -834,6 +834,39 @@ fn pnpm_lockfile_false_makes_the_lockfile_ineligible() -> Result<()> {
 }
 
 #[test]
+fn pnpm_10_derives_locking_before_merging_workspace_settings() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    pnpm_workspace(root)?;
+    write_package_json(root, r#"{"name":"root","packageManager":"pnpm@10.34.0"}"#)?;
+    let detector = ProjectDetector::new(root.join("packages/core"));
+    fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages: ['packages/*']\nlockfile: false\nsharedWorkspaceLockfile: true\nlockfileDir: ''\n",
+    )?;
+    fs::write(
+        root.join(".npmrc"),
+        "lockfile=true\npackage-lock=false\nshared-workspace-lockfile=false\nlockfile-dir=other\n",
+    )?;
+    let ws = detector.workspace()?;
+    assert!(matches!(
+        lockfile(&ws),
+        LockfileState::Found { dir, .. } if dir == root
+    ));
+
+    fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages: ['packages/*']\nlockfile: true\n",
+    )?;
+    for flags in ["package-lock=false", "lockfile=false\npackage-lock=true"] {
+        fs::write(root.join(".npmrc"), flags)?;
+        let ws = detector.workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Unlocked(Ok(()))));
+    }
+    Ok(())
+}
+
+#[test]
 fn pnpm_shared_lockfile_false_uses_the_members_own() -> Result<()> {
     let tmp = TempDir::new()?;
     pnpm_workspace(tmp.path())?;
@@ -1038,7 +1071,10 @@ fn workspaces_root(root: &Path, workspaces: &str, lock: (&str, &str)) -> Result<
     )?;
     fs::write(root.join(lock.0), lock.1)?;
     for member in ["a", "b", "c", "skip"] {
-        write_package_json(&root.join("packages").join(member), r#"{"name":"m"}"#)?;
+        write_package_json(
+            &root.join("packages").join(member),
+            &format!(r#"{{"name":"{member}","version":"1.0.0"}}"#),
+        )?;
     }
     Ok(())
 }
@@ -1162,5 +1198,170 @@ fn a_lock_conflicting_with_package_manager_is_unknown() -> Result<()> {
     );
     let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
     assert_eq!(member_names(&ws), ["a", "b", "c", "skip"]);
+    Ok(())
+}
+
+#[test]
+fn uncertain_membership_reconciles_possible_registry_selectors() -> Result<()> {
+    use check_updates_core::types::Source;
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"workspaces":["tools/["]}"#)?;
+    fs::write(root.join("package-lock.json"), "{}")?;
+    fs::write(root.join(".npmrc"), "@team:registry=https://private.org/\n")?;
+    write_package_json(&root.join("tools/x"), "{}")?;
+
+    let ws = ProjectDetector::new(root.join("tools/x")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+    let config = &ws.manifests[0].registries;
+    assert_eq!(config.source("@team/x"), Source::AmbiguousRegistry);
+    assert_eq!(config.source("public"), Source::Npm);
+    Ok(())
+}
+
+#[test]
+fn conflicting_managers_consult_only_the_candidate_registries() -> Result<()> {
+    use check_updates_core::types::Source;
+
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"packageManager":"bun@1.2.0"}"#)?;
+    fs::write(root.join("package-lock.json"), "{}")?;
+    fs::write(
+        root.join("bunfig.toml"),
+        "[install.scopes]\nteam = 'https://private.org/'\n",
+    )?;
+    fs::write(
+        root.join(".yarnrc.yml"),
+        "npmRegistryServer: https://private.org/\n",
+    )?;
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Unknown(_)));
+    let config = &ws.manifests[0].registries;
+    assert_eq!(config.source("@team/x"), Source::AmbiguousRegistry);
+    assert_eq!(config.source("public"), Source::Npm);
+    Ok(())
+}
+
+#[test]
+fn nested_pnpm_workspace_governs_itself_and_its_members() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"name":"outer"}"#)?;
+    fs::write(root.join("pnpm-workspace.yaml"), "packages: ['inner/**']\n")?;
+    fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+    let inner = root.join("inner");
+    pnpm_workspace(&inner)?;
+    let ws = ProjectDetector::new(inner.clone()).workspace()?;
+    assert_eq!(member_names(&ws), ["core"]);
+    assert!(ws.manifests.iter().all(|m| matches!(
+        &m.lockfile,
+        LockfileState::Found { dir, .. } if dir == &inner
+    )));
+    fs::remove_file(inner.join("pnpm-lock.yaml"))?;
+    let ws = ProjectDetector::new(inner.join("packages/core")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Unlocked(_)));
+    Ok(())
+}
+
+#[test]
+fn classic_does_not_search_past_a_rejecting_declaration() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"name":"root","workspaces":["group/*"]}"#)?;
+    fs::write(root.join("yarn.lock"), CLASSIC_LOCK)?;
+    write_package_json(&root.join("group"), r#"{"workspaces":["other"]}"#)?;
+    write_package_json(
+        &root.join("group/core"),
+        r#"{"name":"core","version":"1.0.0"}"#,
+    )?;
+    let ws = ProjectDetector::new(root.join("group/core")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Unlocked(_)));
+    Ok(())
+}
+
+#[test]
+fn berry_discovers_explicit_hidden_members_and_ignores_internal_trees() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(
+        root,
+        r#"{"name":"root","workspaces":["packages/*","packages/.internal","packages/.yarn","packages/.git"]}"#,
+    )?;
+    fs::write(root.join("yarn.lock"), BERRY_LOCK)?;
+    for name in [
+        ".internal",
+        ".hidden",
+        ".git",
+        ".yarn",
+        "bower_components",
+        "jspm_packages",
+    ] {
+        write_package_json(&root.join("packages").join(name), "{}")?;
+    }
+    let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+    assert_eq!(
+        member_names(&ws),
+        [".internal", "bower_components", "jspm_packages"]
+    );
+    let ws = ProjectDetector::new(root.join("packages/.internal")).workspace()?;
+    assert!(matches!(lockfile(&ws), LockfileState::Found { .. }));
+    Ok(())
+}
+
+#[test]
+fn bun_can_export_a_classic_lock_alongside_its_own() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    write_package_json(root, r#"{"name":"root"}"#)?;
+    fs::write(root.join("bun.lock"), "{}")?;
+    fs::write(root.join("yarn.lock"), CLASSIC_LOCK)?;
+    let detector = ProjectDetector::new(root.to_path_buf());
+    assert!(matches!(
+        lockfile(&detector.workspace()?),
+        LockfileState::Unknown(_)
+    ));
+    fs::write(
+        root.join("bunfig.toml"),
+        "[install.lockfile]\nprint = 'yarn'\n",
+    )?;
+    assert!(matches!(
+        lockfile(&detector.workspace()?),
+        LockfileState::Found {
+            kind: LockfileType::Bun,
+            ..
+        }
+    ));
+    fs::write(root.join("yarn.lock"), BERRY_LOCK)?;
+    assert!(matches!(
+        lockfile(&detector.workspace()?),
+        LockfileState::Unknown(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn bun_and_classic_skip_members_without_required_metadata() -> Result<()> {
+    for (lock, expected) in [
+        (("bun.lock", "{}"), vec!["named", "valid"]),
+        (("yarn.lock", CLASSIC_LOCK), vec!["valid"]),
+    ] {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        write_package_json(root, r#"{"name":"root","workspaces":["packages/*"]}"#)?;
+        fs::write(root.join(lock.0), lock.1)?;
+        write_package_json(&root.join("packages/missing"), "{}")?;
+        write_package_json(&root.join("packages/named"), r#"{"name":"named"}"#)?;
+        write_package_json(
+            &root.join("packages/valid"),
+            r#"{"name":"valid","version":"1.0.0"}"#,
+        )?;
+        let ws = ProjectDetector::new(root.to_path_buf()).workspace()?;
+        assert_eq!(member_names(&ws), expected);
+        assert!(!ws.diagnostics.is_empty());
+        let ws = ProjectDetector::new(root.join("packages/missing")).workspace()?;
+        assert!(matches!(lockfile(&ws), LockfileState::Unlocked(_)));
+    }
     Ok(())
 }

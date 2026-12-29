@@ -11,7 +11,7 @@ use check_updates_core::{
 use clap::Parser;
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use ncu::cli::Args;
@@ -221,10 +221,8 @@ fn main() -> Result<()> {
 }
 
 fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
-    if args.update && !args.json {
-        println!(
-            "Note: --update flag is ignored in global mode. Commands will be shown instead.\n"
-        );
+    if args.update {
+        eprintln!("warning: --update is ignored in global mode");
     }
 
     // 1. Discover global packages
@@ -246,7 +244,7 @@ fn run_global_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
         .iter()
         .filter(|package| package.should_query_registry())
         .map(|p| p.name.clone())
-        .collect::<HashSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
 
@@ -502,16 +500,11 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
 
     // Render output
     let renderer = TableRenderer::new(true);
-    if args.update && to_render.is_empty() {
-        println!("No dependencies updated.");
-    } else {
-        let header = if args.update {
-            "Dependencies updated:"
-        } else {
-            "Outdated dependencies:"
-        };
-        renderer.render_deduped(&to_render, header);
-    }
+    renderer.render_project(
+        &to_render,
+        args.update,
+        !unchecked.is_empty() || !warnings.is_empty() || !errors.is_empty(),
+    );
     if args.update {
         renderer.render_withdrawals_without_updates(&rows, &written);
     }

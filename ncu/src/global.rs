@@ -13,20 +13,25 @@ use std::str::FromStr;
 pub enum Origin {
     Npm,
     NonPublicRegistry,
+    UnverifiedTarball,
 }
 
 impl Origin {
-    fn from_resolved(resolved: Option<&str>) -> Self {
+    fn from_resolved(name: &str, version: Option<&str>, resolved: Option<&str>) -> Self {
         // Older npm listings can omit resolved. Preserve the npm-list policy
         // for those entries: today's configuration cannot identify the
         // historical source of an installed package.
         let Some(resolved) = resolved.filter(|value| !value.is_empty()) else {
             return Self::Npm;
         };
-        if url::Url::parse(resolved).is_ok_and(|url| crate::npm::is_public_registry_host(&url)) {
-            Self::Npm
-        } else {
-            Self::NonPublicRegistry
+        // npm lists aliases under their install name. Comparing that name
+        // to the registry would check a different package even on npmjs.org.
+        if !url::Url::parse(resolved).is_ok_and(|url| crate::npm::is_public_registry_host(&url)) {
+            return Self::NonPublicRegistry;
+        }
+        match crate::installed::check_registry_tarball(resolved, name) {
+            Ok(Some(release)) if Some(release.as_str()) == version => Self::Npm,
+            _ => Self::UnverifiedTarball,
         }
     }
 }
@@ -35,6 +40,7 @@ impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Origin::Npm => write!(f, "npm"),
+            Origin::UnverifiedTarball => write!(f, "unverified npm tarball"),
             Origin::NonPublicRegistry => write!(f, "outside the public npm registry"),
         }
     }
@@ -62,6 +68,9 @@ impl GlobalPackage {
                 same_major,
                 RequirementSyntax::Npm,
             ),
+            Origin::UnverifiedTarball => Verdict::NotChecked {
+                reason: "npm tarball does not identify the listed package and version",
+            },
             Origin::NonPublicRegistry => Verdict::NotChecked {
                 reason: "installed from outside the public npm registry",
             },
@@ -138,10 +147,8 @@ impl GlobalPackageDiscovery {
                 .context("expected an npm dependencies object")?;
             for (name, dep_data) in deps {
                 // The dependency key identifies the install even without a usable version.
-                let installed_version = dep_data
-                    .get("version")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|version| Version::from_str(version).ok());
+                let version = dep_data.get("version").and_then(serde_json::Value::as_str);
+                let installed_version = version.and_then(|version| Version::from_str(version).ok());
                 // npm's global listing can omit resolved for both registry
                 // installs and local tarballs. Keep checking entries without
                 // provenance for compatibility with ordinary registry installs.
@@ -149,7 +156,7 @@ impl GlobalPackageDiscovery {
                 packages.push(GlobalPackage {
                     name: name.clone(),
                     installed_version,
-                    origin: Origin::from_resolved(resolved),
+                    origin: Origin::from_resolved(name, version, resolved),
                 });
             }
         } else if let Some(error) = data.get("error") {
@@ -230,6 +237,33 @@ mod tests {
         let json = r#"{"version": "10.2.0", "name": "lib"}"#;
         let packages = discovery.parse_npm_global_json(json).expect("should parse");
         assert!(packages.is_empty());
+    }
+
+    #[test]
+    fn global_tarballs_must_identify_the_install_name_and_release() {
+        let packages = GlobalPackageDiscovery::new()
+            .parse_npm_global_json(
+                r#"{"dependencies":{
+                    "alias":{"version":"1.0.0","resolved":"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"},
+                    "pkg":{"version":"1.0.0","resolved":"https://registry.npmjs.org/pkg/-/pkg-2.0.0.tgz"},
+                    "other":{"version":"1.0.0","resolved":"https://registry.npmjs.org/other.tgz"},
+                    "@org/pkg":{"version":"1.0.0","resolved":"https://registry.npmjs.org/@org/pkg/-/pkg-1.0.0.tgz"}
+                }}"#,
+            )
+            .expect("valid npm listing");
+        assert_eq!(packages.len(), 4);
+        for package in packages {
+            if package.name == "@org/pkg" {
+                assert!(package.should_query_registry());
+            } else {
+                assert_eq!(package.origin, Origin::UnverifiedTarball);
+                assert!(!package.should_query_registry());
+                assert!(matches!(
+                    package.registry_verdict(None, false),
+                    Verdict::NotChecked { .. }
+                ));
+            }
+        }
     }
 
     #[test]

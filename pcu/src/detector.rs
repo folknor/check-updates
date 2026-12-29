@@ -241,19 +241,19 @@ impl ProjectDetector {
 
     /// Find an eligible lock beside a manifest or in a layout subdirectory.
     pub(crate) fn locate_lock(dir: &Path, filenames: &[&str]) -> Option<PathBuf> {
-        Self::lock_at(dir, filenames)
-            .or_else(|| Self::locate_below(dir, filenames, MAX_SEARCH_DEPTH))
+        Self::lock_at(dir, dir, filenames)
+            .or_else(|| Self::locate_below(dir, dir, filenames, MAX_SEARCH_DEPTH))
     }
 
-    fn lock_at(dir: &Path, filenames: &[&str]) -> Option<PathBuf> {
+    fn lock_at(root: &Path, dir: &Path, filenames: &[&str]) -> Option<PathBuf> {
         filenames
             .iter()
             .map(|name| dir.join(name))
-            .find(|path| path.is_file())
+            .find(|path| lock_within(root, path) && path.is_file())
     }
 
     /// Prefer the nearest eligible directory, then directory name and file order.
-    fn locate_below(dir: &Path, filenames: &[&str], depth: usize) -> Option<PathBuf> {
+    fn locate_below(root: &Path, dir: &Path, filenames: &[&str], depth: usize) -> Option<PathBuf> {
         if depth == 0 {
             return None;
         }
@@ -261,7 +261,9 @@ impl ProjectDetector {
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            // Search physical layout directories. A directory link can
+            // cross the project boundary or bypass a nested manifest.
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -281,16 +283,26 @@ impl ProjectDetector {
         subdirs.sort();
 
         for subdir in &subdirs {
-            if let Some(path) = Self::lock_at(subdir, filenames) {
+            if let Some(path) = Self::lock_at(root, subdir, filenames) {
                 return Some(path);
             }
         }
         for subdir in &subdirs {
-            if let Some(found) = Self::locate_below(subdir, filenames, depth - 1) {
+            if let Some(found) = Self::locate_below(root, subdir, filenames, depth - 1) {
                 return Some(found);
             }
         }
         None
+    }
+}
+
+// Keep the original lock name for format selection even for an in-tree link.
+fn lock_within(root: &Path, path: &Path) -> bool {
+    match path.canonicalize() {
+        Ok(target) => root
+            .canonicalize()
+            .is_ok_and(|root| target.starts_with(root)),
+        Err(_) => false,
     }
 }
 
@@ -309,6 +321,17 @@ impl ProjectDetector {
 /// syntax error with better context than the detector could.
 pub fn classify_pyproject(pyproject_path: &Path) -> anyhow::Result<PackageManager> {
     pyproject_context(pyproject_path).map(|(manager, _)| manager)
+}
+
+/// uv resolves relative environment overrides from the workspace root,
+/// even when the member has its own .venv and the workspace has no lock.
+pub(crate) fn project_environment(project: &Path, uv_override: Option<&Path>) -> PathBuf {
+    let location = uv_override.unwrap_or_else(|| Path::new(".venv"));
+    match pyproject_context(&project.join("pyproject.toml")) {
+        Ok((PackageManager::Uv, Governing::WorkspaceMember { root })) => root.join(location),
+        Ok((PackageManager::Uv, Governing::Lock(_))) => project.join(location),
+        _ => project.join(".venv"),
+    }
 }
 
 /// What governs a pyproject's installed versions.
@@ -363,7 +386,7 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, G
     }
 
     for (_, manager) in &managers {
-        if let Some(lock) = ProjectDetector::lock_at(dir, manager.lock_names()) {
+        if let Some(lock) = ProjectDetector::lock_at(dir, dir, manager.lock_names()) {
             return Ok((manager.clone(), Governing::Lock(Some(lock))));
         }
     }
@@ -373,7 +396,7 @@ fn pyproject_context(pyproject_path: &Path) -> anyhow::Result<(PackageManager, G
         .flat_map(|(_, manager)| manager.lock_names())
         .copied()
         .collect();
-    if let Some(lock) = ProjectDetector::locate_below(dir, &names, MAX_SEARCH_DEPTH)
+    if let Some(lock) = ProjectDetector::locate_below(dir, dir, &names, MAX_SEARCH_DEPTH)
         && let Some((_, manager)) = managers
             .into_iter()
             .find(|(_, manager)| manager.lock_names().iter().any(|name| lock.ends_with(name)))
@@ -520,6 +543,12 @@ fn workspace_member_baseline(member: &Path, root: &Path) -> ManifestBaseline {
     let lock = root.join("uv.lock");
     match fs::symlink_metadata(&lock) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(metadata) if metadata.is_symlink() && !lock_within(root, &lock) => {
+            return ManifestBaseline::Unknown(UnknownReason::UnreadableLock(format!(
+                "{} does not resolve within the workspace",
+                lock.display()
+            )));
+        }
         _ => return ManifestBaseline::Locked(lock),
     }
     ManifestBaseline::Unlocked(
@@ -534,8 +563,9 @@ const REDIRECTING_UV_KEYS: [&str; 3] = [
     "constraint-dependencies",
 ];
 
-/// Inspect project-local uv settings that can change the resolution of a
-/// plain requirement. The dependency parser only extracts declarations.
+/// Check whether a declared floor can stand in for an unlocked version.
+/// Index routing is separate. The pyproject parser's UvContext checks the
+/// governing uv.toml even without a lock, before any PyPI query.
 pub fn check_unlocked_redirection(project: &Path) -> Result<(), UnknownReason> {
     for filename in ["pyproject.toml", "uv.toml"] {
         uv_redirection(&project.join(filename), &REDIRECTING_UV_KEYS)?;
@@ -584,6 +614,30 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_search_stays_in_the_project() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir_in(".").unwrap();
+        let other = tempfile::tempdir_in(".").unwrap();
+        let outside = other.path().canonicalize().unwrap();
+        fs::write(outside.join("uv.lock"), "").unwrap();
+        symlink(&outside, root.path().join("layout")).unwrap();
+        symlink(outside.join("uv.lock"), root.path().join("uv.lock")).unwrap();
+        assert!(ProjectDetector::locate_lock(root.path(), &LOCK_FILES).is_none());
+        fs::write(root.path().join("pins"), "").unwrap();
+        let alias = root.path().join("poetry.lock");
+        symlink("pins", &alias).unwrap();
+        assert_eq!(
+            ProjectDetector::locate_lock(root.path(), &LOCK_FILES),
+            Some(alias)
+        );
+        assert!(matches!(
+            workspace_member_baseline(&root.path().join("member"), root.path()),
+            ManifestBaseline::Unknown(UnknownReason::UnreadableLock(_))
+        ));
+    }
 
     #[test]
     fn test_detect_pip_requirements() {

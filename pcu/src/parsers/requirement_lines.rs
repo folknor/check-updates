@@ -21,6 +21,9 @@ impl LogicalLine {
     }
 
     /// Map a specifier contained in one original physical line.
+    /// A split specifier contains synthetic whitespace at the join. Replacing
+    /// that range as a single span would discard the continuation and its
+    /// formatting, so it retains declaration identity only.
     pub(super) fn source_span(&self, span: Range<usize>) -> Option<Range<usize>> {
         let (segment, offset) = self
             .segments

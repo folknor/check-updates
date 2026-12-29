@@ -12,7 +12,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
 
 /// Source of a globally installed cargo crate
@@ -219,71 +218,78 @@ impl GlobalPackageDiscovery {
 /// How many GitHub API requests we allow in flight at once.
 const GIT_CHECK_CONCURRENCY: usize = 5;
 
-/// Check git repositories for newer commits
+/// Check git repositories for newer commits, keyed by position in `packages`.
 ///
 /// Requests run concurrently. `progress` is invoked once per completed
 /// package with a count of the packages completed so far.
-pub fn check_git_updates<F>(packages: &[GlobalPackage], progress: F) -> HashMap<String, Verdict>
-where
-    F: Fn(usize) + Sync,
-{
+pub fn check_git_updates(
+    packages: &[GlobalPackage],
+    progress: impl FnMut(usize),
+) -> HashMap<usize, Verdict> {
     check_git_updates_with_failures(packages, progress).0
 }
 
 /// Check GitHub installs and retain classified failures for error reporting.
-pub fn check_git_updates_with_failures<F>(
+/// Positions distinguish installations even when their crate names match.
+pub fn check_git_updates_with_failures(
     packages: &[GlobalPackage],
-    progress: F,
-) -> (HashMap<String, Verdict>, Vec<FetchError>)
-where
-    F: Fn(usize) + Sync,
-{
+    progress: impl FnMut(usize),
+) -> (HashMap<usize, Verdict>, Vec<FetchError>) {
+    let client = std::sync::OnceLock::new();
+    collect_git_updates(packages, progress, |name, url, hash| {
+        check_github_repo(client.get_or_init(FetchClient::github), name, url, hash)
+    })
+}
+
+fn collect_git_updates(
+    packages: &[GlobalPackage],
+    mut progress: impl FnMut(usize),
+    compare: impl Fn(&str, &str, &str) -> Result<Verdict, FetchError> + Sync,
+) -> (HashMap<usize, Verdict>, Vec<FetchError>) {
     let git_packages: Vec<_> = packages
         .iter()
-        .filter_map(|pkg| match &pkg.origin {
+        .enumerate()
+        .filter_map(|(index, pkg)| match &pkg.origin {
             Origin::Git {
                 git_url,
                 git_hash,
                 git_reference,
-            } => Some((&pkg.name, git_url, git_hash, git_reference)),
+            } => Some((index, &pkg.name, git_url, git_hash, git_reference)),
             _ => None,
         })
         .collect();
-    if git_packages.is_empty() {
-        return (HashMap::new(), Vec::new());
-    }
 
-    let client = FetchClient::github();
-    let done = AtomicUsize::new(0);
+    let mut done = 0;
     let outcomes = run_bounded(
         &git_packages,
         GIT_CHECK_CONCURRENCY,
-        |(name, url, installed_hash, reference)| {
-            let status = match installed_hash {
-                None => Ok(Verdict::NotChecked {
+        |(_, name, url, installed_hash, reference)| {
+            // Incomplete install metadata still needs its own verdict.
+            let Some(hash) = installed_hash else {
+                return Ok(Verdict::NotChecked {
                     reason: "installed commit unavailable",
-                }),
-                Some(hash) => {
-                    let reference = reference
-                        .as_ref()
-                        .map_or_else(|| "HEAD".to_string(), GitReference::comparison_ref);
-                    match github_comparison_url(url, hash, &reference) {
-                        Some(url) => check_github_repo(&client, name, url.as_str(), hash),
-                        None => Ok(Verdict::NotChecked {
-                            reason: "unsupported git remote",
-                        }),
-                    }
-                }
+                });
             };
-            progress(done.fetch_add(1, Ordering::Relaxed) + 1);
-            status
+            let reference = reference
+                .as_ref()
+                .map_or_else(|| "HEAD".to_string(), GitReference::comparison_ref);
+            match github_comparison_url(url, hash, &reference) {
+                Some(url) => compare(name, url.as_str(), hash),
+                None => Ok(Verdict::NotChecked {
+                    reason: "unsupported git remote",
+                }),
+            }
         },
-        |_, _| {},
+        |_, _| {
+            // A panic is also a completed outcome.
+            done += 1;
+            progress(done);
+        },
     );
 
     let mut results = HashMap::new();
     let mut failures = Vec::new();
-    for ((name, ..), outcome) in git_packages.into_iter().zip(outcomes) {
+    for ((index, name, ..), outcome) in git_packages.into_iter().zip(outcomes) {
         let status = outcome.unwrap_or_else(|panic| {
             Err(FetchError::new(
                 name,
@@ -299,7 +305,7 @@ where
                 verdict
             }
         };
-        results.insert(name.clone(), verdict);
+        results.insert(index, verdict);
     }
 
     (results, failures)
@@ -439,22 +445,16 @@ fn github_comparison_verdict(json: &serde_json::Value, installed_hash: &str) -> 
     }
 }
 
-/// Check path installs once per Git worktree while keeping the member path for reinstalling.
-pub fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, Verdict> {
-    let paths: Vec<_> = packages
-        .iter()
-        .filter_map(|pkg| match &pkg.origin {
-            Origin::Path { local_path } => Some((pkg.name.clone(), local_path.clone())),
-            _ => None,
-        })
-        .collect();
-    let Ok((worktrees, mut results)) = catch_panic(|| group_worktrees(paths)) else {
+/// Check path installs once per Git worktree, keyed by position in `packages`.
+pub fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<usize, Verdict> {
+    let Ok((worktrees, mut results)) = catch_panic(|| group_worktrees(packages)) else {
         return packages
             .iter()
-            .filter(|pkg| matches!(pkg.origin, Origin::Path { .. }))
-            .map(|pkg| {
+            .enumerate()
+            .filter(|(_, pkg)| matches!(pkg.origin, Origin::Path { .. }))
+            .map(|(index, _)| {
                 (
-                    pkg.name.clone(),
+                    index,
                     Verdict::unknown("Git worktree discovery task failed"),
                 )
             })
@@ -469,24 +469,27 @@ pub fn check_path_updates(packages: &[GlobalPackage]) -> HashMap<String, Verdict
         |(root, _)| check_local_git_repo(root),
         |_, _| {},
     );
-    for ((_, names), outcome) in worktrees.into_iter().zip(outcomes) {
+    for ((_, indices), outcome) in worktrees.into_iter().zip(outcomes) {
         let status = outcome.unwrap_or_else(|_| Verdict::unknown("Git worktree check task failed"));
-        results.extend(names.into_iter().map(|name| (name, status.clone())));
+        results.extend(indices.into_iter().map(|index| (index, status.clone())));
     }
 
     results
 }
 
 fn group_worktrees(
-    paths: Vec<(String, PathBuf)>,
-) -> (HashMap<PathBuf, Vec<String>>, HashMap<String, Verdict>) {
-    let mut worktrees: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    packages: &[GlobalPackage],
+) -> (HashMap<PathBuf, Vec<usize>>, HashMap<usize, Verdict>) {
+    let mut worktrees: HashMap<PathBuf, Vec<usize>> = HashMap::new();
     let mut failed = HashMap::new();
-    for (name, path) in paths {
-        match git_worktree_root(&path) {
-            Some(root) => worktrees.entry(root).or_default().push(name),
+    for (index, package) in packages.iter().enumerate() {
+        let Origin::Path { local_path } = &package.origin else {
+            continue;
+        };
+        match git_worktree_root(local_path) {
+            Some(root) => worktrees.entry(root).or_default().push(index),
             None => {
-                failed.insert(name, Verdict::unknown("could not find local Git worktree"));
+                failed.insert(index, Verdict::unknown("could not find local Git worktree"));
             }
         }
     }
@@ -574,6 +577,7 @@ fn check_local_git_repo(path: &Path) -> Verdict {
         .is_ok_and(|output| output.status.success())
     {
         return Verdict::Unknown {
+            latest: None,
             reason: "git fetch failed",
             dirty: Some(dirty),
         };
@@ -591,11 +595,13 @@ fn check_local_git_repo(path: &Path) -> Verdict {
         // Cargo's path install record has no commit. A checkout that has
         // caught up with upstream may still have an older binary installed.
         Some(0) => Verdict::Unknown {
+            latest: None,
             reason: PATH_INSTALLED_COMMIT_UNKNOWN,
             dirty: Some(dirty),
         },
         Some(count) => Verdict::source(count, None, dirty),
         None => Verdict::Unknown {
+            latest: None,
             reason: "could not count commits behind upstream",
             dirty: Some(dirty),
         },
@@ -829,15 +835,20 @@ mod tests {
             }
         );
 
-        let (worktrees, failures) = group_worktrees(vec![
-            (package.name, member),
-            ("another".into(), temp.path().to_path_buf()),
-        ]);
-        assert!(failures.is_empty());
+        let mut sibling = package.clone();
+        sibling.origin = Origin::Path {
+            local_path: temp.path().to_path_buf(),
+        };
+        let mut missing = package.clone();
+        missing.origin = Origin::Path {
+            local_path: temp.path().join("missing"),
+        };
+        let (worktrees, failures) = group_worktrees(&[package, missing, sibling]);
+        assert!(failures.contains_key(&1));
         assert_eq!(worktrees.len(), 1);
-        let (root, names) = worktrees.into_iter().next().expect("shared checkout");
+        let (root, indices) = worktrees.into_iter().next().expect("shared checkout");
         assert_eq!(root.canonicalize()?, temp.path().canonicalize()?);
-        assert_eq!(names, ["example", "another"]);
+        assert_eq!(indices, [0, 2]);
         Ok(())
     }
 
@@ -858,10 +869,10 @@ mod tests {
             }
         );
 
-        let (worktrees, failures) = group_worktrees(vec![(pkg.name.clone(), absent)]);
+        let (worktrees, failures) = group_worktrees(&[pkg]);
         assert!(worktrees.is_empty());
         assert_eq!(
-            failures[&pkg.name].reason(),
+            failures[&0].reason(),
             Some("could not find local Git worktree")
         );
     }
@@ -965,14 +976,27 @@ mod tests {
             git_reference: None,
         };
         let name = package.name.clone();
-        let (verdicts, failures) = check_git_updates_with_failures(&[package], |_| {
-            panic!("progress callback failed");
-        });
-
-        assert_eq!(
-            verdicts[&name].reason(),
-            Some("GitHub comparison task failed")
+        let mut second = package.clone();
+        second.origin = Origin::Git {
+            git_url: "https://github.com/owner/second".to_string(),
+            git_hash: Some("abcdef1234567890".to_string()),
+            git_reference: None,
+        };
+        let mut progress = Vec::new();
+        let (verdicts, failures) = collect_git_updates(
+            &[
+                package,
+                path_check(Verdict::unknown("unused")).package,
+                second,
+            ],
+            |done| progress.push(done),
+            |_, _, _| panic!("comparison failed"),
         );
+
+        assert_eq!(progress, [1, 2]);
+        assert_eq!(verdicts[&0].reason(), Some("installed commit unavailable"));
+        assert_eq!(verdicts.len(), 2);
+        assert_eq!(verdicts[&2].reason(), Some("GitHub comparison task failed"));
         assert!(matches!(
             failures.as_slice(),
             [failure] if failure.package == name && failure.kind == FetchErrorKind::TaskFailed

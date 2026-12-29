@@ -162,6 +162,20 @@ fn reports_empty_global_installation() {
     assert_eq!(report["mode"], "global");
     assert_eq!(report["checks"], json!([]));
     assert_eq!(report["errors"], json!([]));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ccu"))
+        .env("HOME", home.path())
+        .env("CARGO_HOME", home.path().join(".cargo"))
+        .env_remove("CARGO_INSTALL_ROOT")
+        .args(["-gu", "--json"])
+        .output()
+        .expect("run global report with ignored update flag");
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).expect("JSON report"),
+        report
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--update is ignored"));
 }
 
 #[test]
@@ -190,4 +204,142 @@ fn alternate_git_and_sparse_installs_are_not_checked() {
         );
     }
     assert_eq!(report["errors"], json!([]));
+}
+
+#[tokio::test]
+async fn member_update_checks_all_shared_consumers_and_default_path_uses_parent_config() {
+    let server = MockServer::start().await;
+    Mock::given(path("/config.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"dl": server.uri()})))
+        .mount(&server)
+        .await;
+    Mock::given(path("/de/mo/demo"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"name":"demo","vers":"1.0.2","yanked":false}"#),
+        )
+        .mount(&server)
+        .await;
+    let registry = format!("sparse+{}/", server.uri());
+    tokio::task::spawn_blocking(move || {
+        let project = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("create project");
+        let root = project.path().join("workspace");
+        fs::create_dir(project.path().join(".cargo")).expect("create config dir");
+        fs::write(
+            project.path().join(".cargo/config.toml"),
+            format!("[registries.local-test]\nindex = '{registry}'\n"),
+        )
+        .expect("write parent config");
+        for member in ["z", "a", "old"] {
+            let dir = root.join("crates").join(member);
+            fs::create_dir_all(&dir).expect("create member");
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = '{member}'\nversion = '0.1.0'\n[dependencies]\ndemo.workspace = true\n"),
+            )
+            .expect("write member");
+        }
+        let manifest = "[workspace]\nmembers = ['crates/*']\nexclude = ['crates/old']\n[workspace.dependencies]\ndemo = { version = '1.0.0', registry = 'local-test' }\n";
+        fs::write(root.join("Cargo.toml"), manifest).expect("write workspace");
+        let run = |dir: &str, lock: &str| {
+            fs::write(root.join("Cargo.lock"), lock).expect("write lock");
+            let output = Command::new(env!("CARGO_BIN_EXE_ccu"))
+                .current_dir(root.join(dir))
+                .env("CARGO_HOME", root.join("cargo-home"))
+                .env_remove("CARGO_REGISTRIES_LOCAL_TEST_INDEX")
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env_remove("no_proxy")
+                .args(["--json", "-u"])
+                .output()
+                .expect("run ccu");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+            let checks = report["checks"].as_array().expect("checks array");
+            assert_eq!(checks.len(), 1, "{report}");
+            assert_eq!(checks[0]["latest"], "1.0.2");
+            (checks[0].clone(), stderr.into_owned())
+        };
+        let (missing, warning) = run(".", "version = 3\n");
+        assert_eq!(missing["installed_unknown_kind"], "consumer_missing");
+        assert!(warning.contains("installed version unknown for demo (local-test)"));
+        assert!(warning.contains("no entry for package a;"));
+        let lock = |other: &str| format!(
+            "[[package]]
+name = 'z'
+version = '0.1.0'
+dependencies = ['demo 1.0.1']
+[[package]]
+name = 'a'
+version = '0.1.0'
+dependencies = ['demo {other}']
+[[package]]
+name = 'demo'
+version = '1.0.0'
+source = '{registry}'
+[[package]]
+name = 'demo'
+version = '1.0.1'
+source = '{registry}'
+"
+        );
+        let incomplete = lock("1.0.1").replace("name = 'a'", "name = 'unrelated'");
+        let (missing_sibling, _) = run("crates/z", &incomplete);
+        assert_eq!(missing_sibling["installed_unknown_kind"], "consumer_missing");
+        assert_eq!(fs::read_to_string(root.join("Cargo.toml")).expect("workspace"), manifest);
+        fs::write(
+            root.join("crates/z/Cargo.toml"),
+            "[package]\nname = 'z'\nworkspace = '../..'\nversion = '0.1.0'\n[dependencies]\ndemo.workspace = true\n",
+        )
+        .expect("set explicit workspace pointer");
+        let (mixed, _) = run("crates/z", &lock("1.0.0"));
+        assert_eq!(mixed["installed_unknown_kind"], "members_disagree");
+        assert_eq!(mixed["installed_unknown_reason"], "workspace members disagree about this declaration: locked at 1.0.0; locked at 1.0.1");
+        assert_eq!(fs::read_to_string(root.join("Cargo.toml")).expect("workspace"), manifest);
+        let (agreed, _) = run(".", &lock("1.0.1"));
+        assert_eq!(agreed["installed"], "1.0.1");
+        assert!(fs::read_to_string(root.join("Cargo.toml")).expect("workspace").contains("1.0.2"));
+    })
+    .await
+    .expect("join ccu subprocess");
+}
+
+#[tokio::test]
+async fn skipped_registry_cannot_produce_an_all_current_summary() {
+    let server = MockServer::start().await;
+    Mock::given(path("/config.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "dl": server.uri(), "auth-required": true
+        })))
+        .mount(&server)
+        .await;
+    let project = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("project");
+    let root = project.path();
+    fs::create_dir(root.join(".cargo")).expect("config directory");
+    fs::write(
+        root.join(".cargo/config.toml"),
+        format!(
+            "[registries.local-test]\nindex = 'sparse+{}/'\n",
+            server.uri()
+        ),
+    )
+    .expect("config");
+    fs::write(root.join("Cargo.toml"),
+        "[package]\nname = 'demo'\nversion = '0.1.0'\n[dependencies]\nprivate = { version = '1', registry = 'local-test' }\n").expect("manifest");
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ccu"))
+            .current_dir(project.path())
+            .env("CARGO_HOME", project.path().join("cargo-home"))
+            .env_remove("CARGO_REGISTRIES_LOCAL_TEST_INDEX")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("no_proxy")
+            .output()
+            .expect("run ccu")
+    })
+    .await
+    .expect("join ccu");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("Not checked"), "{stdout}");
+    assert!(!stdout.contains("up to date"), "{stdout}");
 }

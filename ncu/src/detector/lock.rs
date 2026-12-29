@@ -56,28 +56,58 @@ pub(super) fn decide(
         if let Some(error) = &pnpm.error {
             return LockDecision::Unknown(error.clone());
         }
-        if pnpm.get("lockfileDir").is_some() || npmrc.get("lockfile-dir").is_some() {
-            return LockDecision::Unknown(
-                "a custom pnpm lockfileDir is set, which ncu does not support".to_string(),
-            );
-        }
-        let locking_off = match npmrc.flag("lockfile") {
-            Ok(flag) => pnpm.flag("lockfile") == Some(false) || flag == Some(false),
-            Err(reason) => return LockDecision::Unknown(reason),
+        // pnpm 10 computes useLockfile from npmrc before applying the
+        // workspace settings. A later YAML "lockfile" does not recompute it.
+        // Without a pinned major keep honoring the workspace lockfile flag.
+        let pnpm10 = root
+            .package_json()
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|manifest| manifest.get("packageManager")?.as_str())
+            .is_some_and(|spec| spec.starts_with("pnpm@10."));
+        let workspace_lock = if pnpm10 {
+            pnpm.flag("useLockfile")
+        } else {
+            pnpm.flag("lockfile")
         };
-        if locking_off {
+        let locking = match workspace_lock {
+            Some(enabled) => enabled,
+            None => match npmrc.flag("lockfile") {
+                Ok(Some(enabled)) => enabled,
+                Ok(None) => match npmrc.flag("package-lock") {
+                    Ok(enabled) => enabled.unwrap_or(true),
+                    Err(reason) => return LockDecision::Unknown(reason),
+                },
+                Err(reason) => return LockDecision::Unknown(reason),
+            },
+        };
+        if !locking {
             if lock.is_some() {
                 diagnostics.push(format!(
-                    "pnpm is configured with lockfile: false, so {} is ignored",
+                    "pnpm locking is disabled, so {} is ignored",
                     root.dir().join("pnpm-lock.yaml").display()
                 ));
             }
             return LockDecision::Unlocked;
         }
-        // Per-project lock files only when pnpm is explicitly told so.
-        let per_project = match npmrc.flag("shared-workspace-lockfile") {
-            Ok(flag) => pnpm.flag("sharedWorkspaceLockfile") == Some(false) || flag == Some(false),
-            Err(reason) => return LockDecision::Unknown(reason),
+        // Workspace settings replace the corresponding npmrc settings.
+        // A custom directory is unsupported even when both sources name one.
+        let custom_dir = match pnpm.get("lockfileDir") {
+            Some(dir) => !dir.is_null() && dir.as_str() != Some(""),
+            None => npmrc.get("lockfile-dir").is_some(),
+        };
+        if custom_dir {
+            return LockDecision::Unknown(
+                "a custom pnpm lockfileDir is set, which ncu does not support".to_string(),
+            );
+        }
+        let per_project = match pnpm.flag("sharedWorkspaceLockfile") {
+            Some(shared) => !shared,
+            None => match npmrc.flag("shared-workspace-lockfile") {
+                Ok(flag) => flag == Some(false),
+                Err(reason) => return LockDecision::Unknown(reason),
+            },
         };
         if per_project && project.dir() != root.dir() {
             return match project.has_lock(LockfileType::Pnpm) {

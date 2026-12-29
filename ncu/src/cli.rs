@@ -5,9 +5,10 @@ use std::path::PathBuf;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "ncu")]
 #[command(author, version, about, long_about = None)]
+#[command(group(clap::ArgGroup::new("policy_context").multiple(true)))]
 pub struct Args {
     /// Check globally installed packages (npm)
-    #[arg(short, long)]
+    #[arg(short, long, group = "policy_context")]
     pub global: bool,
 
     /// Path to project directory (defaults to current directory)
@@ -15,17 +16,17 @@ pub struct Args {
     pub path: Option<PathBuf>,
 
     /// Update package.json (patch updates only by default)
-    #[arg(short, long)]
+    #[arg(short, long, group = "policy_context")]
     pub update: bool,
 
-    /// Limit to patch and minor updates (use with -u as -um; in global mode it
-    /// hides major updates from the report)
-    #[arg(short, long)]
+    /// Include minor updates with -u. In global mode, target the newest
+    /// eligible registry release in the installed major series.
+    #[arg(short, long, requires = "policy_context")]
     pub minor: bool,
 
-    /// Force update all to absolute latest (use with -u as -uf; in global mode
-    /// it lifts the -m filter)
-    #[arg(short, long)]
+    /// Target absolute latest with -u. In global mode, override -m and
+    /// target the newest eligible registry release across all majors.
+    #[arg(short, long, requires = "policy_context")]
     pub force: bool,
 
     /// Include pre-release versions
@@ -40,5 +41,21 @@ pub struct Args {
 impl Args {
     pub fn project_path(&self) -> PathBuf {
         self.path.clone().unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policies_require_an_update_or_global_check() {
+        for flag in ["-m", "-f"] {
+            assert!(Args::try_parse_from(["tool", flag]).is_err());
+            for mode in ["-u", "-g"] {
+                assert!(Args::try_parse_from(["tool", mode, flag]).is_ok());
+            }
+        }
+        assert!(Args::try_parse_from(["tool", "-g", "."]).is_err());
     }
 }

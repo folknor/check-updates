@@ -28,14 +28,27 @@ fn serialize_manifest_path<S: Serializer>(path: &Path, serializer: S) -> Result<
 pub struct ManifestSource {
     file: PathBuf,
     text: Arc<str>,
+    outside_project: bool,
 }
 
 impl ManifestSource {
     pub fn new(path: &Path, text: &str) -> Option<Self> {
-        Some(Self {
-            file: fs::canonicalize(path).ok()?,
+        Some(Self::from_resolved(fs::canonicalize(path).ok()?, text))
+    }
+
+    /// Keep the exact canonical path used for containment and reading.
+    pub fn from_resolved(file: PathBuf, text: &str) -> Self {
+        Self {
+            file,
             text: Arc::from(text),
-        })
+            outside_project: false,
+        }
+    }
+
+    /// Restrict edits to the canonical project directory.
+    pub fn within(mut self, project: &Path) -> Self {
+        self.outside_project |= !self.file.starts_with(project);
+        self
     }
 
     /// Record identity when the source interval is known but cannot be edited.
@@ -67,7 +80,8 @@ impl ManifestSource {
                 end: span.end,
             },
             snapshot: Arc::clone(&self.text),
-            syntax,
+            syntax: syntax.filter(|_| !self.outside_project),
+            outside_project: self.outside_project,
             spelling: Spelling::Standard,
         })
     }
@@ -79,6 +93,7 @@ pub struct RequirementLocation {
     id: DeclarationId,
     snapshot: Arc<str>,
     syntax: Option<RequirementSyntax>,
+    pub(crate) outside_project: bool,
     // Conda's single-equals spelling can imply a wildcard without writing it.
     spelling: Spelling,
 }
@@ -383,6 +398,7 @@ pub(crate) fn test_location(syntax: RequirementSyntax) -> Option<RequirementLoca
     ManifestSource {
         file: PathBuf::from("manifest"),
         text: Arc::from("1"),
+        outside_project: false,
     }
     .locate(0..1, syntax)
 }
@@ -477,7 +493,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn refuses_a_symlinked_destination_whose_content_changed() {
+    fn refuses_a_redirected_destination_even_when_contents_match() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir_in(".").unwrap();
@@ -494,7 +510,7 @@ mod tests {
         });
 
         // The second path still yields the expected bytes during preflight,
-        // and is written through to `c`. The third then finds `c` changed.
+        // but no longer names the file we agreed to edit.
         fs::remove_file(&second).unwrap();
         symlink("c", &second).unwrap();
 
@@ -502,12 +518,12 @@ mod tests {
         let report = write_requirements_report(locations.iter().map(|location| (location, &spec)));
 
         assert!(matches!(report.outcomes[0].status, WriteStatus::Written));
-        assert!(matches!(report.outcomes[1].status, WriteStatus::Written));
         assert!(matches!(
-            report.outcomes[2].status,
+            report.outcomes[1].status,
             WriteStatus::Failed { .. }
         ));
-        assert_eq!(report.modified_files().len(), 2);
+        assert!(matches!(report.outcomes[2].status, WriteStatus::Skipped));
+        assert_eq!(report.modified_files().len(), 1);
         assert!(
             report
                 .into_result()
@@ -517,7 +533,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(first).unwrap(), "foo ^1.0.1\n");
         assert_eq!(fs::read_link(second).unwrap(), Path::new("c"));
-        assert_eq!(fs::read_to_string(third).unwrap(), "foo ^1.0.1\n");
+        assert_eq!(fs::read_to_string(third).unwrap(), text);
     }
 
     #[test]

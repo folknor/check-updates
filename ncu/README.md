@@ -20,7 +20,7 @@ Run `ncu` in a Node.js project directory to see outdated dependencies. Supports 
 |------|-------------|
 | `-g` | Check globally installed packages (npm only for now) |
 | `-u` | Update `package.json` (patch updates only) |
-| `-m` | Include minor updates (use with `-u` as `-um`) |
+| `-m` | Include minor updates with `-um`. In global mode, target the newest eligible registry release in the installed major series. |
 | `-f` | Force update all to absolute latest (use with `-u` as `-uf`) |
 | `-p` | Include pre-release versions |
 | `--json` | Emit machine-readable JSON on stdout (human-readable output is suppressed; warnings go to stderr) |
@@ -61,7 +61,7 @@ In `-g` mode each check nests the installed package under `package` and lists ev
 $ ncu -g --json | jq '.checks[] | {name: .package.name, installed: .package.installed_version, latest: .latest_version, severity}'
 ```
 
-`package` carries `name`, `installed_version` and `source` (`npm`). The check itself carries `latest_version`, `has_update`, `check_failed` and `severity`, the same names `ccu -g` uses. `check_failed: true` means `has_update: false` is "unknown", not "up to date".
+`package` carries `name`, `installed_version` and `source` (`npm`, `non_public_registry` or `unverified_tarball`). The check itself carries `latest_version`, `has_update`, `check_failed` and `severity`, the same names `ccu -g` uses. `check_failed: true` means `has_update: false` is "unknown", not "up to date".
 
 ## Supported files
 

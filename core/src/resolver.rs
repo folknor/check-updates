@@ -44,6 +44,9 @@ impl DependencyResolver {
                 .filter(|version| is_newer(version, current))
                 .or_else(|| latest.filter(|version| is_newer(version, current)))
                 .cloned(),
+            None if matches!(installed, Installed::Declared(_)) => {
+                in_range.clone().or_else(|| latest.cloned())
+            }
             None => latest.cloned(),
         };
         let writable_current = current.filter(|_| dependency.declaration_blocker().is_none());
@@ -169,7 +172,7 @@ impl DependencyResolver {
     /// when there is something to hint at.
     ///
     /// So for those two variants "in range" means the newest release in the
-    /// major series the dependency is actually on - `base.major`, raised to the
+    /// major series the dependency is actually on - the floor series, raised to the
     /// installed major when the lock file has moved past the declared floor.
     /// A `>=2.28.0` dependency installed at 2.28.0 with 2.32.3 and 3.1.0
     /// published is offered 2.32.3, and told 3.1.0 exists.
@@ -195,10 +198,10 @@ impl DependencyResolver {
                 match spec {
                     VersionSpec::Minimum(base) | VersionSpec::GreaterThan(base) => {
                         let series = match installed {
-                            Some(inst) => base.major.max(inst.major),
-                            None => base.major,
+                            Some(inst) => base.major_series().max(inst.major_series()),
+                            None => base.major_series(),
                         };
-                        v.major == series
+                        v.major_series() == series
                     }
                     _ => true,
                 }
@@ -574,6 +577,21 @@ mod tests {
     // carry nothing. "In range" for `>=` therefore means the newest release in
     // the series the dependency is on: the user is offered 2.32.3 and told that
     // 3.1.0 exists, rather than being offered nothing and told nothing.
+    #[test]
+    fn declared_ceiling_has_no_baseline_for_an_edit() {
+        let dep = create_test_dependency("foo", "<3.0");
+        let info = create_package_info("foo", &["2.0", "3.1"]);
+        let check = DependencyResolver::new().resolve(
+            &dep,
+            &info,
+            &Installed::without_lock(Ok(())),
+            RequirementSyntax::Python,
+        );
+        assert_eq!(check.target(), Some(Version::new(2, 0, 0)));
+        assert_eq!(check.update_blocker(), Some(UpdateBlocker::MissingBaseline));
+        assert!(!check.will_update(UpdateMode::Latest));
+    }
+
     #[test]
     fn unbounded_minimum_stays_in_its_major_series() {
         let resolver = DependencyResolver::new();

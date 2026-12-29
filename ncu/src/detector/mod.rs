@@ -12,12 +12,11 @@
 //!   it open, every candidate's rules must agree. One predicate answers it,
 //!   whether the run starts at the root or at the member.
 //! - **Ownership** (the `governor` function): which workspace governs a
-//!   project. A project claimed by an ancestor workspace is governed by that
-//!   workspace, never by a stray lock file of its own (npm and yarn ignore
-//!   those), except where pnpm is explicitly told to keep per-project lock
-//!   files.
+//!   project. A nested pnpm workspace starts its own search. Yarn Classic
+//!   stops at the nearest workspace declaration. A member's own lock file
+//!   alone is insufficient evidence of a separate npm workspace.
 //! - **Eligibility** (`lock`): whether the governing lock file may be read at
-//!   all (`lockfile: false` makes pnpm ignore one that is still on disk).
+//!   all (disabled locking can leave an obsolete lock file on disk).
 //!   Decided together with ownership: a claiming ancestor's lock decision,
 //!   not the mere presence of a lock file, is what stops the search.
 //!
@@ -45,6 +44,7 @@ use crate::parsers::{LockContext, LockfileType};
 
 use files::{DirFacts, Dirs};
 use lock::LockDecision;
+use manager::Manager;
 use membership::Claim;
 
 pub use lock::importer_key;
@@ -103,44 +103,134 @@ enum Governor {
     /// Whether an ancestor claims the project - and so which lock file governs
     /// it - is unknown: its workspace configuration could not be read, or
     /// holds a pattern ncu cannot evaluate.
-    Unknowable(String),
+    Unknowable(String, RegistryConfig),
+}
+
+/// Both the root walk and direct member lookup skip manifests these
+/// managers omit from their workspace maps. Leave unreadable manifests
+/// visible for the parser to diagnose.
+fn skipped_member(root: &DirFacts, member: &DirFacts) -> Option<&'static str> {
+    let candidates = root.managers().candidates.as_slice();
+    if !matches!(candidates, [Manager::Bun] | [Manager::YarnClassic]) {
+        return None;
+    }
+    let manifest = member.package_json().as_ref().ok()?.as_ref()?;
+    let missing = |field: &str| {
+        manifest
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+    };
+    if missing("name") {
+        Some("missing workspace name")
+    } else if candidates == [Manager::YarnClassic] && missing("version") {
+        Some("missing workspace version")
+    } else {
+        None
+    }
 }
 
 /// The nearest claiming ancestor whose lock decision for `project` is
 /// evidence - a lock file to read, an unresolvable lock situation, or
 /// configuration that says no lock records the project - governs it; failing
-/// that, the nearest claiming ancestor at all. A rejection does not end the
-/// search, and neither does a nested workspace without lock evidence: an
-/// intermediate declaration must not hide the workspace above it that
-/// actually installed this project.
+/// that, the nearest claiming ancestor at all. Manager-specific boundaries
+/// below keep an outer workspace from taking over a nested project.
 fn governor(dirs: &mut Dirs, project: &Path, diagnostics: &mut Vec<String>) -> Governor {
     let project_facts = dirs.at(project);
+    // pnpm finds the nearest pnpm-workspace.yaml starting at cwd itself.
+    // A nested root governs itself even when an outer glob names it.
+    let pnpm_root =
+        |facts: &DirFacts| facts.pnpm().present && facts.managers().candidates == [Manager::Pnpm];
+    if pnpm_root(&project_facts) {
+        return Governor::Itself;
+    }
+    // Classic's findWorkspaceRoot stops on the first workspaces declaration
+    // even if its patterns reject the target. An intermediate package with
+    // no lock may be the declaration that blocks an outer Classic lock.
+    let declares = |facts: &DirFacts| {
+        facts
+            .package_json()
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|manifest| manifest.get("workspaces"))
+            .is_some_and(|value| value.is_array() || value.get("packages").is_some())
+    };
+    let mut saw_workspaces = declares(&project_facts);
     let mut nearest_claim = None;
+    let mut uncertain: Option<(String, RegistryConfig)> = None;
     for ancestor in project.ancestors().skip(1) {
         let facts = dirs.at(ancestor);
+        let classic = facts.managers().candidates == [Manager::YarnClassic];
+        if classic && saw_workspaces {
+            break;
+        }
+        let declaration = declares(&facts);
+        saw_workspaces |= declaration;
+        let boundary = pnpm_root(&facts) || (classic && declaration);
         let read = facts.membership();
         diagnostics.extend(read.notes.iter().cloned());
         let claim = match &read.result {
-            Err(reason) => return Governor::Unknowable(reason.clone()),
+            Err(reason) => {
+                return Governor::Unknowable(reason.clone(), RegistryConfig::uncertain());
+            }
             Ok(None) => Claim::NotMember,
+            Ok(Some(_)) if skipped_member(&facts, &project_facts).is_some() => Claim::NotMember,
             Ok(Some(membership)) => membership.claim(ancestor, project),
         };
         match claim {
-            Claim::Unknown(reason) => return Governor::Unknowable(reason),
+            Claim::Unknown(reason) => {
+                // Consider this root and keep walking for the owner that
+                // would apply if this pattern did not match.
+                let selectors = possible_registries(&facts);
+                if let Some((_, previous)) = &mut uncertain {
+                    previous.reconcile(&selectors);
+                } else {
+                    uncertain = Some((reason, selectors));
+                }
+            }
             Claim::NotMember => {}
             Claim::Member => match lock::decide(&facts, &project_facts, diagnostics) {
                 LockDecision::NoEvidence => {
                     if nearest_claim.is_none() {
-                        nearest_claim = Some(ancestor.to_path_buf());
+                        nearest_claim = Some((facts, LockDecision::NoEvidence));
                     }
                 }
-                decision => return Governor::Ancestor(ancestor.to_path_buf(), decision),
+                decision => {
+                    nearest_claim = Some((facts, decision));
+                    break;
+                }
             },
         }
+        if boundary {
+            break;
+        }
     }
-    nearest_claim.map_or(Governor::Itself, |root| {
-        Governor::Ancestor(root, LockDecision::NoEvidence)
+    if let Some((reason, mut selectors)) = uncertain {
+        let fallback = nearest_claim
+            .as_ref()
+            .map_or(&project_facts, |(facts, _)| facts);
+        selectors.reconcile(&possible_registries(fallback));
+        return Governor::Unknowable(reason, selectors);
+    }
+    nearest_claim.map_or(Governor::Itself, |(root, decision)| {
+        Governor::Ancestor(root.dir().to_path_buf(), decision)
     })
+}
+
+/// The lock is unknown, so a possible Yarn redirect must also prevent
+/// looking up a bare range on the public registry.
+fn possible_registries(root: &DirFacts) -> RegistryConfig {
+    let mut selectors = RegistryConfig::for_root(root);
+    let manifest = root.package_json().as_ref().ok().and_then(Option::as_ref);
+    if matches!(root.managers().registry_manager(), None | Some("yarn"))
+        && lock::lock_context(root, manifest)
+            .yarn_default_protocol
+            .is_some()
+    {
+        selectors.yarn_redirects_bare_ranges = true;
+    }
+    selectors
 }
 
 /// The full context for the manifest in `dir`, given who governs it.
@@ -158,12 +248,12 @@ fn manifest_context(
             (std::rc::Rc::clone(&project), decision)
         }
         Governor::Ancestor(root, decision) => (dirs.at(root), decision.clone()),
-        Governor::Unknowable(reason) => {
+        Governor::Unknowable(reason, selectors) => {
             return ManifestContext {
                 file,
                 lockfile: LockfileState::Unknown(reason.clone()),
                 lock_context: LockContext::default(),
-                registries: RegistryConfig::uncertain(),
+                registries: selectors.clone(),
             };
         }
     };
@@ -211,7 +301,7 @@ fn manifest_context(
     };
     // The manager is the root's one decision, not inferred from the lock
     // state, which can be unknown for reasons that say nothing about it.
-    let mut registries = RegistryConfig::read(&root, root.managers().registry_manager());
+    let mut registries = RegistryConfig::for_root(&root);
     if matches!(lockfile, LockfileState::Unlocked(_)) && yarn_redirect.is_some() {
         registries.yarn_redirects_bare_ranges = true;
     }
@@ -247,7 +337,7 @@ impl ProjectDetector {
         let (files, spellings) = match &project_governor {
             // A member is checked on its own; its workspace's other members
             // were not asked about.
-            Governor::Ancestor(..) | Governor::Unknowable(_) => {
+            Governor::Ancestor(..) | Governor::Unknowable(..) => {
                 let manifest = self.project_path.join("package.json");
                 let files = if manifest.exists() {
                     vec![DetectedFile { path: manifest }]
@@ -256,7 +346,7 @@ impl ProjectDetector {
                 };
                 (files, HashMap::new())
             }
-            Governor::Itself => self.manifests(&dirs.at(&project), &mut diagnostics),
+            Governor::Itself => self.manifests(&dirs.at(&project), &mut dirs, &mut diagnostics),
         };
 
         let mut manifests = Vec::with_capacity(files.len());
@@ -326,6 +416,7 @@ impl ProjectDetector {
     fn manifests(
         &self,
         root: &DirFacts,
+        dirs: &mut Dirs,
         diagnostics: &mut Vec<String>,
     ) -> (Vec<DetectedFile>, HashMap<PathBuf, Vec<PathBuf>>) {
         let mut detected = Vec::new();
@@ -358,6 +449,11 @@ impl ProjectDetector {
             }
         };
         for relative in membership.discover(root.dir(), diagnostics) {
+            let member = dirs.at(&root.dir().join(&relative));
+            if let Some(reason) = skipped_member(root, &member) {
+                diagnostics.push(format!("{} skipped: {reason}", member.dir().display()));
+                continue;
+            }
             let path = self.project_path.join(relative).join("package.json");
             let paths = seen.entry(normalize(&path)).or_default();
             if paths.is_empty() {

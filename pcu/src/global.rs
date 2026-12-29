@@ -94,7 +94,7 @@ fn classify_spawn_error(program: &str, tool: &str, err: &std::io::Error) -> Sour
 }
 
 /// Describe a non-zero exit, including whatever the tool said on stderr.
-fn failed_exit(tool: &str, output: &std::process::Output) -> SourceOutcome {
+fn failed_exit(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.trim();
     let detail = if detail.is_empty() {
@@ -102,7 +102,7 @@ fn failed_exit(tool: &str, output: &std::process::Output) -> SourceOutcome {
     } else {
         detail.lines().take(3).collect::<Vec<_>>().join("; ")
     };
-    SourceOutcome::Failed(format!("{tool}: exited with {} ({detail})", output.status))
+    format!("exited with {} ({detail})", output.status)
 }
 
 fn report_uv_tool_list_stderr(stderr: &[u8], errors: &mut Vec<String>) {
@@ -168,11 +168,14 @@ impl GlobalPackageDiscovery {
                 report_uv_tool_list_stderr(&output.stderr, errors);
                 match self.parse_uv_tool_list(&String::from_utf8_lossy(&output.stdout)) {
                     Ok(mut packages) => {
-                        if !packages.is_empty()
-                            && let Some(root) = uv_tool_dir()
-                        {
-                            for package in &mut packages {
-                                package.source = uv_install_source(&root, &package.name);
+                        if !packages.is_empty() {
+                            match uv_tool_dir() {
+                                Ok(root) => {
+                                    for package in &mut packages {
+                                        package.source = uv_install_source(&root, &package.name);
+                                    }
+                                }
+                                Err(error) => errors.push(format!("uv tool dir: {error}")),
                             }
                         }
                         SourceOutcome::Found(packages)
@@ -180,7 +183,7 @@ impl GlobalPackageDiscovery {
                     Err(e) => SourceOutcome::Failed(format!("uv tool list: unparseable ({e})")),
                 }
             }
-            Ok(output) => failed_exit("uv tool list", &output),
+            Ok(output) => SourceOutcome::Failed(format!("uv tool list: {}", failed_exit(&output))),
             Err(e) => classify_spawn_error("uv", "uv tool list", &e),
         }
     }
@@ -226,7 +229,9 @@ impl GlobalPackageDiscovery {
                 installed_version: Version::from_str(version.strip_prefix('v').unwrap_or(version))
                     .ok(),
                 origin: Origin::Uv,
-                source: Source::PyPi,
+                // The listing includes direct installs. Keep these rows
+                // unchecked until we can locate the receipts.
+                source: Source::AmbiguousRegistry,
             });
         }
 
@@ -248,7 +253,9 @@ impl GlobalPackageDiscovery {
                     Err(e) => SourceOutcome::Failed(format!("pipx list --json: unparseable ({e})")),
                 }
             }
-            Ok(output) => failed_exit("pipx list --json", &output),
+            Ok(output) => {
+                SourceOutcome::Failed(format!("pipx list --json: {}", failed_exit(&output)))
+            }
             Err(e) => classify_spawn_error("pipx", "pipx list --json", &e),
         };
 
@@ -541,12 +548,14 @@ fn get_pip_user_path(python_version: &str) -> String {
         .unwrap_or_else(|| format!("~/.local/lib/python{python_version}"))
 }
 
-fn uv_tool_dir() -> Option<PathBuf> {
-    let output = Command::new("uv").args(["tool", "dir"]).output().ok()?;
-    let listing = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim_end_matches(['\r', '\n']);
-    (output.status.success() && !listing.is_empty()).then(|| PathBuf::from(listing))
+fn uv_tool_dir() -> Result<PathBuf> {
+    let output = Command::new("uv").args(["tool", "dir"]).output()?;
+    if !output.status.success() {
+        anyhow::bail!(failed_exit(&output));
+    }
+    let listing = std::str::from_utf8(&output.stdout)?.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(!listing.is_empty(), "missing tool directory");
+    Ok(PathBuf::from(listing))
 }
 
 fn uv_install_source(root: &Path, name: &str) -> Source {
@@ -769,6 +778,7 @@ ty v0.0.5
 "#;
         let packages = discovery.parse_uv_tool_list(output).unwrap();
         assert_eq!(packages.len(), 2);
+        assert!(packages.iter().all(|package| !package.should_query_pypi()));
         assert_eq!(packages[0].name, "ruff");
         assert_eq!(
             packages[0].installed_version.as_ref().unwrap().to_string(),
@@ -1009,6 +1019,22 @@ ty v0.0.5
         let (name, version) = result.unwrap();
         assert_eq!(name, "my_package");
         assert_eq!(version.unwrap().to_string(), "1.0.0");
+    }
+
+    #[test]
+    fn failed_registry_lookups_leave_both_version_fields_and_severity_null() {
+        let package = GlobalPackage {
+            name: "sample".to_owned(),
+            installed_version: Some("1.0".parse().unwrap()),
+            origin: Origin::Uv,
+            source: Source::PyPi,
+        };
+        let verdict = package.registry_verdict(None, false);
+        let row = serde_json::to_value(GlobalCheck { package, verdict }).unwrap();
+        assert_eq!(row["check_failed"], true);
+        for key in ["latest", "latest_version", "severity"] {
+            assert_eq!(row.get(key), Some(&serde_json::Value::Null));
+        }
     }
 
     #[test]

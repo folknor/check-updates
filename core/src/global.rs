@@ -135,6 +135,7 @@ pub enum Verdict {
         installed_withdrawal: Option<Withdrawal>,
     },
     Withdrawn {
+        latest: Option<Version>,
         installed_withdrawal: Withdrawal,
     },
     SourceDrift {
@@ -146,6 +147,8 @@ pub enum Verdict {
         reason: &'static str,
     },
     Unknown {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        latest: Option<Version>,
         reason: &'static str,
         dirty: Option<bool>,
     },
@@ -154,8 +157,14 @@ pub enum Verdict {
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum CurrentComparison {
-    Registry { target: Version },
-    Source { latest_hash: Option<String> },
+    Registry {
+        target: Version,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        latest: Option<Box<Version>>,
+    },
+    Source {
+        latest_hash: Option<String>,
+    },
 }
 
 impl Verdict {
@@ -189,14 +198,29 @@ impl Verdict {
             return withdrawal.map_or_else(
                 || Self::unknown("no eligible release"),
                 |installed_withdrawal| Self::Withdrawn {
+                    latest: None,
                     installed_withdrawal,
                 },
             );
         };
         let target = if same_major {
-            info.candidates(&policy)
-                .rfind(|version| version.major == installed.major)
-                .unwrap_or(installed)
+            let Some(target) = info
+                .candidates(&policy)
+                .rfind(|version| version.major_series() == installed.major_series())
+            else {
+                return withdrawal.map_or_else(
+                    || Self::Unknown {
+                        reason: "no eligible release in the installed major series",
+                        latest: Some(latest.clone()),
+                        dirty: None,
+                    },
+                    |installed_withdrawal| Self::Withdrawn {
+                        latest: Some(latest.clone()),
+                        installed_withdrawal,
+                    },
+                );
+            };
+            target
         } else {
             latest
         };
@@ -227,10 +251,13 @@ impl Verdict {
                 installed_withdrawal,
             },
             (None, Some(installed_withdrawal)) => Self::Withdrawn {
+                latest: Some(latest.clone()),
                 installed_withdrawal,
             },
             (None, None) => Self::Current {
                 comparison: CurrentComparison::Registry {
+                    latest: (latest.major_series() != target.major_series())
+                        .then(|| Box::new(latest.clone())),
                     target: target.clone(),
                 },
             },
@@ -253,13 +280,20 @@ impl Verdict {
 
     pub fn unknown(reason: &'static str) -> Self {
         Self::Unknown {
+            latest: None,
             reason,
             dirty: None,
         }
     }
 
     pub fn needs_attention(&self) -> bool {
-        !matches!(self, Self::Current { .. })
+        match self {
+            Self::Current {
+                comparison: CurrentComparison::Registry { latest, .. },
+            } => latest.is_some(),
+            Self::Current { .. } => false,
+            _ => true,
+        }
     }
 
     pub fn can_upgrade(&self) -> bool {
@@ -274,6 +308,7 @@ impl Verdict {
             } => *installed_withdrawal,
             Self::Withdrawn {
                 installed_withdrawal,
+                ..
             } => Some(*installed_withdrawal),
             _ => None,
         }
@@ -286,10 +321,22 @@ impl Verdict {
         }
     }
 
+    /// The highest eligible registry release, independent of the update policy.
+    pub fn latest(&self) -> Option<&Version> {
+        match self {
+            Self::Current {
+                comparison: CurrentComparison::Registry { target, latest },
+            } => Some(latest.as_deref().unwrap_or(target)),
+            Self::Outdated { latest, .. } => Some(latest),
+            Self::Unknown { latest, .. } | Self::Withdrawn { latest, .. } => latest.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn target(&self) -> Option<&Version> {
         match self {
             Self::Current {
-                comparison: CurrentComparison::Registry { target },
+                comparison: CurrentComparison::Registry { target, .. },
             } => Some(target),
             Self::Outdated { target, .. } => Some(target),
             _ => None,
@@ -339,8 +386,10 @@ impl<P: Serialize> Serialize for GlobalCheck<P> {
         row.serialize_field("package", &self.package)?;
         row.serialize_field("verdict", &self.verdict)?;
         // Both version keys are retained for existing global JSON consumers.
-        row.serialize_field("latest", &self.verdict.target())?;
-        row.serialize_field("latest_version", &self.verdict.target())?;
+        // A failed lookup has no registry target or severity. Substituting
+        // the installed version would falsely report a successful comparison.
+        row.serialize_field("latest", &self.verdict.latest())?;
+        row.serialize_field("latest_version", &self.verdict.latest())?;
         row.serialize_field("severity", &self.verdict.severity())?;
         row.serialize_field("latest_hash", &latest_hash)?;
         row.serialize_field("commits_behind", &behind)?;
@@ -382,6 +431,36 @@ mod tests {
             command.to_string(),
             "(cd -- '/path with '\\''quotes'\\''' && git pull --ff-only && installer 'with spaces' 'it'\\''s' '$HOME' '')"
         );
+    }
+
+    #[test]
+    fn same_major_requires_a_registry_answer_in_the_installed_epoch() {
+        let installed = Version::new(1, 0, 0);
+        for versions in [["2.0", "3.0"], ["1!1.0", "1!1.1"]] {
+            let info = registry_info(Registry::PyPi, &versions);
+            let verdict = Verdict::registry(Some(&installed), Some(&info), true);
+            assert!(matches!(verdict, Verdict::Unknown { .. }));
+            assert_eq!(verdict.target(), None);
+        }
+    }
+
+    #[test]
+    fn same_major_keeps_the_absolute_latest_visible_without_an_upgrade() {
+        let installed = Version::new(1, 0, 0);
+        for versions in [&["1.0.0", "2.0.0"][..], &["2.0.0"]] {
+            let info = registry_info(Registry::PyPi, versions);
+            let verdict = Verdict::registry(Some(&installed), Some(&info), true);
+            assert!(verdict.needs_attention());
+            assert!(!verdict.can_upgrade());
+            let json = serde_json::to_value(GlobalCheck {
+                package: "demo",
+                verdict,
+            })
+            .expect("global JSON");
+            assert_eq!(json["latest"], "2.0.0");
+            assert_eq!(json["latest_version"], "2.0.0");
+            assert_eq!(json["has_update"], false);
+        }
     }
 
     #[test]

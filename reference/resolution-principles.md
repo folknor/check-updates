@@ -30,7 +30,11 @@ prereleases are eligible when they share the release tuple of an installed
 prerelease or a prerelease named by the declaration. Global checks have only
 the installed version as context. With `--pre-release` all non-withdrawn
 prereleases are eligible. The manifest constraint and same-major policy
-select the preferred target separately from `latest`.
+select the preferred target separately from `latest`. A Python major series
+includes the epoch. With no eligible release in the installed series,
+a global same-major check reports an unknown or withdrawn verdict.
+Global JSON keeps the highest eligible release in `latest` and
+`latest_version`, even when `verdict.target` is lower or absent.
 
 The npm case shows why, and the mechanism is worth stating precisely because it
 is easy to get backwards. `dist-tags.latest` is set to whatever was published
@@ -64,10 +68,12 @@ version it was protecting the user from. See
 
 The patch and minor write policies preserve the upper bound of a modelled
 range. Only the latest policy (`-uf`) can raise that bound. Every rewrite
-must admit its target in the declaration's syntax. Ceiling-only constraints,
+must validate both the original operands and their replacements and
+admit its target in the declaration's syntax. Ceiling-only constraints,
 exclusions and strict lower bounds remain as written. When updating to latest,
 JSON identifies that target and any blocker. Terminal summaries count blocked
-targets.
+targets. Without a lock or declared floor, a ceiling alone can identify
+an in-range release but supplies no baseline for an edit.
 
 Which edit a policy selects for a declaration - and so which version it
 writes - is decided once (`DependencyCheck::selected` in core). The planned
@@ -93,9 +99,12 @@ with an honest reason is the right one. "We could not check" and "up to date"
 must never render the same way.
 
 Every manifest write requires a parser-proven requirement span. An available
-target without a writable span carries the `unlocatable` blocker. Requirements
+target without a writable span carries the `unlocatable` blocker. A located pcu
+manifest outside its project carries the `outside-project` blocker. Before
+replacing a manifest, the writer checks that its canonical path still
+resolves to itself and its contents still match the snapshot. Requirements
 with per-declaration pip hashes carry the `hash-pinned` blocker, including
-when the hash options appear on continuation lines. Both blockers apply to
+when the hash options appear on continuation lines. These blockers apply to
 every update policy.
 
 A declaration is identified by its canonical file path and byte interval.
@@ -108,7 +117,9 @@ cannot be queried are reported as not checked before version comparison and
 write planning. Index settings outside the project's files - `pip.conf`,
 user or system `uv.toml`, `PIP_*` and `UV_*` environment variables - are not
 historical installed-source evidence: the environment pcu runs in does not say which installer,
-or which configuration, produced a project's installed packages.
+or which configuration, produced a project's installed packages. Unlocked comparisons also follow
+project-local evidence. They cannot predict a future installer invocation
+with user settings or environment overrides.
 
 A uv project's source settings are project-local, and pcu reads which files
 govern them the way uv does, then classifies conservatively. A workspace member's `tool.uv.sources` entry for a name shadows
@@ -124,11 +135,13 @@ cannot be read, or holds a value of the wrong shape, each requirement whose
 source depends on it is reported as not checked with the reason. A Poetry or
 PDM manifest keeps its own file's settings.
 
-A manifest reached through a symlink whose target lies outside the directory
-it was found in is read and checked, but its declarations carry identity
-only, so the writer does not plan edits to it. The check is made when the
-manifest is parsed; the writer does not repeat it, so a file swapped for an
-outside symlink after parsing is not caught.
+pcu checks a symlinked pyproject or Conda manifest outside its directory
+without planning edits to it. Escaped TOML strings and requirements split
+across physical lines remain read-only when the parser cannot prove one
+contiguous source interval for the version. Manifest writes recheck the
+resolved path before preparing the replacement and before comparing bytes.
+A concurrent edit or directory swap after the last check can still race
+the rename.
 
 Project JSON lists unchecked declarations in `errors`. These entries retain
 the historical `kind: "registry_unsupported"` tag and carry a kebab-case
@@ -168,6 +181,11 @@ exists but cannot answer, the installed version is unknown
 an override can install below the declared floor, so the floor would hide a
 release - and it is compared against latest, never written, and says why.
 
+ncu uses project registry selectors when a lock contains only an integrity
+hash. User configuration and past install flags are outside that evidence.
+Global npm listings without a recorded origin retain the public npm default.
+When a tarball URL is present it must identify the listed package and release.
+
 For npm-ecosystem locks the edge is the declaration in its dependency group.
 When a package.json names a package in more than one of `dependencies`,
 `optionalDependencies` and `devDependencies`, only the declaration the
@@ -180,7 +198,9 @@ they govern unknown. Yarn berry proves the edge from the workspace's own
 entry, which records the range that took effect but not its group, so berry
 cannot see a declaration moved between groups with the same range; berry
 resolves a descriptor without regard to its group, so the move does not
-change the release.
+change the release. For TypeScript, fsevents and resolve, the effective
+Berry descriptor includes its built-in compatibility patch. A patched
+locator does not establish an unmodified registry release.
 
 Project JSON reports unknown resolution with `installed_unknown_kind` for
 programs and `installed_unknown_reason` for people. The kind is one of
@@ -203,10 +223,16 @@ must sit at the member's path and, when the member declares `[project].name`,
 carry that name. A multi-clause specifier set is checked against a pin clause
 by clause when every clause uses a PEP 440 comparison operator other than
 arbitrary equality (`===`); any other set leaves the pin unsupported.
-Requirements roots use
-`requirements.lock`, and Conda environment manifests use `conda-lock.yml`
-or `conda-lock.yaml`. Requirements reached through includes inherit their
-root's lock and sync advice. If a standalone `pylock.toml` is present and
+A unique uv edge supplies both the source and the pin. Competing forks
+remain ambiguous. Poetry and PDM group exclusions disqualify a pin. An
+environment marker on either side leaves the pin unsupported when coverage
+cannot be established.
+
+A single requirements root uses `requirements.lock` by convention. Multiple
+independent roots leave ownership unknown. Generated headers cannot reliably
+establish the working directory or which inputs were constraints. Requirements
+reached through includes inherit their root's lock and sync advice. Conda
+environment manifests use `conda-lock.yml` or `conda-lock.yaml`. If a standalone `pylock.toml` is present and
 the detector cannot tie it to the manifest, installed resolution is unknown.
 
 **4. Silence is a defect, not a default.** A parse failure, a skipped release,

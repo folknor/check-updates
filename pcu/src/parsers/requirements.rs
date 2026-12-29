@@ -154,7 +154,8 @@ impl RequirementsParser {
         let content = fs::read_to_string(canonical)
             .with_context(|| format!("Failed to read requirements file: {path:?}"))?;
 
-        let source = ManifestSource::new(canonical, &content);
+        let source =
+            ManifestSource::from_resolved(canonical.to_path_buf(), &content).within(project);
         for logical in logical_lines(&content) {
             let body = strip_comment(&logical.text).trim();
             if body.is_empty() {
@@ -249,8 +250,8 @@ impl RequirementsParser {
                     let base = substring_span(&logical.text, &requirement)?.start;
                     logical.source_span(base + span.start..base + span.end)
                 })
-                .and_then(|span| source.as_ref()?.locate(span, RequirementSyntax::Python))
-                .or_else(|| source.as_ref()?.identify(logical.declaration_span()?));
+                .and_then(|span| source.locate(span, RequirementSyntax::Python))
+                .or_else(|| source.identify(logical.declaration_span()?));
 
             // Two entries for the same distribution under different markers
             // (`pkg==1.0; python_version<'3.8'` and `pkg==2.0` otherwise) are

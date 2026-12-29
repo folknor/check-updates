@@ -43,6 +43,29 @@ impl TableRenderer {
         Self { show_colors }
     }
 
+    /// A filtered table alone cannot say whether every declaration was checked.
+    pub fn render_project(&self, rows: &[&Row<'_>], update: bool, incomplete: bool) {
+        if rows.is_empty() {
+            println!(
+                "{}",
+                match (update, incomplete) {
+                    (true, _) => "No dependencies updated.",
+                    (false, true) => "No updates found among checked dependencies.",
+                    (false, false) => "All dependencies are up to date!",
+                }
+            );
+        } else {
+            self.render_deduped(
+                rows,
+                if update {
+                    "Dependencies updated:"
+                } else {
+                    "Outdated dependencies:"
+                },
+            );
+        }
+    }
+
     /// Render planned rows, one line per distinct printed line.
     ///
     /// The deduplication lives here rather than in the callers. All three CLIs
@@ -71,7 +94,6 @@ impl TableRenderer {
         let checks: &[&Row<'_>] = &deduped;
 
         if checks.is_empty() {
-            println!("All dependencies are up to date!");
             return;
         }
 
@@ -366,6 +388,8 @@ pub fn render_global_versions<'a, P: 'a>(
 ) {
     println!("{header}");
     let mut rows = Vec::new();
+    // Failed and unchecked global verdicts need attention too. Dropping
+    // them would let a failed registry lookup produce an all-current summary.
     for check in checks
         .into_iter()
         .filter(|check| check.verdict.needs_attention())
@@ -402,8 +426,16 @@ pub fn render_global_versions<'a, P: 'a>(
 
     let renderer = TableRenderer::new(show_colors);
     for (name, installed, target, verdict) in rows {
+        let available = verdict
+            .latest()
+            .filter(|latest| {
+                verdict
+                    .target()
+                    .is_none_or(|target| latest.major_series() != target.major_series())
+            })
+            .map_or_else(String::new, |latest| format!(" ({latest} available)"));
         if let Some(reason) = verdict.reason() {
-            println!("  {name:<name_width$}  could not check: {reason}");
+            println!("  {name:<name_width$}  could not check: {reason}{available}");
         } else {
             let severity = renderer.format_severity(verdict.severity());
             let withdrawal = verdict
@@ -412,7 +444,7 @@ pub fn render_global_versions<'a, P: 'a>(
             let row = format!(
                 "  {name:<name_width$}  {installed:>installed_width$} \u{2192} {target:<target_width$}  {severity}  {withdrawal}"
             );
-            println!("{}", row.trim_end());
+            println!("{}{available}", row.trim_end());
         }
     }
 }

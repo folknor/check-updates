@@ -7,7 +7,7 @@
 //! uncertainty from both sides rather than a diagnostic in one and a silent
 //! "not claimed" in the other.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use super::files::DirFacts;
 use super::manager::Manager;
@@ -126,6 +126,7 @@ impl Rule {
 fn arm_matches(pattern: &glob::Pattern, relative: &str) -> bool {
     let options = glob::MatchOptions {
         require_literal_separator: true,
+        require_literal_leading_dot: true,
         ..glob::MatchOptions::new()
     };
     let text = pattern.as_str();
@@ -205,6 +206,7 @@ impl RuleSet {
 #[derive(Debug, Default)]
 pub(super) struct Membership {
     sets: Vec<RuleSet>,
+    berry: bool,
     /// Why there are several sets.
     ambiguity: Option<String>,
 }
@@ -214,6 +216,7 @@ impl Membership {
     fn single(set: RuleSet) -> Self {
         Self {
             sets: vec![set],
+            berry: false,
             ambiguity: None,
         }
     }
@@ -233,10 +236,33 @@ impl Membership {
         let Ok(relative) = project.strip_prefix(root) else {
             return Claim::NotMember;
         };
-        if relative.as_os_str().is_empty() || is_pruned(relative) {
+        let path = slash_path(relative);
+        if path.is_empty() || path.split('/').any(|name| self.pruned(name)) {
             return Claim::NotMember;
         }
-        self.claim_relative(&slash_path(relative))
+        self.claim_relative(&path)
+    }
+
+    /// Berry's fast-glob ignores only these trees. Hidden directories
+    /// additionally require a pattern naming the leading dot explicitly.
+    fn pruned(&self, name: &str) -> bool {
+        if self.berry {
+            matches!(name, "node_modules" | ".git" | ".yarn")
+                || (name.starts_with('.')
+                    && !self
+                        .sets
+                        .iter()
+                        .flat_map(|set| &set.includes)
+                        .flat_map(|rule| &rule.arms)
+                        .any(|arm| {
+                            arm.pattern
+                                .as_str()
+                                .split('/')
+                                .any(|part| part.starts_with('.'))
+                        }))
+        } else {
+            NEVER_A_MEMBER.contains(&name) || name.starts_with('.')
+        }
     }
 
     /// The answer every candidate manager gives, or unknown.
@@ -324,8 +350,7 @@ impl Walk<'_> {
             }
         }
         children.retain(|(name, path)| {
-            !NEVER_A_MEMBER.contains(&name.as_str())
-                && !name.starts_with('.')
+            !self.membership.pruned(name)
                 // Follows symlinks; a dangling one is no directory.
                 && self.probe(path).is_some_and(|metadata| metadata.is_dir())
         });
@@ -515,6 +540,7 @@ fn read_declaration(
     }
     Ok(Some(Membership {
         sets,
+        berry: managers.candidates == [Manager::YarnBerry],
         ambiguity: managers.ambiguity.clone(),
     }))
 }
@@ -658,22 +684,6 @@ fn normalize_pattern(pattern: &str) -> String {
     let trimmed = pattern.trim();
     let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
     trimmed.trim_end_matches('/').to_string()
-}
-
-/// True when `relative` lies inside a directory that cannot hold a workspace
-/// member: an installed-package tree (`node_modules/` and friends) or a
-/// hidden directory. Only components below the declaring root count, so a
-/// project that itself lives under some `node_modules/` still works.
-fn is_pruned(relative: &Path) -> bool {
-    relative.components().any(|component| {
-        let Component::Normal(name) = component else {
-            return false;
-        };
-        let Some(name) = name.to_str() else {
-            return false;
-        };
-        NEVER_A_MEMBER.contains(&name) || name.starts_with('.')
-    })
 }
 
 /// A relative path in the forward-slash form lock files and patterns use.

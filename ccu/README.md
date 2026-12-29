@@ -20,7 +20,7 @@ Run `ccu` in a Rust project directory to see outdated dependencies. Supports wor
 |------|-------------|
 | `-g` | Check globally installed cargo binaries (crates.io, git, local path) |
 | `-u` | Update `Cargo.toml` (patch updates only) |
-| `-m` | Include minor updates (use with `-u` as `-um`) |
+| `-m` | Include minor updates with `-um`. In global mode, target the newest eligible registry release in the installed major series. |
 | `-f` | Force update all to absolute latest (use with `-u` as `-uf`) |
 | `-p` | Include pre-release versions |
 | `--json` | Emit machine-readable JSON on stdout (human-readable output is suppressed; warnings go to stderr) |
