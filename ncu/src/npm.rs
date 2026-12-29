@@ -86,8 +86,7 @@ impl NpmClient {
     /// `time` map, which is exactly what `published_at` - and therefore the
     /// release-date column - is built from. Dropping to it would trade a
     /// user-visible feature for bandwidth. Conditional requests need a cache
-    /// store this workspace does not have; see
-    /// `ccu/src/registry/cratesio.rs::get_package`.
+    /// store this workspace does not have.
     pub fn get_package(
         &self,
         package: &PackageId<Source, &str>,

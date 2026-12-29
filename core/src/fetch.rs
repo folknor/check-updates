@@ -183,7 +183,6 @@ pub fn classify_status(status: StatusCode, absent: &[StatusCode]) -> FetchErrorK
 /// Client policy for each registry endpoint.
 #[derive(Clone, Copy)]
 pub enum Registry {
-    CratesIo,
     Sparse,
     Npm,
     PyPi,
@@ -195,7 +194,6 @@ impl Registry {
     /// can live on one host.
     pub fn concurrency(self) -> usize {
         match self {
-            Self::CratesIo => 5,
             Self::Sparse => 4,
             Self::Npm | Self::PyPi => 10,
         }
@@ -204,14 +202,14 @@ impl Registry {
     pub fn client(self) -> FetchClient {
         let version = env!("CARGO_PKG_VERSION");
         let user_agent = match self {
-            Self::CratesIo | Self::Sparse => cargo_user_agent(),
+            Self::Sparse => cargo_user_agent(),
             Self::Npm => format!("node-check-updates/{version}"),
             Self::PyPi => format!("python-check-updates/{version}"),
         };
         let header = match self {
             Self::Sparse => Some(("cargo-protocol", "version=1")),
             Self::Npm => Some(("accept", "application/json")),
-            Self::CratesIo | Self::PyPi => None,
+            Self::PyPi => None,
         };
         FetchClient::new(&user_agent, header)
     }
@@ -477,7 +475,7 @@ pub fn package_info<'a>(
     include_prerelease: bool,
 ) -> Result<Releases, FetchError> {
     let syntax = match registry {
-        Registry::CratesIo | Registry::Sparse => RequirementSyntax::Cargo,
+        Registry::Sparse => RequirementSyntax::Cargo,
         Registry::Npm => RequirementSyntax::Npm,
         Registry::PyPi => RequirementSyntax::Python,
     };

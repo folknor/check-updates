@@ -39,6 +39,7 @@ struct IndexRecord {
     name: String,
     vers: String,
     yanked: bool,
+    pubtime: Option<String>,
     #[serde(default)]
     v: Option<u32>,
 }
@@ -105,13 +106,13 @@ fn parse_index_file(
                 ))
             })?;
         }
-        candidates.push((record.vers, record.yanked));
+        candidates.push(record);
     }
 
-    let candidates = candidates.iter().map(|(version, yanked)| Release {
-        version,
-        published_at: None,
-        withdrawal: yanked.then_some(Withdrawal::Yanked),
+    let candidates = candidates.iter().map(|record| Release {
+        version: &record.vers,
+        published_at: record.pubtime.as_deref(),
+        withdrawal: record.yanked.then_some(Withdrawal::Yanked),
     });
     package_info(Registry::Sparse, name, candidates, include_prerelease)
 }
@@ -139,6 +140,22 @@ impl SparseClient {
             client: Registry::Sparse.client(),
             include_prerelease,
         }
+    }
+
+    /// Global installs only need the public index. Skip even config.json
+    /// when the install list has no crates.io packages.
+    pub fn check_crates_io(
+        &self,
+        names: BTreeSet<String>,
+        tick: impl Fn(u64),
+    ) -> HashMap<String, RegistryCheck> {
+        if names.is_empty() {
+            return HashMap::new();
+        }
+        let public = RegistryId::crates_io();
+        self.check_all(HashMap::from([(public.clone(), names)]), tick)
+            .remove(public)
+            .unwrap_or_default()
     }
 
     /// Check every crate against its index. Each index's `config.json` is
@@ -480,6 +497,24 @@ mod tests {
             info.withdrawal(&"1.1.0+build".parse().unwrap()),
             Some(Withdrawal::Yanked)
         );
+    }
+
+    #[test]
+    fn index_dates_follow_the_selected_release() {
+        let body = r#"{"name":"demo","vers":"0.9.0","yanked":false}
+{"name":"demo","vers":"1.0.0","yanked":false,"pubtime":"2024-01-01T00:00:00Z"}
+{"name":"demo","vers":"1.1.0-beta.1","yanked":false,"pubtime":"2024-02-01T00:00:00Z"}
+{"name":"demo","vers":"2.0.0","yanked":true,"pubtime":"2024-03-01T00:00:00Z"}"#;
+        for (pre, expected, date) in [
+            (false, "1.0.0", "2024-01-01T00:00:00Z"),
+            (true, "1.1.0-beta.1", "2024-02-01T00:00:00Z"),
+        ] {
+            let info = parse_index_file("demo", body, pre).unwrap();
+            let latest = info.latest(&PrereleasePolicy::default()).unwrap();
+            assert_eq!(latest.original, expected);
+            assert_eq!(info.published_at(latest), Some(date));
+            assert_eq!(info.published_at(&"0.9.0".parse().unwrap()), None);
+        }
     }
 
     #[test]

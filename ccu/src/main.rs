@@ -15,7 +15,7 @@ use ccu::global::{
 use ccu::output::GlobalTableRenderer;
 use ccu::parsers::cargo_toml::ManifestRedirection;
 use ccu::parsers::{CargoLock, CargoTomlParser, Declaration, LockRequest};
-use ccu::registry::{CratesIoClient, RegistryCheck, RegistryUnavailable, SparseClient};
+use ccu::registry::{RegistryCheck, RegistryUnavailable, SparseClient};
 use ccu::source::{CargoSource, RegistryId};
 use check_updates_core::fetch::{FetchError, FetchErrorKind};
 use check_updates_core::global::{UpgradeCommand, Verdict};
@@ -386,17 +386,10 @@ fn run_global_mode(args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    let registry_names: Vec<_> = packages
+    let registry_names: BTreeSet<_> = packages
         .iter()
         .filter(|p| matches!(p.origin, Origin::Registry) && p.installed_version.is_some())
         .map(|p| p.name.clone())
-        .collect();
-    let registry_names: Vec<_> = registry_names
-        .into_iter()
-        .map(|name| PackageId {
-            source: Source::CratesIo,
-            name,
-        })
         .collect();
     let git_count = packages
         .iter()
@@ -404,7 +397,7 @@ fn run_global_mode(args: &Args) -> Result<()> {
         .count();
 
     // 2. Check path repos (local git fetch), query crates.io, and check git repos concurrently
-    let cratesio_client = CratesIoClient::new(args.pre_release);
+    let sparse = SparseClient::new(args.pre_release);
 
     let progress_bar = progress_bar((registry_names.len() + git_count) as u64);
 
@@ -414,7 +407,7 @@ fn run_global_mode(args: &Args) -> Result<()> {
         || check_path_updates(&packages),
         || {
             join(
-                || cratesio_client.get_packages(&registry_names, || progress_bar.inc(1)),
+                || sparse.check_crates_io(registry_names, |n| progress_bar.inc(n)),
                 || check_git_updates_with_failures(&packages, |_| progress_bar.inc(1)),
             )
         },
@@ -422,21 +415,39 @@ fn run_global_mode(args: &Args) -> Result<()> {
 
     progress_bar.finish_and_clear();
 
-    let cratesio_result = cratesio_result?;
-    let package_infos = cratesio_result.packages;
-    let mut fetch_failures = cratesio_result.failures;
+    let mut fetch_failures: Vec<_> = cratesio_result
+        .values()
+        .filter_map(|answer| match answer {
+            RegistryCheck::Failed(error) => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    fetch_failures.sort_by(|a, b| a.package.cmp(&b.package));
     fetch_failures.extend(git_failures);
 
     let checks: Vec<GlobalCheck> = packages
         .into_iter()
         .map(|package| {
             let verdict = match &package.origin {
-                Origin::Registry => Verdict::registry_with_syntax(
-                    package.installed_version.as_ref(),
-                    package_infos.get(&package.name),
-                    false,
-                    RequirementSyntax::Cargo,
-                ),
+                Origin::Registry => match cratesio_result.get(&package.name) {
+                    Some(RegistryCheck::NotChecked(RegistryUnavailable::Authentication)) => {
+                        Verdict::NotChecked {
+                            reason: "registry requires authentication",
+                        }
+                    }
+                    Some(RegistryCheck::NotChecked(_)) => Verdict::NotChecked {
+                        reason: "crate cannot be queried in the registry index",
+                    },
+                    answer => Verdict::registry_with_syntax(
+                        package.installed_version.as_ref(),
+                        match answer {
+                            Some(RegistryCheck::Checked(info)) => Some(info.as_ref()),
+                            _ => None,
+                        },
+                        false,
+                        RequirementSyntax::Cargo,
+                    ),
+                },
                 Origin::OtherRegistry => Verdict::NotChecked {
                     reason: "installed from an alternate Cargo registry",
                 },
@@ -553,65 +564,26 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
             .or_insert_with(|| cargo_config.resolve_source(&declaration.dep.source));
     }
 
-    // 3. Query crates.io for latest versions - only for crates.io declarations.
-    // Sorted, because `HashSet` iteration order is not stable between runs and it drives
-    // the order of the `errors` array in `--json` output.
-    let mut package_names: Vec<_> = declarations
-        .iter()
-        .filter(|d| sources[&d.dep.source] == Ok(CargoSource::CratesIo))
-        .map(|d| d.dep.name.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    package_names.sort();
-    let package_names: Vec<_> = package_names
-        .into_iter()
-        .map(|name| PackageId {
-            source: Source::CratesIo,
-            name,
-        })
-        .collect();
-
-    // 3b. Plan each resolved alternative registry's own crates. Answers are
-    // keyed by (registry, crate), never by crate name alone. Grouped by
-    // canonical index identity, so two aliases for one index share one
-    // config fetch and one answer per crate.
+    // 3. Share one lookup per index and crate across all declarations and aliases.
     let mut indexes: HashMap<RegistryId, BTreeSet<String>> = HashMap::new();
     for declaration in &declarations {
-        if let Ok(CargoSource::Sparse(id)) = &sources[&declaration.dep.source] {
+        if let Ok(source) = &sources[&declaration.dep.source]
+            && let Some(id) = source.sparse_index()
+        {
             indexes
                 .entry(id.clone())
                 .or_default()
                 .insert(declaration.dep.name.clone());
         }
     }
-    let sparse_lookups: usize = indexes.values().map(BTreeSet::len).sum();
-
-    // crates.io and every sparse index are queried at once under one bar
-    // that counts each planned lookup. The steady tick keeps elapsed time
-    // moving while config.json gates hold crate requests back.
-    let progress_bar = progress_bar((package_names.len() + sparse_lookups) as u64);
+    let lookups: usize = indexes.values().map(BTreeSet::len).sum();
+    let progress_bar = progress_bar(lookups as u64);
     progress_bar.enable_steady_tick(std::time::Duration::from_millis(100));
-    let cratesio_client = CratesIoClient::new(args.pre_release);
-    let sparse = SparseClient::new(args.pre_release);
-    let (cratesio_result, registry_answers) = join(
-        || cratesio_client.get_packages(&package_names, || progress_bar.inc(1)),
-        || sparse.check_all(indexes, |n| progress_bar.inc(n)),
-    );
+    let registry_answers =
+        SparseClient::new(args.pre_release).check_all(indexes, |n| progress_bar.inc(n));
     progress_bar.finish_and_clear();
-    let cratesio_result = cratesio_result?;
 
-    let package_infos = cratesio_result.packages;
-    let mut fetch_failures = cratesio_result.failures;
-
-    let public_failures: HashMap<_, _> = fetch_failures
-        .iter()
-        .map(|error| (error.package.clone(), error.clone()))
-        .collect();
-    // A crates.io name with neither an answer nor a recorded failure gets a
-    // synthesized failure, reported once, so every failed row has an entry
-    // in `errors` explaining it.
-    let mut synthesized_public = HashSet::new();
+    let mut fetch_failures = Vec::new();
     let mut checked = Vec::new();
     let mut failed_aliases = HashSet::new();
     for declaration in &declarations {
@@ -623,57 +595,45 @@ fn run_project_mode(args: &Args, update_mode: UpdateMode) -> Result<()> {
                 continue;
             }
         };
-        let answer = match source {
-            CargoSource::CratesIo => match package_infos.get(&dependency.name) {
-                Some(info) => RegistryCheck::Checked(Box::new(info.clone())),
-                None => RegistryCheck::Failed(
-                    public_failures
-                        .get(&dependency.name)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            let error = FetchError::new(
-                                dependency.name.as_str(),
-                                FetchErrorKind::TaskFailed,
-                                "no answer from crates.io",
-                            );
-                            if synthesized_public.insert(dependency.name.clone()) {
-                                fetch_failures.push(error.clone());
-                            }
-                            error
-                        }),
-                ),
-            },
-            // Every planned lookup is answered by the client; a gap would be a
-            // lost outcome, reported as a failed lookup rather than a panic.
-            CargoSource::Sparse(id) => registry_answers
-                .get(id)
-                .and_then(|answers| answers.get(&dependency.name))
-                .cloned()
-                .unwrap_or_else(|| {
-                    RegistryCheck::Failed(FetchError::new(
-                        dependency.name.as_str(),
-                        FetchErrorKind::TaskFailed,
-                        "no answer from the registry index",
-                    ))
-                }),
-            _ => RegistryCheck::NotChecked(RegistryUnavailable::Direct),
+        let Some(id) = source.sparse_index() else {
+            not_checked.push(unchecked_registry(
+                declaration,
+                &RegistryUnavailable::Direct,
+            ));
+            continue;
         };
+        let answer = registry_answers
+            .get(id)
+            .and_then(|answers| answers.get(&dependency.name))
+            .cloned()
+            .unwrap_or_else(|| {
+                RegistryCheck::Failed(FetchError::new(
+                    dependency.name.as_str(),
+                    FetchErrorKind::TaskFailed,
+                    "no answer from the registry index",
+                ))
+            });
 
         if let RegistryCheck::NotChecked(reason) = answer {
             not_checked.push(unchecked_registry(declaration, &reason));
             continue;
         }
 
+        let alias = dependency.source.registry_label();
         if let RegistryCheck::Failed(error) = &answer
-            && let Some(alias) = dependency.source.registry_label()
             && failed_aliases.insert((source, alias, dependency.name.as_str()))
         {
-            let mut attributed = error.clone().in_registry(alias);
-            attributed.detail = format!("registry {alias}: {}", attributed.detail);
+            let mut attributed = error.clone();
+            if let Some(alias) = alias {
+                attributed = attributed.in_registry(alias);
+                attributed.detail = format!("registry {alias}: {}", attributed.detail);
+            }
             fetch_failures.push(attributed);
         }
         checked.push((declaration, source, answer));
     }
+    // Keep public failures in package order for JSON consumers.
+    fetch_failures.sort_by(|a, b| a.package.cmp(&b.package));
 
     if !args.json {
         print_fetch_failures(&fetch_failures);
@@ -882,7 +842,7 @@ mod tests {
             .expect("one declaration")
             .dep;
         let info = package_info(
-            Registry::CratesIo,
+            Registry::Sparse,
             "serde",
             [
                 ("1.0.190", "2023-09-01"),

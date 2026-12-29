@@ -62,8 +62,7 @@ impl PyPiClient {
     /// not addressed here:
     /// the PyPI JSON API is the only endpoint that carries per-file upload
     /// times, which is what `published_at` needs, and conditional requests
-    /// would need a cache store this workspace does not have. See the note on
-    /// `ccu/src/registry/cratesio.rs::get_package`.
+    /// would need a cache store this workspace does not have.
     pub fn get_package(
         &self,
         package: &PackageId<Source, &str>,

@@ -13,7 +13,18 @@ pub enum CargoSource {
     Unknown,
 }
 
+const CRATES_IO_INDEX: &str = "https://index.crates.io";
+
 impl CargoSource {
+    /// Both crates.io lockfile spellings use the public sparse index.
+    pub fn sparse_index(&self) -> Option<&RegistryId> {
+        match self {
+            Self::CratesIo => Some(RegistryId::crates_io()),
+            Self::Sparse(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn from_record(source: Option<&str>) -> Self {
         let Some(source) = source else {
             return Self::Path;
@@ -37,7 +48,7 @@ impl CargoSource {
     /// git index URL.
     pub(crate) fn from_index(index: &str) -> Self {
         if let Some(url) = index.strip_prefix("sparse+") {
-            if canonical_url(url).as_deref() == Some("https://index.crates.io") {
+            if canonical_url(url).as_deref() == Some(CRATES_IO_INDEX) {
                 return Self::CratesIo;
             }
             return RegistryId::sparse(index).map_or(Self::InvalidRegistry, Self::Sparse);
@@ -115,6 +126,14 @@ fn canonical_url(url: &str) -> Option<String> {
 }
 
 impl RegistryId {
+    pub fn crates_io() -> &'static Self {
+        static PUBLIC: std::sync::LazyLock<RegistryId> = std::sync::LazyLock::new(|| RegistryId {
+            fetch: CRATES_IO_INDEX.to_owned(),
+            canonical: CRATES_IO_INDEX.to_owned(),
+        });
+        &PUBLIC
+    }
+
     /// Build from a `sparse+...` index URL. `None` if the URL does not parse.
     pub fn sparse(index: &str) -> Option<Self> {
         let fetch = index.strip_prefix("sparse+")?.to_string();
@@ -144,9 +163,11 @@ mod tests {
             "registry+https://github.com/rust-lang/crates.io-index",
             "sparse+https://INDEX.CRATES.IO:443/",
         ] {
+            let resolved = CargoSource::from_record(Some(source));
+            assert_eq!(resolved, CargoSource::CratesIo);
             assert_eq!(
-                CargoSource::from_record(Some(source)),
-                CargoSource::CratesIo
+                resolved.sparse_index().unwrap().base(),
+                "https://index.crates.io"
             );
         }
     }

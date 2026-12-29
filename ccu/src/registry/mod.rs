@@ -1,8 +1,8 @@
 //! Asking Cargo registries for a crate's releases.
 //!
 //! Registry aliases resolve to their index identity before lookup (see
-//! `crate::cargo_config` and `crate::source`). crates.io uses its release
-//! API. Alternate indexes must support the sparse protocol to be queried.
+//! `crate::cargo_config` and `crate::source`). Both crates.io and alternate
+//! registries use the sparse protocol for release lookups.
 //!
 //! Anything that keeps the registry's identity or answer from being
 //! established - an unresolvable name, unreadable configuration, a git index,
@@ -10,10 +10,8 @@
 //! checked or the lookup failed, with the reason. Nothing falls back to
 //! crates.io. See `reference/resolution-principles.md`.
 
-pub mod cratesio;
 pub mod sparse;
 
-pub use cratesio::CratesIoClient;
 pub use sparse::SparseClient;
 
 use crate::cargo_config::ConfigError;

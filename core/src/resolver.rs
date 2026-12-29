@@ -347,7 +347,7 @@ mod tests {
         let dep = create_test_dependency("demo", "^1.0.0");
         let installed = Installed::Locked("1.0.0+build".parse().unwrap());
         let info = package_info(
-            Registry::CratesIo,
+            Registry::Sparse,
             "demo",
             [Release {
                 version: "1.0.0",

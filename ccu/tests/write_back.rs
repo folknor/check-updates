@@ -56,7 +56,7 @@ fn cargo_manifest_text_to_text() {
         let parse = || CargoTomlParser::new().parse_declarations(manifest).unwrap();
         let latest = versions.last().unwrap();
         let info = package_info(
-            Registry::CratesIo,
+            Registry::Sparse,
             "serde",
             versions.iter().map(|version| Release {
                 version: &version.original,

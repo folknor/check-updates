@@ -519,7 +519,7 @@ mod tests {
             .syntax()
             .expect("registry source has a syntax");
         let info = package_info(
-            Registry::CratesIo,
+            Registry::Sparse,
             &dependency.name,
             versions.iter().map(|version| Release {
                 version,

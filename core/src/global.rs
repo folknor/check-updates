@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn cargo_registry_ignores_build_metadata_when_checking_for_updates() {
         let installed = "0.9.34".parse().expect("valid installed version");
-        let info = registry_info(Registry::CratesIo, &["0.9.34+deprecated"]);
+        let info = registry_info(Registry::Sparse, &["0.9.34+deprecated"]);
 
         for same_major in [false, true] {
             let verdict = Verdict::registry_with_syntax(
@@ -420,7 +420,7 @@ mod tests {
         }
 
         let next: Version = "0.9.35+build".parse().expect("valid next version");
-        let info = registry_info(Registry::CratesIo, &["0.9.34+deprecated", "0.9.35+build"]);
+        let info = registry_info(Registry::Sparse, &["0.9.34+deprecated", "0.9.35+build"]);
         let verdict = Verdict::registry_with_syntax(
             Some(&installed),
             Some(&info),
